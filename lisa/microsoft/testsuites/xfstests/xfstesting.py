@@ -478,6 +478,8 @@ class Xfstesting(TestSuite):
     _smb_testcases: str = _default_smb_testcases
     _storage_account_name: str = _default_storage_account_name
     _worker_count: int = _default_worker_count
+    _xfstests_repo: str = ""
+    _xfstests_branch: str = ""
 
     def before_case(self, log: Logger, **kwargs: Any) -> None:
         node = kwargs["node"]
@@ -507,6 +509,10 @@ class Xfstesting(TestSuite):
         self._storage_account_name = variables.get(
             "storage_account_name", _default_storage_account_name
         )
+
+        # checking if user has specified a custom xfstests repo
+        self._xfstests_repo = variables.get("xfstests_repo", "")
+        self._xfstests_branch = variables.get("xfstests_branch", "")
 
         # allowing the user to set number of worker threads
         worker_count = variables.get("xfstests_workers")
@@ -1502,7 +1508,9 @@ class Xfstesting(TestSuite):
 
     def _install_xfstests(self, node: Node) -> Xfstests:
         try:
-            xfstests: Xfstests = node.tools[Xfstests]
+            xfstests: Xfstests = node.tools.get(
+                Xfstests, repo=self._xfstests_repo, branch=self._xfstests_branch
+            )
             return xfstests
         except UnsupportedDistroException as e:
             raise SkippedException(e)
