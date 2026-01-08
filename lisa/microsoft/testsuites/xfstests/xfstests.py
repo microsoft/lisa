@@ -1343,21 +1343,24 @@ class Xfstests(Tool):
         exclude_tests (str): The test cases to be excluded from testing
         xfstests_path (PurePath): (O)Custom xfstests directory path for worker
             execution. If not provided, uses the default path from get_xfstests_path().
+        Empty/whitespace exclude_tests removes any existing exclude.txt.
         Example Usage:
         xfstest.set_excluded_tests(exclude_tests="generic/001 generic/002")
         """
-        if exclude_tests:
-            # Use custom path if provided, otherwise use default installation path
-            working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
-            exclude_file_path = working_path / "exclude.txt"
-            if self.node.shell.exists(exclude_file_path):
-                self.node.shell.remove(exclude_file_path)
+        # Use custom path if provided, otherwise use default installation path
+        working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
+        exclude_file_path = working_path / "exclude.txt"
+        # Always drop a stale exclude.txt (worker copies inherit it via cp -a);
+        # check ignores a missing -E file, so an empty list excludes nothing.
+        if self.node.shell.exists(exclude_file_path):
+            self.node.shell.remove(exclude_file_path)
 
+        exclude_list = exclude_tests.split()
+        if exclude_list:
             # Write all exclusions in a single command for efficiency.
             # Previous implementation used one echo per test case, causing
             # 50+ SSH roundtrips for typical exclusion lists.
             # Now we join all tests with newlines and write once.
-            exclude_list = exclude_tests.split()
             content = "\n".join(exclude_list)
             echo = self.node.tools[Echo]
             echo.write_to_file(content, exclude_file_path, append=False)

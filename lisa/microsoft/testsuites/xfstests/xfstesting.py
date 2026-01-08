@@ -10,6 +10,17 @@ xfstests copy and test/scratch share pair. Data-disk and NVMe tests remain
 sequential via _execute_xfstests() and are unaffected by the worker count.
 Tests are distributed round-robin (by count, not runtime), so slow cases can
 imbalance workers; runtime-aware distribution is future work.
+
+`smb_excluded_tests`: unset/null keeps the built-in SMB exclude list; "" (or
+whitespace) excludes nothing; any other value replaces the default list.
+Declare it in the runbook with `is_case_visible: true` and `value: null`: an
+empty or missing `value` means every run that doesn't override it excludes
+nothing. Exclude nothing for one run with `-v smb_excluded_tests:` (needs that
+declaration) or an empty `CV_LISA_smb_excluded_tests` environment variable.
+
+Runbook overrides are resolved per case in before_case() and stored on the
+suite instance (one per case), so concurrent cases (runbook concurrency > 1)
+never share them.
 """
 
 import string
@@ -454,10 +465,36 @@ class Xfstesting(TestSuite):
         + " generic/680"
     )
 
+    # Per-case settings; before_case() overrides them on the instance. Class
+    # values are read-only fallbacks (e.g. for after_case if before_case fails).
+    _smb_mount: str = _default_smb_mount
+    _smb_excluded_tests: str = _default_smb_excluded_tests
+    _smb_testcases: str = _default_smb_testcases
+
     def before_case(self, log: Logger, **kwargs: Any) -> None:
         node = kwargs["node"]
         if isinstance(node.os, Oracle) and (node.os.information.version <= "9.0.0"):
             self.excluded_tests = self.excluded_tests + " btrfs/299"
+        # check for user provided SMB mount options, excluded and included test cases
+        # for azure file share
+        variables: Dict[str, Any] = kwargs["variables"]
+        # check for overrides. pass variables with property case_visible: True
+        # in runbook
+        self._smb_mount = variables.get("smb_mount_opts") or _default_smb_mount
+        # Unlike the other overrides, an explicit "" is meaningful here: it
+        # disables exclusions. Only unset/None falls back to the default list.
+        smb_excluded_tests = variables.get("smb_excluded_tests")
+        if smb_excluded_tests is None:
+            smb_excluded_tests = _default_smb_excluded_tests
+        elif not str(smb_excluded_tests).strip():
+            log.info("smb_excluded_tests is empty: SMB test exclusions disabled")
+        self._smb_excluded_tests = str(smb_excluded_tests)
+        self._smb_testcases = variables.get("smb_testcases") or _default_smb_testcases
+
+        addition_mount_opts = variables.get("addition_mount_opts", "")
+        if addition_mount_opts:
+            self._smb_mount = f"{self._smb_mount},{addition_mount_opts}"
+
 
     @TestCaseMetadata(
         description="""
@@ -1094,7 +1131,7 @@ class Xfstesting(TestSuite):
             ctx.xfstests_mount_opts = _default_nfs_mount
         else:
             ctx.mount_opts = (
-                f"-o {_default_smb_mount},"
+                f"-o {self._smb_mount},"
                 f"credentials={azure_file_share.credential_file}"
             )
             ctx.xfstests_mount_opts = ctx.mount_opts  # Same for SMB
@@ -1103,7 +1140,7 @@ class Xfstesting(TestSuite):
         self._create_worker_mount_points(node, runner)
 
         excluded_tests = (
-            _default_nfs_excluded_tests if is_nfs else _default_smb_excluded_tests
+            _default_nfs_excluded_tests if is_nfs else self._smb_excluded_tests
         )
 
         # Configure each worker's local.config with worker-specific paths
@@ -1155,7 +1192,7 @@ class Xfstesting(TestSuite):
     ) -> None:
         is_nfs = protocol == FileShareProtocol.NFS
         proto_label = "nfs" if is_nfs else "cifs"
-        testcases = _default_nfs_testcases if is_nfs else _default_smb_testcases
+        testcases = _default_nfs_testcases if is_nfs else self._smb_testcases
 
         environment = result.environment
         assert environment, "fail to get environment from testresult"
