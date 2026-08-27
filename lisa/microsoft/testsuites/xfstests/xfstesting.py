@@ -5,7 +5,7 @@ Xfstesting test suite: validates filesystems with the xfstests benchmark on
 data disks, NVMe disks, and Azure Files (SMB/CIFS and NFSv4.1).
 
 The Azure Files tests (verify_azure_file_share, verify_azure_file_share_nfsv4)
-run in parallel across `_default_worker_count` workers, each with its own
+run in parallel across `xfstests_workers` workers (default 4), each with its own
 xfstests copy and test/scratch share pair. Data-disk and NVMe tests remain
 sequential via _execute_xfstests() and are unaffected by the worker count.
 Tests are distributed round-robin (by count, not runtime), so slow cases can
@@ -269,6 +269,12 @@ _default_smb_testcases: str = (
 _scratch_folder = "/mnt/scratch"
 _test_folder = "/mnt/test"
 
+# Defaults below are read-only; per-case overrides live on the suite instance
+# (see Xfstesting.before_case).
+
+# Azure File Share configuration
+_default_storage_account_name: str = ""
+
 # Parallel workers for the Azure Files tests only (data-disk/NVMe are sequential).
 # 3 workers ~24 min, 4 workers ~18-20 min. Each worker adds an xfstests copy,
 # a test+scratch share pair, and two mount points.
@@ -470,6 +476,8 @@ class Xfstesting(TestSuite):
     _smb_mount: str = _default_smb_mount
     _smb_excluded_tests: str = _default_smb_excluded_tests
     _smb_testcases: str = _default_smb_testcases
+    _storage_account_name: str = _default_storage_account_name
+    _worker_count: int = _default_worker_count
 
     def before_case(self, log: Logger, **kwargs: Any) -> None:
         node = kwargs["node"]
@@ -495,6 +503,15 @@ class Xfstesting(TestSuite):
         if addition_mount_opts:
             self._smb_mount = f"{self._smb_mount},{addition_mount_opts}"
 
+        # check if the file endpoints are already provided
+        self._storage_account_name = variables.get(
+            "storage_account_name", _default_storage_account_name
+        )
+
+        # allowing the user to set number of worker threads
+        worker_count = variables.get("xfstests_workers")
+        if worker_count is not None and str(worker_count).strip():
+            self._worker_count = int(worker_count)
 
     @TestCaseMetadata(
         description="""
@@ -1209,10 +1226,12 @@ class Xfstesting(TestSuite):
         azure_file_share = node.features[AzureFileShare]
         random_str = generate_random_chars(string.ascii_lowercase + string.digits, 10)
 
+        if self._storage_account_name:
+            azure_file_share.set_storage_account_name(self._storage_account_name)
         runner = XfstestsParallelRunner(
             xfstests=xfstests,
             log=log,
-            worker_count=_default_worker_count,
+            worker_count=self._worker_count,
         )
         log.info(
             f"Using {runner.worker_count} parallel workers for {proto_label} xfstests"
@@ -1369,7 +1388,7 @@ class Xfstesting(TestSuite):
                 node.tools[Mount].umount("", mount_point, erase=False)
 
             # Best-effort cleanup of per-worker mounts (parallel Azure Files only).
-            for worker_id in range(1, _default_worker_count + 1):
+            for worker_id in range(1, self._worker_count + 1):
                 for base_mount in [_test_folder, _scratch_folder]:
                     worker_mount = f"{base_mount}_worker_{worker_id}"
                     try:
@@ -1379,7 +1398,7 @@ class Xfstesting(TestSuite):
 
             # Best-effort removal of per-worker xfstests copies.
             xfstests: Xfstests = node.tools[Xfstests]
-            for worker_id in range(1, _default_worker_count + 1):
+            for worker_id in range(1, self._worker_count + 1):
                 try:
                     xfstests.cleanup_worker_copy(
                         worker_id, base_dir=DEFAULT_WORKER_BASE_DIR
