@@ -14,6 +14,8 @@ Run tests on different platforms
 
 -  `Run on iDRAC-managed Linux servers <#run-on-idrac-managed-linux-servers>`__
 
+-  `PXE remote COM serial capture <#pxe-remote-com-serial-capture>`__
+
 -  `Run on Linux and QEMU <#run-on-linux-and-qemu>`__
 
 -  `OpenVMM NIC passthrough <#openvmm-nic-passthrough>`__
@@ -440,6 +442,36 @@ scheduled, or cannot be verified; LISA does not cancel those jobs.
 This checker is not suitable for blank or initially unreachable servers, or
 images that preserve the root UUID. Use the existing ``ssh`` checker for
 workflows that require only SSH readiness; it does not verify reinstallation.
+
+PXE remote COM serial capture
+-----------------------------
+
+For a baremetal PXE cluster, ``serial_console.remote_com.preserve_raw_output``
+defaults to ``false``, keeping the existing command decoding and line-based
+logging behavior. Enable it for firmware that emits arbitrary bytes:
+
+.. code:: yaml
+
+   serial_console:
+     type: remote_com
+     remote_com:
+       preserve_raw_output: true
+       connection:
+         address: "<serial server>"
+         username: "<username>"
+         password: "<password>"
+
+Raw capture uses Latin-1 for reversible byte transport and bypasses line-based
+logging for stdout and stderr. Saved console logs retain their original bytes,
+including CRLF line endings; panic detection normalizes only its matching text.
+In raw mode, the initial newline probe is non-fatal because firmware may emit
+CR-only or unterminated output. Explicit COM connection errors remain fatal.
+
+For PXE power control, ``start_stop.Ip9285.use_p6_api`` defaults to ``false``,
+preserving the legacy ``cmd=setpower+<port>=<state>`` format. Enable it for
+devices using the P6 HTTP API, which expects
+``cmd=setpower+p6<port>=<state>`` (for example, ``cmd=setpower+p61=0`` turns
+outlet 1 off). Both formats use ``1`` for on and ``0`` for off.
 
 Run on Linux and QEMU
 ---------------------

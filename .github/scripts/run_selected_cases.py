@@ -224,8 +224,14 @@ def execute_group(
     if directory.exists():
         raise ValueError(f"Refusing to reuse stale results directory: {directory}")
     directory.mkdir(parents=True)
+    # This ARM audience is also required by the interactive serial console gateway.
     token = azure_json(
-        ["account", "get-access-token", "--resource", "https://management.azure.com/"]
+        [
+            "account",
+            "get-access-token",
+            "--resource",
+            "https://management.core.windows.net/",
+        ]
     )
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(source)
