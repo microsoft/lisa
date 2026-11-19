@@ -14,6 +14,8 @@ Run tests on different platforms
 
 -  `Run on iDRAC-managed Linux servers <#run-on-idrac-managed-linux-servers>`__
 
+-  `PXE remote COM serial capture <#pxe-remote-com-serial-capture>`__
+
 -  `Run on Linux and QEMU <#run-on-linux-and-qemu>`__
 
 -  `OpenVMM NIC passthrough <#openvmm-nic-passthrough>`__
@@ -405,6 +407,29 @@ scheduled, or cannot be verified; LISA does not cancel those jobs.
 This checker is not suitable for blank or initially unreachable servers, or
 images that preserve the root UUID. Use the existing ``ssh`` checker for
 workflows that require only SSH readiness; it does not verify reinstallation.
+
+PXE remote COM serial capture
+-----------------------------
+
+For a baremetal PXE cluster, ``serial_console.remote_com.preserve_raw_output``
+defaults to ``false``, keeping the existing command decoding and line-based
+logging behavior. Enable it for firmware that emits arbitrary bytes, such as
+Overlake boot firmware:
+
+.. code:: yaml
+
+   serial_console:
+     type: remote_com
+     remote_com:
+       preserve_raw_output: true
+       connection:
+         address: "<serial server>"
+         username: "<username>"
+         password: "<password>"
+
+Raw capture uses Latin-1 for reversible byte transport and bypasses line-based
+logging for stdout and stderr. Saved console logs retain their original bytes,
+including CRLF line endings; panic detection normalizes only its matching text.
 
 Run on Linux and QEMU
 ---------------------
