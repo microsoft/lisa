@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import re
+import shlex
 from pathlib import Path
 
 from assertpy.assertpy import assert_that
@@ -16,7 +18,12 @@ from lisa import (
 from lisa.features import SerialConsole
 from lisa.operating_system import CentOs, Redhat
 from lisa.tools import Reboot, Uname
-from lisa.util import SkippedException, TcpConnectionException, constants
+from lisa.util import (
+    SkippedException,
+    TcpConnectionException,
+    constants,
+    find_groups_in_lines,
+)
 from lisa.util.shell import wait_tcp_port_ready
 
 
@@ -36,7 +43,7 @@ class Boot(TestSuite):
            case, since they encounter an issue which is seeing call trace when boot
            with debug kernel.
         2. Skip if kernel-debug package is not available in repos (e.g. HPC images).
-        3. Install kernel-debug package and set boot with this debug kernel.
+        3. Install kernel-debug and explicitly select a debug kernel boot entry.
         4. Reboot VM, check kernel version is debug type.
         """,
         priority=3,
@@ -72,8 +79,20 @@ class Boot(TestSuite):
 
         # 3. Install kernel-debug package and set boot with this debug kernel.
         node.os.install_packages("kernel-debug")
-        result = node.execute("grub2-set-default 0", sudo=True)
-        result.assert_exit_code()
+        result = node.execute("grubby --info=ALL", sudo=True, expected_exit_code=0)
+        debug_kernels = find_groups_in_lines(
+            result.stdout,
+            re.compile(r'^kernel=("?)(?P<kernel>/boot/vmlinuz-[^"\s]*debug[^"\s]*)\1$'),
+        )
+        assert_that(
+            debug_kernels, "No installed debug kernel boot entry was found."
+        ).is_not_empty()
+        debug_kernel = debug_kernels[0]["kernel"]
+        node.execute(
+            f"grubby --set-default={shlex.quote(debug_kernel)}",
+            sudo=True,
+            expected_exit_code=0,
+        )
 
         # 4. Reboot VM, check kernel version is debug type.
         reboot_tool = node.tools[Reboot]
