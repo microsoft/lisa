@@ -24,6 +24,7 @@ from lisa.operating_system import (
     Suse,
 )
 from lisa.tools.df import Df
+from lisa.tools.dmesg import Dmesg
 from lisa.tools.echo import Echo
 from lisa.tools.find import Find
 from lisa.tools.free import Free
@@ -852,6 +853,14 @@ class KdumpCheck(Tool):
     timeout_of_dump_crash = 800
     trigger_kdump_cmd = "echo c > /proc/sysrq-trigger"
 
+    # Logged when kernel lockdown refuses to kexec an image whose signature can't
+    # be verified (e.g. a self-built, unsigned kernel), so kdump can't be armed.
+    # [   19.529025] Lockdown: kexec: kexec of unsigned images is restricted; see man kernel_lockdown.7 # noqa: E501
+    _lockdown_kexec_pattern = re.compile(
+        r"Lockdown: .*kexec of unsigned images is restricted"
+    )
+    _lockdown_mode_pattern = re.compile(r"\[(integrity|confidentiality)\]")
+
     @property
     def command(self) -> str:
         return ""
@@ -912,7 +921,7 @@ class KdumpCheck(Tool):
         self.node.reboot(time_out=reboot_timeout)
 
         # Confirm that the kernel dump mechanism is enabled
-        kdump.check_crashkernel_loaded(self.crash_kernel)
+        self._check_crashkernel_loaded(kdump)
         # Activate the magic SysRq option
         echo = self.node.tools[Echo]
         echo.write_to_file(
@@ -1033,6 +1042,34 @@ class KdumpCheck(Tool):
             "Ignoring sysrq-triggered kernel panic in post-case panic check; "
             "this crash was intentionally triggered by the kdump test."
         )
+
+    def _check_crashkernel_loaded(self, kdump: KdumpBase) -> None:
+        try:
+            kdump.check_crashkernel_loaded(self.crash_kernel)
+        except Exception as e:
+            self._skip_if_kexec_blocked_by_lockdown(e)
+            raise
+
+    def _skip_if_kexec_blocked_by_lockdown(self, error: Exception) -> None:
+        lockdown = self.node.execute(
+            "cat /sys/kernel/security/lockdown",
+            shell=True,
+            sudo=True,
+            no_error_log=True,
+        )
+        mode = self._lockdown_mode_pattern.search(lockdown.stdout)
+        if not mode:
+            return
+        dmesg = self.node.tools[Dmesg].get_output(force_run=True)
+        if not self._lockdown_kexec_pattern.search(dmesg):
+            return
+        raise SkippedException(
+            f"Kernel lockdown is active in '{mode.group(1)}' mode and the running "
+            "kernel image is not signed, so the kernel refuses to load the crash "
+            "kernel ('kexec of unsigned images is restricted'). kdump cannot be "
+            "armed in this configuration; use a signed kernel or boot without "
+            f"lockdown to run this test. Original error: {error}"
+        ) from error
 
     def trigger_kdump_on_specified_cpu(self, cpu_num: int, log_path: Path) -> None:
         lscpu = self.node.tools[Lscpu]
