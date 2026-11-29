@@ -1658,6 +1658,10 @@ class AzurePlatform(Platform):
 
             log.info(f"vm setting: {azure_node_runbook}")
 
+        # Hooks may update the template, so keep the cached original unchanged.
+        template = deepcopy(self._load_template())
+        self._prepare_windows_recovery(nodes_parameters, template)
+
         if is_windows:
             # set password for windows any time.
             arm_parameters.admin_password = self.runbook.admin_password
@@ -1684,9 +1688,6 @@ class AzurePlatform(Platform):
             self._azure_runbook.use_public_address = False
         arm_parameters.source_address_prefixes = self._get_ip_addresses()
 
-        # the arm template may be updated by the hooks, so make a copy to avoid
-        # the original template is modified.
-        template = deepcopy(self._load_template())
         plugin_manager.hook.azure_update_arm_template(
             template=template, environment=environment
         )
@@ -3862,6 +3863,51 @@ class AzurePlatform(Platform):
         convert_to_azure_node_space(node_space)
         self._add_image_features(node_space)
         self._check_image_capability(node_space)
+
+    def _prepare_windows_recovery(
+        self, nodes: List[AzureNodeArmParameter], template: Dict[str, Any]
+    ) -> None:
+        if not any(
+            node.enable_windows_recovery and node.is_linux is False for node in nodes
+        ):
+            resources = template["resources"]
+            if isinstance(resources, dict):
+                resources = resources.values()
+            for resource in resources:
+                if resource["type"] == "Microsoft.Compute/virtualMachines":
+                    resource["properties"].pop("recoveryProfile", None)
+            return
+
+        feature_client = FeatureClient(self.credential, self.subscription_id)
+        try:
+            feature = feature_client.features.get(
+                "Microsoft.Compute", "WindowsRecovery"
+            )
+        except HttpResponseError as error:
+            raise LisaException(
+                "Unable to check Microsoft.Compute/WindowsRecovery registration "
+                f"for subscription '{self.subscription_id}'. Verify access to "
+                "read subscription feature registration."
+            ) from error
+
+        if feature.properties is None or not feature.properties.state:
+            raise LisaException(
+                "Microsoft.Compute/WindowsRecovery response did not include "
+                "a registration state."
+            )
+
+        state = feature.properties.state
+        self._log.debug(f"WindowsRecovery feature registration state: {state}")
+        if state.lower() != "registered":
+            raise LisaException(
+                "enable_windows_recovery requires Microsoft.Compute/WindowsRecovery "
+                f"to be Registered in subscription '{self.subscription_id}'; "
+                f"current state is '{state}'. An administrator must run "
+                "'az feature register --namespace Microsoft.Compute "
+                f"--name WindowsRecovery --subscription {self.subscription_id}' "
+                "and wait for the state to become Registered. "
+                "LISA does not automatically register this subscription feature."
+            )
 
     def _is_byoip_feature_registered(self) -> bool:
         if self._cached_byoip_registered is not None:
