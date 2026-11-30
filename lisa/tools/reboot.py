@@ -99,24 +99,50 @@ class Reboot(Tool):
             f"Last error: {last_error}"
         )
 
-    def _run_reboot_command(self) -> ExecutableResult:
+    def _run_reboot_command(
+        self, time_out: Optional[float] = None
+    ) -> Optional[ExecutableResult]:
+        timer = create_timer()
+        discovery_timeout = 600 if time_out is None else min(600, int(time_out))
+        if discovery_timeout <= 0:
+            return None
         command_result = self.node.execute(
-            "command -v reboot", shell=True, sudo=True, no_info_log=True
+            "command -v reboot",
+            shell=True,
+            sudo=True,
+            no_info_log=True,
+            timeout=discovery_timeout,
         )
         if command_result.exit_code == 0:
             self._command = command_result.stdout.strip()
-        return self.run(force_run=True, sudo=True, timeout=10)
+        command_timeout = (
+            10 if time_out is None else min(10, int(time_out - timer.elapsed(False)))
+        )
+        if command_timeout <= 0:
+            return None
+        return self.run(force_run=True, sudo=True, timeout=command_timeout)
 
     def _request_reboot(self, time_out: float) -> Optional[str]:
         timer = create_timer()
         systemctl_result = self.node.execute(
             "command -v systemctl", shell=True, sudo=True, no_info_log=True
         )
+        retry = False
+        failure = ""
         while True:
+            # Execution timeouts are whole seconds; never round the budget up.
+            command_timeout = (
+                10 if not retry else min(10, int(time_out - timer.elapsed(False)))
+            )
+            if command_timeout <= 0:
+                break
             failures: List[str] = []
             if systemctl_result.exit_code == 0:
                 result = self.node.execute(
-                    "systemctl reboot -i", shell=True, sudo=True, timeout=10
+                    "systemctl reboot -i",
+                    shell=True,
+                    sudo=True,
+                    timeout=command_timeout,
                 )
                 # SSH can close before a successful reboot returns an exit status.
                 if (
@@ -131,7 +157,13 @@ class Reboot(Tool):
                 )
                 self._log.debug(f"{failures[-1]}; falling back to reboot.")
 
-            result = self._run_reboot_command()
+            reboot_result = self._run_reboot_command(
+                time_out - timer.elapsed(False) if retry else None
+            )
+            if reboot_result is None:
+                failure = "; ".join([failure, *failures])
+                break
+            result = reboot_result
             if result.exit_code is None or result.exit_code <= 0 or result.is_timeout:
                 return None
             failures.append(
@@ -156,9 +188,10 @@ class Reboot(Tool):
                     f"Reboot inhibited; retrying in {delay:.1f} seconds. {failure}"
                 )
                 sleep(delay)
-                if timer.elapsed(False) < time_out:
-                    continue
-            return f"Timed out waiting for reboot inhibitors to clear: {failure}"
+                retry = True
+                continue
+            break
+        return f"Timed out waiting for reboot inhibitors to clear: {failure}"
 
     def reboot_and_check_panic(self, log_path: Path) -> None:
         try:

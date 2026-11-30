@@ -152,6 +152,119 @@ class RebootTestCase(TestCase):
         self.sleep_mock.assert_called_once_with(5)
         self.wait_stable.assert_called_once_with(295)
 
+    def test_retry_systemctl_exhausts_budget_without_discovering_fallback(self) -> None:
+        def execute(command: str, **kwargs: object) -> ExecutableResult:
+            if command == "systemctl reboot -i":
+                if self.elapsed:
+                    self._advance_time(1)
+                return _result(1, stderr="systemctl denied")
+            return _result(stdout="/sbin/reboot")
+
+        self.node.execute.side_effect = execute
+        self.run_mock.return_value = _result(1, stderr="Operation inhibited by RPM")
+
+        with self.assertRaisesRegex(LisaException, "waiting for reboot inhibitors"):
+            self.reboot.reboot(time_out=6)
+
+        self.assertEqual(6, self.elapsed)
+        self.node.execute.assert_called_with(
+            "systemctl reboot -i", shell=True, sudo=True, timeout=1
+        )
+        self.run_mock.assert_called_once_with(force_run=True, sudo=True, timeout=10)
+        self.assertEqual(1, self.boot_times.call_count)
+
+    def test_retry_discovery_exhausts_budget_without_issuing_reboot(self) -> None:
+        def execute(command: str, **kwargs: object) -> ExecutableResult:
+            if command == "command -v systemctl":
+                return _result(1)
+            if self.elapsed:
+                self._advance_time(1)
+            return _result(stdout="/sbin/reboot")
+
+        self.node.execute.side_effect = execute
+        self.run_mock.return_value = _result(1, stderr="Operation inhibited by RPM")
+
+        with self.assertRaisesRegex(LisaException, "waiting for reboot inhibitors"):
+            self.reboot.reboot(time_out=6)
+
+        self.node.execute.assert_called_with(
+            "command -v reboot",
+            shell=True,
+            sudo=True,
+            no_info_log=True,
+            timeout=1,
+        )
+        self.run_mock.assert_called_once_with(force_run=True, sudo=True, timeout=10)
+        self.assertEqual(6, self.elapsed)
+
+    def test_retry_recalculates_budget_between_systemctl_discovery_and_fallback(
+        self,
+    ) -> None:
+        def execute(command: str, **kwargs: object) -> ExecutableResult:
+            if command == "systemctl reboot -i":
+                if self.elapsed:
+                    self._advance_time(1)
+                return _result(1, stderr="systemctl denied")
+            if command == "command -v reboot" and self.elapsed:
+                self._advance_time(1)
+            return _result(stdout="/sbin/reboot")
+
+        self.node.execute.side_effect = execute
+        self.run_mock.side_effect = [
+            _result(1, stderr="Operation inhibited by RPM"),
+            _result(),
+        ]
+
+        self.reboot.reboot(time_out=8)
+
+        self.node.execute.assert_has_calls(
+            [
+                call("systemctl reboot -i", shell=True, sudo=True, timeout=3),
+                call(
+                    "command -v reboot",
+                    shell=True,
+                    sudo=True,
+                    no_info_log=True,
+                    timeout=2,
+                ),
+            ]
+        )
+        self.run_mock.assert_called_with(force_run=True, sudo=True, timeout=1)
+        self.wait_stable.assert_called_once_with(1)
+
+    def test_retry_with_subsecond_budget_does_not_round_timeout_up(self) -> None:
+        self.node.execute.return_value = _result(1)
+        self.run_mock.return_value = _result(1, stderr="Operation inhibited by RPM")
+        self.sleep_mock.side_effect = lambda seconds: self._advance_time(seconds + 0.5)
+
+        with self.assertRaisesRegex(LisaException, "waiting for reboot inhibitors"):
+            self.reboot.reboot(time_out=6)
+
+        self.sleep_mock.assert_called_once_with(5)
+        self.assertEqual(2, self.node.execute.call_count)
+        self.assertEqual(1, self.run_mock.call_count)
+
+    def test_initial_fallback_keeps_timeouts_even_when_budget_is_exhausted(
+        self,
+    ) -> None:
+        def execute(command: str, **kwargs: object) -> ExecutableResult:
+            self._advance_time(1)
+            return _result(1)
+
+        self.node.execute.side_effect = execute
+
+        self.reboot.reboot(time_out=0)
+
+        self.node.execute.assert_called_with(
+            "command -v reboot",
+            shell=True,
+            sudo=True,
+            no_info_log=True,
+            timeout=600,
+        )
+        self.run_mock.assert_called_once_with(force_run=True, sudo=True, timeout=10)
+        self.assertEqual(2, self.boot_times.call_count)
+
     def test_ssh_disconnect_during_request_still_checks_boot_time(self) -> None:
         self.node.execute.side_effect = [
             _result(stdout="/bin/systemctl"),
