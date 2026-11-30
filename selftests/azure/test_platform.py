@@ -9,6 +9,7 @@ from typing import Tuple
 from unittest.case import TestCase
 from unittest.mock import Mock, call, patch
 
+from assertpy import assert_that
 from azure.core.exceptions import HttpResponseError, ODataV4Format
 from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 
@@ -306,8 +307,11 @@ class AzureImageOSTypeTestCase(TestCase):
                         0, node_space, self._log, "test"
                     )
                 self.assertIs(expected, result.is_linux)
-                assert result.marketplace
-                self.assertEqual("2026.11.30", result.marketplace.version)
+                marketplace = result.marketplace
+                assert_that(marketplace).is_not_none()
+                if marketplace is None:
+                    self.fail("marketplace image was not configured")
+                self.assertEqual("2026.11.30", marketplace.version)
 
     def _create_node_space(self) -> Tuple[schema.NodeSpace, AzureNodeSchema]:
         node_space = schema.NodeSpace()
