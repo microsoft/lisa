@@ -1,0 +1,115 @@
+Azure Site Recovery 540 pilot
+================================
+
+``Asr540.verify_asr_540`` runs one Azure-to-Azure replication lifecycle on a
+newly deployed Ubuntu 22.04 VM. It is an opt-in preview test, not an enabled
+AzCertify gate. The initial pilot supports managed SCSI disks in one subscription
+and uses production ASR; it does not depend on internal GQL binaries or
+CloudTest.
+
+The sequence is enable replication, reboot the source, test failover and cleanup,
+failover and commit, switch protection to the primary region, failback and commit,
+switch protection to the recovery region, and disable replication. Fresh LISA
+nodes attach to the VMs returned by ASR. Failback must return the original
+source VM's ARM resource ID; a fresh controller-side Node does not mean another
+source VM is deployed.
+
+The test adds and formats only a new 4-GiB scratch managed disk. It mounts that
+disk by UUID, writes randomized data, and checks SHA-256 hashes after reboot,
+test failover, failover, and failback. A second payload written in the recovery
+region verifies reverse replication. Recovery points must be newer than the
+writes. The original kernel version must remain unchanged; the testcase does
+not install OS updates or replace the kernel. These integrity checks do not
+reproduce the internal DI service, churn, or agent-upgrade scenarios.
+
+Prerequisites
+-------------
+
+Use an isolated test subscription or an appropriately scoped test identity.
+Existing VMs and explicitly supplied source resource groups are rejected.
+Provision the following reusable infrastructure before running the test:
+
+* A Recovery Services vault with an Azure fabric and protection container for
+  each region, an A2A policy, and **paired protection-container mappings in both
+  directions** using that policy. Configure network mappings in both directions
+  for the source and recovery networks as required by ASR.
+* A supported ASR cache storage account in each region, with the network and
+  authentication configuration needed by ASR. These accounts must be accessible
+  by the ASR service and source/recovery VMs.
+* A recovery VNet and a **separate, isolated** test-failover VNet in the recovery
+  region, with the configured subnets.
+* SSH reachability from the LISA controller to both target networks. ASR-created
+  NICs generally have private addresses; do not assume the source VM's public
+  IP is copied. The source SSH key must remain usable after recovery.
+* An Azure identity authorized to read the candidate image; manage the
+  disposable source VM and its disks; create/delete the per-run recovery
+  resource group; and enable, configure, fail over, switch, and disable ASR
+  protection in the configured vault. The prerequisite infrastructure is not
+  created, reconfigured, or deleted by the testcase.
+
+The source VM is provisioned by LISA in the chosen primary region. For private
+connectivity/network mappings, use the normal Azure platform
+``virtual_network_resource_group``, ``virtual_network_name``, and ``subnet_prefix``
+variables in the runbook. Do not select an existing VM with ``deploy=false``.
+
+Run
+---
+
+Start with ``lisa/microsoft/runbook/asr_540.yml``. Supply the subscription,
+SSH private key, and the required ``asr_*`` resource IDs using LISA runbook
+variables or a private variables file. Do not commit credentials, SAS URLs, or
+subscription-specific settings. Set ``asr_540_enabled=true`` explicitly.
+The default image is Ubuntu 22.04; for candidate-image validation, supply the
+exact immutable image version or candidate VHD and clear ``marketplace_image``
+when using ``vhd``.
+
+.. code-block:: text
+
+   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> asr_540_enabled:true
+
+Required variables:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Variable
+     - Value
+   * - ``asr_primary_container_id``
+     - Full ARM ID of the primary protection container.
+   * - ``asr_recovery_container_id``
+     - Full ARM ID of the recovery protection container in the same vault.
+   * - ``asr_policy_id``
+     - Full ARM ID of the vault's A2A policy.
+   * - ``asr_primary_cache_id``
+     - Cache storage account ARM ID in the primary region.
+   * - ``asr_recovery_cache_id``
+     - Cache storage account ARM ID in the recovery region.
+   * - ``asr_recovery_network_id``
+     - Recovery VNet ARM ID.
+   * - ``asr_test_network_id``
+     - Isolated test-failover VNet ARM ID.
+   * - ``asr_recovery_subnet`` / ``asr_test_subnet``
+     - Existing subnet names; default ``default``.
+
+``asr_operation_timeout`` defaults to 7,200 seconds per ASR operation or
+replication wait. The testcase budget is 24 hours. Hosted AITL/AzCertify job
+limits, identity permissions, and candidate-image access still need independent
+configuration and validation; this runbook does not change those services.
+
+Results and cleanup
+-------------------
+
+``asr_540.json`` in the source node's local log directory records each phase,
+timestamps, the original VM ID, and protected-item IDs. API failures, unhealthy
+replication, stale recovery points, changed kernels, incorrect failback identity,
+and mismatched hashes fail the testcase rather than being reported as success.
+
+Cleanup attempts normal test-failover cleanup and **graceful disable replication**,
+not force purge. It deletes only the unique per-run recovery resource group
+after protection has been removed. Shared vaults, mappings, networks, and cache
+accounts are never deleted. Source resources remain under LISA's normal
+environment lifecycle; the sample runbook keeps a failed source environment.
+If graceful disable fails, recovery resources are retained and their IDs are
+recorded for investigation. Hard controller termination can interrupt cleanup;
+use the report to clean up that run's resources explicitly.

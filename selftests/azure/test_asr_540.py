@@ -1,0 +1,516 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import requests
+import yaml
+from microsoft.testsuites.azure.asr_540 import _Arm, _disk_inputs, _Scenario, _Settings
+
+from lisa import schema
+from lisa.testselector import select_testcases
+from lisa.testsuite import get_cases_metadata
+from lisa.util import LisaException, SkippedException
+
+_VAULT = (
+    "/subscriptions/sub/resourceGroups/vault-rg/providers/"
+    "Microsoft.RecoveryServices/vaults/vault"
+)
+_PRIMARY = (
+    _VAULT + "/replicationFabrics/primary/replicationProtectionContainers/primary"
+)
+_RECOVERY = (
+    _VAULT + "/replicationFabrics/recovery/replicationProtectionContainers/recovery"
+)
+
+
+def _variables() -> Dict[str, Any]:
+    storage = (
+        "/subscriptions/sub/resourceGroups/cache/providers/"
+        "Microsoft.Storage/storageAccounts/"
+    )
+    network = (
+        "/subscriptions/sub/resourceGroups/net/providers/"
+        "Microsoft.Network/virtualNetworks/"
+    )
+    return {
+        "asr_540_enabled": True,
+        "asr_primary_container_id": _PRIMARY,
+        "asr_recovery_container_id": _RECOVERY,
+        "asr_policy_id": _VAULT + "/replicationPolicies/policy",
+        "asr_primary_cache_id": storage + "primary",
+        "asr_recovery_cache_id": storage + "recovery",
+        "asr_recovery_network_id": network + "recovery",
+        "asr_test_network_id": network + "test",
+        "asr_recovery_subnet": "default",
+        "asr_test_subnet": "default",
+    }
+
+
+def _response(
+    status: int, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None
+) -> Mock:
+    response = Mock(spec=requests.Response)
+    response.status_code = status
+    response.headers = headers or {}
+    response.json.return_value = body
+    response.text = str(body)
+    return response
+
+
+class Asr540SettingsTestCase(TestCase):
+    def test_pilot_runbook_selects_the_preview_case(self) -> None:
+        runbook = (
+            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
+        )
+        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        filters = [
+            schema.load_by_type(schema.TestCase, item) for item in data["testcase"]
+        ]
+        metadata = get_cases_metadata()["Asr540.verify_asr_540"]
+        selected = select_testcases(filters=filters, init_cases=[metadata])
+        self.assertEqual(
+            ["Asr540.verify_asr_540"], [case.full_name for case in selected]
+        )
+
+    def test_requires_explicit_opt_in(self) -> None:
+        with self.assertRaises(SkippedException):
+            _Settings.from_variables({})
+
+    def test_enabled_run_rejects_missing_settings(self) -> None:
+        variables = _variables()
+        del variables["asr_primary_cache_id"]
+        with self.assertRaisesRegex(LisaException, "asr_primary_cache_id"):
+            _Settings.from_variables(variables)
+
+    def test_rejects_cross_vault_containers(self) -> None:
+        variables = _variables()
+        variables["asr_recovery_container_id"] = _RECOVERY.replace("/vault/", "/other/")
+        with self.assertRaisesRegex(LisaException, "same vault"):
+            _Settings.from_variables(variables)
+
+    def test_rejects_shared_test_failover_network(self) -> None:
+        variables = _variables()
+        variables["asr_test_network_id"] = variables["asr_recovery_network_id"]
+        with self.assertRaisesRegex(LisaException, "isolated network"):
+            _Settings.from_variables(variables)
+
+    def test_managed_disk_inputs_include_os_and_data_disks(self) -> None:
+        vm = {
+            "properties": {
+                "storageProfile": {
+                    "osDisk": {"managedDisk": {"id": "/os"}},
+                    "dataDisks": [{"managedDisk": {"id": "/data"}}],
+                }
+            }
+        }
+        values = _disk_inputs(vm, "/cache", "/target")
+        self.assertEqual(["/os", "/data"], [value["diskId"] for value in values])
+        self.assertTrue(
+            all(
+                value["primaryStagingAzureStorageAccountId"] == "/cache"
+                and value["recoveryResourceGroupId"] == "/target"
+                for value in values
+            )
+        )
+
+    def test_unmanaged_disk_is_rejected(self) -> None:
+        vm = {"properties": {"storageProfile": {"osDisk": {"vhd": {"uri": "vhd"}}}}}
+        with self.assertRaisesRegex(LisaException, "managed disks"):
+            _disk_inputs(vm, "/cache", "/target")
+
+
+class Asr540ArmTestCase(TestCase):
+    def setUp(self) -> None:
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
+        platform.credential.get_token.return_value.token = "not-a-real-token"
+        self.arm = _Arm(platform, 60)
+        self.arm.session = Mock()
+
+    def test_rejects_polling_url_outside_arm(self) -> None:
+        with self.assertRaisesRegex(LisaException, "outside ARM"):
+            self.arm.get("https://example.invalid/operation")
+        self.arm.session.request.assert_not_called()
+
+    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_waits_for_async_success(self, sleep: Mock) -> None:
+        self.arm.session.request.side_effect = [
+            _response(
+                202, {}, {"Azure-AsyncOperation": "https://management.azure.com/op"}
+            ),
+            _response(200, {"status": "InProgress"}),
+            _response(200, {"status": "Succeeded"}),
+        ]
+        self.arm.operation("POST", "/test")
+        self.assertEqual(3, self.arm.session.request.call_count)
+        sleep.assert_called_once()
+
+    def test_async_failure_is_not_reported_as_success(self) -> None:
+        self.arm.session.request.side_effect = [
+            _response(
+                202, {}, {"Azure-AsyncOperation": "https://management.azure.com/op"}
+            ),
+            _response(200, {"status": "Failed", "error": {"code": "TestFailure"}}),
+        ]
+        with self.assertRaisesRegex(LisaException, "TestFailure"):
+            self.arm.operation("POST", "/test")
+
+    def test_does_not_blindly_retry_failed_mutations(self) -> None:
+        self.arm.session.request.return_value = _response(503, {})
+        with self.assertRaises(LisaException):
+            self.arm.operation("POST", "/test")
+        self.arm.session.request.assert_called_once()
+
+    def test_lists_all_pages(self) -> None:
+        self.arm.session.request.side_effect = [
+            _response(
+                200,
+                {
+                    "value": [{"id": "one"}],
+                    "nextLink": "https://management.azure.com/p2",
+                },
+            ),
+            _response(200, {"value": [{"id": "two"}]}),
+        ]
+        self.assertEqual([{"id": "one"}, {"id": "two"}], self.arm.list("/items"))
+
+    def test_accepted_without_polling_url_fails(self) -> None:
+        self.arm.session.request.return_value = _response(202, {})
+        with self.assertRaisesRegex(LisaException, "polling URL"):
+            self.arm.operation("POST", "/test")
+
+    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_waits_for_resource_provisioning_not_just_http_success(
+        self, sleep: Mock
+    ) -> None:
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            _response(200, {"properties": {"provisioningState": "Updating"}}),
+            _response(200, {"properties": {"provisioningState": "Succeeded"}}),
+        ]
+        self.arm.operation("PUT", "/test")
+        self.assertEqual(3, self.arm.session.request.call_count)
+        sleep.assert_called_once()
+
+
+class Asr540ScenarioTestCase(TestCase):
+    def setUp(self) -> None:
+        self.scenario = object.__new__(_Scenario)
+        self.scenario.arm = Mock()
+        self.scenario.settings = _Settings.from_variables(_variables())
+        self.scenario.log = Mock()
+        self.scenario.item_id = _PRIMARY + "/replicationProtectedItems/test"
+        self.scenario.item_ids = [self.scenario.item_id]
+        self.scenario.run_id = "run"
+        self.scenario.name = "test"
+
+    def test_failback_attaches_to_original_vm_resource(self) -> None:
+        original_id = (
+            "/subscriptions/sub/resourceGroups/source/providers/"
+            "Microsoft.Compute/virtualMachines/original"
+        )
+        self.scenario._recovered_id = Mock(return_value=original_id.upper())
+        node = Mock()
+        self.scenario._attach = Mock(return_value=node)
+        self.scenario._validate = Mock()
+        actual = self.scenario._failover(original_id, "/point")
+        self.assertIs(node, actual)
+        self.scenario._attach.assert_called_once_with(original_id.upper())
+        self.scenario._validate.assert_called_once_with(node)
+        self.assertEqual(
+            self.scenario.item_id + "/failoverCommit",
+            self.scenario.arm.operation.call_args_list[-1].args[1],
+        )
+
+    def test_wrong_failback_vm_is_rejected_before_connection_or_commit(self) -> None:
+        self.scenario._recovered_id = Mock(return_value="/wrong")
+        self.scenario._attach = Mock()
+        with self.assertRaisesRegex(LisaException, "wrong VM"):
+            self.scenario._failover("/original", "/point")
+        self.scenario._attach.assert_not_called()
+        self.scenario.arm.operation.assert_called_once()
+
+    def test_reverse_replication_writes_are_validated(self) -> None:
+        self.scenario.kernel = "kernel"
+        self.scenario.mount = "/scratch"
+        self.scenario.checksums = {"source": "first", "recovery": "second"}
+        self.scenario._command = Mock(
+            side_effect=[
+                "kernel",
+                "first /scratch/source.bin",
+                "bad /scratch/recovery.bin",
+            ]
+        )
+        with self.assertRaisesRegex(LisaException, "recovery"):
+            node = Mock()
+            node.execute.return_value.exit_code = 0
+            self.scenario._validate(node)
+
+    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_validation_waits_for_data_disk_mount_after_boot(self, sleep: Mock) -> None:
+        self.scenario.kernel = "kernel"
+        self.scenario.mount = "/scratch"
+        self.scenario.checksums = {"source": "hash"}
+        self.scenario._command = Mock(
+            side_effect=["kernel", "hash /scratch/source.bin"]
+        )
+        node = Mock()
+        node.execute.side_effect = [
+            Mock(exit_code=1),
+            Mock(exit_code=0),
+        ]
+        self.scenario._validate(node)
+        sleep.assert_called_once()
+
+    @patch("microsoft.testsuites.azure.asr_540.Features")
+    @patch("microsoft.testsuites.azure.asr_540.Node.create")
+    @patch("microsoft.testsuites.azure.asr_540.get_node_context")
+    def test_attach_wraps_existing_vm_without_deploying_another(
+        self, context: Mock, create: Mock, features: Mock
+    ) -> None:
+        self.scenario.platform = Mock(subscription_id="sub")
+        self.scenario.source = Mock()
+        self.scenario.nodes = []
+        self.scenario._vm = Mock(
+            return_value={
+                "name": "original",
+                "location": "primary",
+                "properties": {
+                    "networkProfile": {"networkInterfaces": [{"id": "/nic"}]}
+                },
+            }
+        )
+        self.scenario.arm.get.return_value = {
+            "properties": {
+                "ipConfigurations": [
+                    {"properties": {"primary": True, "privateIPAddress": "10.0.0.4"}}
+                ]
+            }
+        }
+        source_context = Mock(username="user", password="", private_key_file="key")
+        fresh_context = Mock()
+        context.side_effect = [source_context, fresh_context]
+        attached = self.scenario._attach(
+            "/subscriptions/sub/resourceGroups/source/providers/"
+            "Microsoft.Compute/virtualMachines/original"
+        )
+        self.assertIs(create.return_value, attached)
+        self.assertEqual("original", fresh_context.vm_name)
+        self.assertEqual("source", fresh_context.resource_group_name)
+        self.assertEqual("primary", fresh_context.location)
+        attached.initialize.assert_called_once()
+        self.scenario.arm.operation.assert_not_called()
+        self.assertIsNot(self.scenario.source, attached)
+
+    def test_fresh_recovery_point_excludes_points_before_write(self) -> None:
+        self.scenario.arm.list.return_value = [
+            {
+                "id": "/old",
+                "properties": {"recoveryPointTime": "2026-01-01T00:00:00Z"},
+            },
+            {
+                "id": "/new",
+                "properties": {"recoveryPointTime": "2026-01-01T00:02:00Z"},
+            },
+        ]
+        self.assertEqual(
+            "/new",
+            self.scenario._recovery_point(
+                datetime(2026, 1, 1, 0, 1, tzinfo=timezone.utc)
+            ),
+        )
+
+    def test_target_nic_uses_response_name_as_input_ipconfig_name(self) -> None:
+        self.scenario._item = Mock(
+            return_value={
+                "properties": {
+                    "providerSpecificDetails": {
+                        "vmNics": [
+                            {
+                                "nicId": "nic",
+                                "ipConfigs": [{"name": "primary", "isPrimary": True}],
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+        self.scenario._configure_target(
+            "recovery", "/recovery-network", "recovery-subnet", test_failover=True
+        )
+        properties = self.scenario.arm.operation.call_args.args[2]["properties"]
+        ipconfig = properties["vmNics"][0]["ipConfigs"][0]
+        self.assertEqual("primary", ipconfig["ipConfigName"])
+        self.assertEqual("recovery-subnet", ipconfig["recoverySubnetName"])
+        self.assertEqual(
+            self.scenario.settings.test_network_id,
+            properties["selectedTfoAzureNetworkId"],
+        )
+        self.assertEqual(self.scenario.settings.test_subnet, ipconfig["tfoSubnetName"])
+
+    def test_failback_does_not_reuse_recovery_region_test_network(self) -> None:
+        self.scenario._item = Mock(
+            return_value={
+                "properties": {
+                    "providerSpecificDetails": {
+                        "vmNics": [
+                            {
+                                "nicId": "nic",
+                                "ipConfigs": [{"name": "primary", "isPrimary": True}],
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+        self.scenario._configure_target("original", "/source-network", "source-subnet")
+        properties = self.scenario.arm.operation.call_args.args[2]["properties"]
+        self.assertEqual("original", properties["recoveryAzureVMName"])
+        self.assertEqual(
+            "/source-network", properties["selectedRecoveryAzureNetworkId"]
+        )
+        self.assertNotIn("selectedTfoAzureNetworkId", properties)
+        self.assertNotIn("tfoSubnetName", properties["vmNics"][0]["ipConfigs"][0])
+
+    def test_switch_uses_container_switchprotection_and_tracks_new_item(self) -> None:
+        original_item = self.scenario.item_id
+        self.scenario._vm = Mock(
+            return_value={
+                "properties": {
+                    "storageProfile": {"osDisk": {"managedDisk": {"id": "/disk"}}}
+                }
+            }
+        )
+        self.scenario._ready = Mock(
+            return_value={
+                "properties": {"providerSpecificDetails": {"fabricObjectId": "/active"}}
+            }
+        )
+        self.scenario._configure_target = Mock()
+        self.scenario._switch(
+            "/active",
+            _RECOVERY,
+            _PRIMARY,
+            "/source-rg",
+            "/recovery-cache",
+            "original",
+            "/source-network",
+            "subnet",
+        )
+        args = self.scenario.arm.operation.call_args.args
+        self.assertEqual(_PRIMARY + "/switchprotection", args[1])
+        provider = args[2]["properties"]["providerSpecificDetails"]
+        self.assertEqual(
+            "/recovery-cache",
+            provider["vmManagedDisks"][0]["primaryStagingAzureStorageAccountId"],
+        )
+        self.assertEqual(_PRIMARY, provider["recoveryContainerId"])
+        self.assertEqual(original_item, self.scenario.item_ids[0])
+        self.assertTrue(self.scenario.item_id.startswith(_RECOVERY))
+
+    def test_cleanup_never_purges_or_deletes_shared_infrastructure(self) -> None:
+        self.scenario.nodes = []
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = True
+        self.scenario.recovery_rg = "/owned-rg"
+        self.scenario.arm.get.side_effect = [
+            {"properties": {"allowedOperations": []}},
+            {},
+            {"tags": {"lisa-asr-540-run": "run"}},
+        ]
+        self.scenario._cleanup()
+        calls = self.scenario.arm.operation.call_args_list
+        self.assertEqual(self.scenario.item_id + "/remove", calls[0].args[1])
+        self.assertEqual(("DELETE", "/owned-rg"), calls[1].args)
+
+    def test_cleanup_rejects_recovery_group_without_ownership_tag(self) -> None:
+        self.scenario.nodes = []
+        self.scenario.protection_started = False
+        self.scenario.recovery_rg_created = True
+        self.scenario.recovery_rg = "/other-rg"
+        self.scenario.arm.get.return_value = {"tags": {"owner": "someone-else"}}
+        with self.assertRaisesRegex(LisaException, "unowned"):
+            self.scenario._cleanup()
+        self.scenario.arm.operation.assert_not_called()
+
+    def test_cleanup_retains_recovery_resources_if_disable_fails(self) -> None:
+        self.scenario.nodes = []
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = True
+        self.scenario.recovery_rg = "/owned-rg"
+        self.scenario.arm.get.return_value = {"properties": {"allowedOperations": []}}
+        self.scenario.arm.operation.side_effect = LisaException("disable failed")
+        with self.assertRaisesRegex(LisaException, "retained"):
+            self.scenario._cleanup()
+        self.scenario.arm.operation.assert_called_once()
+
+    def test_connection_close_failure_does_not_prevent_disable(self) -> None:
+        node = Mock()
+        node.close.side_effect = LisaException("SSH close failed")
+        self.scenario.nodes = [node]
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = False
+        self.scenario.arm.get.side_effect = [
+            {"properties": {"allowedOperations": []}},
+            {},
+        ]
+        self.scenario._cleanup()
+        self.assertEqual(
+            self.scenario.item_id + "/remove",
+            self.scenario.arm.operation.call_args.args[1],
+        )
+
+    def test_full_flow_always_runs_cleanup(self) -> None:
+        self.scenario.source_id = "/source"
+        self.scenario.source_rg = "/source-rg"
+        self.scenario.recovery_rg = "/recovery-rg"
+        self.scenario._phase = Mock(side_effect=lambda name, action: action())
+        self.scenario._preflight = Mock()
+        self.scenario._prepare_disk = Mock()
+        self.scenario._enable = Mock(side_effect=LisaException("enable failed"))
+        self.scenario._cleanup = Mock()
+        with self.assertRaisesRegex(LisaException, "enable failed"):
+            self.scenario.run()
+        self.scenario._cleanup.assert_called_once()
+        self.scenario.arm.session.close.assert_called_once()
+
+    @patch("microsoft.testsuites.azure.asr_540.get_node_context")
+    def test_full_flow_returns_to_original_vm_and_switches_both_ways(
+        self, context: Mock
+    ) -> None:
+        context.return_value.vm_name = "original"
+        self.scenario.source = Mock()
+        self.scenario.source_id = "/source-vm"
+        self.scenario.source_rg = "/source-rg"
+        self.scenario.source_network_id = "/source-network"
+        self.scenario.source_subnet = "source-subnet"
+        self.scenario.recovery_rg = "/recovery-rg"
+        self.scenario._phase = Mock(side_effect=lambda name, action: action())
+        for name in (
+            "_preflight",
+            "_prepare_disk",
+            "_enable",
+            "_reboot",
+            "_test_failover",
+            "_switch",
+            "_cleanup",
+        ):
+            setattr(self.scenario, name, Mock())
+        self.scenario._recovery_point = Mock(return_value="/fresh-point")
+        self.scenario._failover = Mock(return_value=Mock())
+        self.scenario._write_data = Mock(return_value=datetime.now(timezone.utc))
+        self.scenario.run()
+        self.assertEqual(2, self.scenario._failover.call_count)
+        self.assertEqual(
+            ("/source-vm", "/fresh-point"),
+            self.scenario._failover.call_args_list[-1].args,
+        )
+        self.assertEqual(2, self.scenario._switch.call_count)
+        self.assertEqual("/source-rg", self.scenario._switch.call_args_list[0].args[3])
+        self.assertEqual("/source-vm", self.scenario._switch.call_args_list[1].args[0])
+        self.scenario._cleanup.assert_called_once()
