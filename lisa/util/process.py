@@ -243,18 +243,27 @@ class Process:
         no_debug_log: bool = False,
         encoding: str = "utf-8",
         command_splitter: Callable[..., List[str]] = process_command,
+        use_pty: Optional[bool] = None,
     ) -> None:
         """
         command include all parameters also.
+
+        use_pty defaults to True for remote POSIX shells and False otherwise.
+        Set it to False to keep stdout and stderr separate for structured output.
         """
         stdout_level, stderr_level = self._configure_loggers(
             no_error_log, no_info_log, no_debug_log
         )
         self._sudo = sudo
         self._nohup = nohup
-        split_command, cwd_path, update_envs, use_pty = self._prepare_spawn(
+        split_command, cwd_path, update_envs, default_use_pty = self._prepare_spawn(
             command, shell, sudo, nohup, cwd, update_envs, command_splitter, encoding
         )
+        if use_pty is False and sudo and self._is_posix and split_command[0] == "sudo":
+            # Without a terminal, sudo must read any password from stdin.
+            split_command.insert(1, "-S")
+        if use_pty is None:
+            use_pty = default_use_pty
         self._spawn_process(
             split_command,
             cwd_path,

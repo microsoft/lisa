@@ -305,6 +305,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
         encoding: str = "",
         expected_exit_code: Optional[int] = None,
         expected_exit_code_failure_message: str = "",
+        use_pty: Optional[bool] = None,
     ) -> ExecutableResult:
         process = self.execute_async(
             cmd,
@@ -317,6 +318,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
             cwd=cwd,
             update_envs=update_envs,
             encoding=encoding,
+            use_pty=use_pty,
         )
         return process.wait_result(
             timeout=timeout,
@@ -336,6 +338,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
         cwd: Optional[PurePath] = None,
         update_envs: Optional[Dict[str, str]] = None,
         encoding: str = "",
+        use_pty: Optional[bool] = None,
     ) -> Process:
         self.initialize()
         if isinstance(self, RemoteNode):
@@ -352,6 +355,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
             cwd=cwd,
             update_envs=update_envs,
             encoding=encoding,
+            use_pty=use_pty,
         )
 
     def cleanup(self) -> None:
@@ -644,6 +648,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
         update_envs: Optional[Dict[str, str]] = None,
         encoding: str = "",
         command_splitter: Callable[..., List[str]] = process_command,
+        use_pty: Optional[bool] = None,
     ) -> Process:
         cmd_id = str(randint(0, 10000))
         if not encoding:
@@ -661,6 +666,7 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
             cwd=cwd,
             update_envs=update_envs,
             command_splitter=command_splitter,
+            use_pty=use_pty,
         )
         return process
 
@@ -1091,6 +1097,7 @@ class WslContainerNode(GuestNode):
         update_envs: Optional[Dict[str, str]] = None,
         encoding: str = "",
         command_splitter: Callable[..., List[str]] = process_command,
+        use_pty: Optional[bool] = None,
     ) -> Process:
         assert self.parent, self.__PARENT_ASSERT_MESSAGE
 
@@ -1124,6 +1131,8 @@ class WslContainerNode(GuestNode):
 
             if sudo:
                 result += ["sudo"]
+                if use_pty is False:
+                    result += ["-S"]
 
             if nohup:
                 result += ["nohup"]
@@ -1170,6 +1179,7 @@ class WslContainerNode(GuestNode):
             update_envs=update_envs,
             encoding=encoding,
             command_splitter=_get_wsl_cmd,
+            use_pty=use_pty,
         )
 
 

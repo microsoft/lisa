@@ -261,6 +261,7 @@ class Lsblk(Tool):
         return disks
 
     def get_disks(self, force_run: bool = False) -> List[DiskInfo]:
+        """Read disk inventory without merging sudo diagnostics into the output."""
         disks: List[DiskInfo] = []
 
         # parse output of lsblk
@@ -272,18 +273,25 @@ class Lsblk(Tool):
             "-e 7 -b -J -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,UUID,PARTUUID",
             sudo=True,
             force_run=force_run,
+            use_pty=False,
         )
         output = cmd_result.stdout
-        if cmd_result.exit_code != 0 and re.match(
-            self._INVAILD_JSON_OPTION_PATTERN, output
+        if cmd_result.exit_code != 0 and self._INVAILD_JSON_OPTION_PATTERN.search(
+            f"{output}\n{cmd_result.stderr}"
         ):
-            output = self.run(
+            cmd_result = self.run(
                 "-e 7 -b -P -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,UUID,PARTUUID,PKNAME",
                 sudo=True,
                 force_run=force_run,
-            ).stdout
-            disks = self.parse_lsblk_raw_output(output)
+                use_pty=False,
+                expected_exit_code=0,
+                expected_exit_code_failure_message="failed to read disk inventory",
+            )
+            disks = self.parse_lsblk_raw_output(cmd_result.stdout)
         else:
+            cmd_result.assert_exit_code(
+                message="failed to read disk inventory", include_output=True
+            )
             disks = self.parse_lsblk_json_output(output)
 
         # sort disk with OS disk first

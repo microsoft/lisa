@@ -258,10 +258,14 @@ class Tool(InitializableMixin):
         # node uses for guest nodes.
         node: Optional["Node"] = None,
         encoding: str = "",
+        use_pty: Optional[bool] = None,
     ) -> Process:
         """
         Run a command async and return the Process. The process is used for async, or
         kill directly.
+
+        Set use_pty=False to keep stdout and stderr separate. None preserves the
+        platform default.
         """
         if parameters:
             command = f"{self.command} {parameters}"
@@ -271,7 +275,7 @@ class Tool(InitializableMixin):
         # If the command exists in sbin, use the root permission, even the sudo
         # is not specified.
         sudo = sudo or self._use_sudo
-        command_key = f"{command}|{shell}|{sudo}|{cwd}"
+        command_key = f"{command}|{shell}|{sudo}|{cwd}|{use_pty}"
         process = self.__cached_results.get(command_key, None)
         if node is None:
             node = self.node
@@ -287,6 +291,7 @@ class Tool(InitializableMixin):
                 cwd=cwd,
                 update_envs=update_envs,
                 encoding=encoding,
+                use_pty=use_pty,
             )
             self.__cached_results[command_key] = process
         else:
@@ -309,9 +314,13 @@ class Tool(InitializableMixin):
         timeout: int = 600,
         expected_exit_code: Optional[int] = None,
         expected_exit_code_failure_message: str = "",
+        use_pty: Optional[bool] = None,
     ) -> ExecutableResult:
         """
         Run a process and wait for result.
+
+        Set use_pty=False to keep stdout and stderr separate. None preserves the
+        platform default.
         """
         process = self.run_async(
             parameters=parameters,
@@ -325,6 +334,7 @@ class Tool(InitializableMixin):
             cwd=cwd,
             update_envs=update_envs,
             encoding=encoding,
+            use_pty=use_pty,
         )
         return process.wait_result(
             timeout=timeout,
@@ -410,6 +420,7 @@ class CustomScript(Tool):
         update_envs: Optional[Dict[str, str]] = None,
         node: Optional["Node"] = None,
         encoding: str = "",
+        use_pty: Optional[bool] = None,
     ) -> Process:
         if cwd is not None:
             raise LisaException("don't set cwd for script")
@@ -427,6 +438,7 @@ class CustomScript(Tool):
             update_envs=update_envs,
             node=node,
             encoding=encoding,
+            use_pty=use_pty,
         )
 
     @property
