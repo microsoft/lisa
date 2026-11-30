@@ -110,6 +110,9 @@ not force purge. It deletes only the unique per-run recovery resource group
 after protection has been removed. Shared vaults, mappings, networks, and cache
 accounts are never deleted. Source resources remain under LISA's normal
 environment lifecycle; the sample runbook keeps a failed source environment.
+Cleanup bypasses cooperative LISA cancellation within one shared
+``asr_operation_timeout`` budget, including ARM retries and polling; ordinary
+lifecycle operations remain cancellable.
 If graceful disable fails, recovery resources are retained and their IDs are
 recorded for investigation. Hard controller termination can interrupt cleanup;
 use the report to clean up that run's resources explicitly.

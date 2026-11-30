@@ -7,9 +7,10 @@ import re
 import shlex
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
 from urllib.parse import urlparse
 
 import requests
@@ -43,11 +44,23 @@ _T = TypeVar("_T")
 
 
 def _wait(
-    description: str, action: Callable[[], _T], timeout: int, interval: int = 15
+    description: str,
+    action: Callable[[], _T],
+    timeout: int,
+    interval: int = 15,
+    *,
+    cancellable: bool = True,
+    deadline: Optional[float] = None,
 ) -> _T:
-    deadline = time.monotonic() + timeout
+    deadline = min(
+        time.monotonic() + timeout,
+        deadline if deadline is not None else float("inf"),
+    )
     while True:
-        check_cancelled()
+        if cancellable:
+            check_cancelled()
+        if time.monotonic() >= deadline:
+            raise LisaException(f"Timed out waiting for {description}")
         value = action()
         if value:
             return value
@@ -62,6 +75,28 @@ class _Arm:
         self.timeout = timeout
         self.endpoint = platform.cloud.endpoints.resource_manager.rstrip("/")
         self.session = requests.Session()
+        self._cleanup_deadline: Optional[float] = None
+
+    @contextmanager
+    def cleanup_mode(self) -> Iterator[None]:
+        previous = self._cleanup_deadline
+        self._cleanup_deadline = min(
+            time.monotonic() + self.timeout,
+            previous if previous is not None else float("inf"),
+        )
+        try:
+            yield
+        finally:
+            self._cleanup_deadline = previous
+
+    def wait(self, description: str, action: Callable[[], _T]) -> _T:
+        return _wait(
+            description,
+            action,
+            self.timeout,
+            cancellable=self._cleanup_deadline is None,
+            deadline=self._cleanup_deadline,
+        )
 
     def request(
         self,
@@ -77,15 +112,23 @@ class _Arm:
         if "api-version=" not in url:
             url += ("&" if "?" in url else "?") + f"api-version={version}"
         deadline = time.monotonic() + self.timeout
+        if self._cleanup_deadline is not None:
+            deadline = min(deadline, self._cleanup_deadline)
         while True:
-            check_cancelled()
+            if self._cleanup_deadline is None:
+                check_cancelled()
+            if time.monotonic() >= deadline:
+                raise LisaException("Timed out waiting for ARM request")
             token = self.platform.credential.get_token(f"{self.endpoint}/.default")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LisaException("Timed out waiting for ARM request")
             response = self.session.request(
                 method,
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {token.token}"},
-                timeout=60,
+                timeout=min(60, remaining),
                 allow_redirects=False,
             )
             retryable = response.status_code == 429 or (
@@ -93,7 +136,13 @@ class _Arm:
             )
             if not retryable or time.monotonic() >= deadline:
                 break
-            time.sleep(min(30, max(1, int(response.headers.get("Retry-After", "15")))))
+            time.sleep(
+                min(
+                    30,
+                    max(1, int(response.headers.get("Retry-After", "15"))),
+                    max(0, deadline - time.monotonic()),
+                )
+            )
         if allow_missing and response.status_code == 404:
             return response
         if not 200 <= response.status_code < 300:
@@ -151,7 +200,7 @@ class _Arm:
                     not state and response.status_code == 200
                 )
 
-            _wait(resource, complete, self.timeout)
+            self.wait(resource, complete)
         elif response.status_code == 202:
             raise LisaException(f"ARM accepted {resource} without a polling URL")
 
@@ -269,7 +318,7 @@ class _Scenario:
             f"{context.resource_group_name}/providers/Microsoft.Compute/"
             f"virtualMachines/{context.vm_name}"
         )
-        self.source_rg = self.source_id.split("/providers/")[0]
+        self.source_rg = self.source_id.split("/providers/", maxsplit=1)[0]
         self.recovery_rg = (
             f"/subscriptions/{platform.subscription_id}/resourceGroups/{self.name}"
         )
@@ -777,13 +826,16 @@ class _Scenario:
             item_id + "/remove",
             {"properties": {"disableProtectionReason": "NotSpecified"}},
         )
-        _wait(
+        self.arm.wait(
             "disable replication",
             lambda: not self.arm.get(item_id, allow_missing=True),
-            self.settings.operation_timeout,
         )
 
     def _cleanup(self) -> None:
+        with self.arm.cleanup_mode():
+            self._cleanup_resources()
+
+    def _cleanup_resources(self) -> None:
         errors = []
         for node in self.nodes:
             try:
@@ -914,6 +966,7 @@ class Asr540(TestSuite):
         variables: Dict[str, Any],
     ) -> None:
         settings = _Settings.from_variables(variables)
-        if node.os.information.version.major != 22:
+        version = node.os.information.version
+        if version.major != 22 or version.minor != 4:
             raise SkippedException("The initial ASR 540 pilot targets Ubuntu 22.04")
         _Scenario(platform, environment, node, log, settings).run()

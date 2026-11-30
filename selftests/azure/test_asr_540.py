@@ -1,17 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import requests
 import yaml
-from microsoft.testsuites.azure.asr_540 import _Arm, _disk_inputs, _Scenario, _Settings
 
 from lisa import schema
+from lisa.microsoft.testsuites.azure.asr_540 import (
+    Asr540,
+    _Arm,
+    _disk_inputs,
+    _Scenario,
+    _Settings,
+)
 from lisa.testselector import select_testcases
 from lisa.testsuite import get_cases_metadata
 from lisa.util import LisaException, SkippedException
@@ -81,6 +88,29 @@ class Asr540SettingsTestCase(TestCase):
         with self.assertRaises(SkippedException):
             _Settings.from_variables({})
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540._Scenario")
+    def test_only_ubuntu_22_04_starts_the_scenario(self, scenario: Mock) -> None:
+        suite = object.__new__(cast(Any, Asr540).__wrapped__)
+        node = Mock()
+        for major, minor in ((22, 10), (24, 4), (22, 4)):
+            with self.subTest(major=major, minor=minor):
+                scenario.reset_mock()
+                node.os.information.version = Mock(major=major, minor=minor)
+                arguments = {
+                    "environment": Mock(),
+                    "node": node,
+                    "platform": Mock(),
+                    "log": Mock(),
+                    "variables": _variables(),
+                }
+                if (major, minor) == (22, 4):
+                    suite.verify_asr_540(**arguments)
+                    scenario.return_value.run.assert_called_once()
+                else:
+                    with self.assertRaises(SkippedException):
+                        suite.verify_asr_540(**arguments)
+                    scenario.assert_not_called()
+
     def test_enabled_run_rejects_missing_settings(self) -> None:
         variables = _variables()
         del variables["asr_primary_cache_id"]
@@ -137,7 +167,7 @@ class Asr540ArmTestCase(TestCase):
             self.arm.get("https://example.invalid/operation")
         self.arm.session.request.assert_not_called()
 
-    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     def test_waits_for_async_success(self, sleep: Mock) -> None:
         self.arm.session.request.side_effect = [
             _response(
@@ -184,7 +214,84 @@ class Asr540ArmTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "polling URL"):
             self.arm.operation("POST", "/test")
 
-    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+        side_effect=[None, LisaException("Tasks are cancelled")],
+    )
+    def test_normal_operation_polling_remains_cancellable(
+        self, cancelled: Mock
+    ) -> None:
+        self.arm.session.request.return_value = _response(
+            202, {}, {"Azure-AsyncOperation": "https://management.azure.com/op"}
+        )
+        with self.assertRaisesRegex(LisaException, "cancelled"):
+            self.arm.operation("POST", "/test")
+        self.arm.session.request.assert_called_once()
+        self.assertEqual(2, cancelled.call_count)
+
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+        side_effect=LisaException("Tasks are cancelled"),
+    )
+    def test_cleanup_polling_has_a_shared_deadline(self, cancelled: Mock) -> None:
+        self.arm.timeout = 1
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            _response(200, {"status": "InProgress"}),
+        ]
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep", side_effect=advance
+        ):
+            with self.arm.cleanup_mode():
+                with self.assertRaisesRegex(LisaException, "Timed out"):
+                    self.arm.operation("DELETE", "/owned-rg")
+                with self.assertRaisesRegex(LisaException, "Timed out"):
+                    self.arm.get("/another-resource")
+        self.assertEqual(2, self.arm.session.request.call_count)
+        self.assertEqual(1, clock[0])
+        cancelled.assert_not_called()
+        with self.assertRaisesRegex(LisaException, "cancelled"):
+            self.arm.get("/test")
+
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+        side_effect=LisaException("Tasks are cancelled"),
+    )
+    def test_cleanup_throttling_cannot_outlive_the_deadline(
+        self, cancelled: Mock
+    ) -> None:
+        self.arm.timeout = 1
+        self.arm.session.request.return_value = _response(
+            429, {}, {"Retry-After": "120"}
+        )
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep", side_effect=advance
+        ):
+            with self.arm.cleanup_mode():
+                with self.assertRaisesRegex(LisaException, "Timed out"):
+                    self.arm.get("/test")
+        self.arm.session.request.assert_called_once()
+        self.assertLessEqual(self.arm.session.request.call_args.kwargs["timeout"], 1)
+        self.assertEqual(1, clock[0])
+        cancelled.assert_not_called()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     def test_waits_for_resource_provisioning_not_just_http_success(
         self, sleep: Mock
     ) -> None:
@@ -202,6 +309,8 @@ class Asr540ScenarioTestCase(TestCase):
     def setUp(self) -> None:
         self.scenario = object.__new__(_Scenario)
         self.scenario.arm = Mock()
+        self.scenario.arm.cleanup_mode.return_value = nullcontext()
+        self.scenario.arm.wait.side_effect = lambda description, action: action()
         self.scenario.settings = _Settings.from_variables(_variables())
         self.scenario.log = Mock()
         self.scenario.item_id = _PRIMARY + "/replicationProtectedItems/test"
@@ -251,7 +360,7 @@ class Asr540ScenarioTestCase(TestCase):
             node.execute.return_value.exit_code = 0
             self.scenario._validate(node)
 
-    @patch("microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     def test_validation_waits_for_data_disk_mount_after_boot(self, sleep: Mock) -> None:
         self.scenario.kernel = "kernel"
         self.scenario.mount = "/scratch"
@@ -267,9 +376,9 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._validate(node)
         sleep.assert_called_once()
 
-    @patch("microsoft.testsuites.azure.asr_540.Features")
-    @patch("microsoft.testsuites.azure.asr_540.Node.create")
-    @patch("microsoft.testsuites.azure.asr_540.get_node_context")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.Features")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.Node.create")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
     def test_attach_wraps_existing_vm_without_deploying_another(
         self, context: Mock, create: Mock, features: Mock
     ) -> None:
@@ -428,6 +537,61 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual(self.scenario.item_id + "/remove", calls[0].args[1])
         self.assertEqual(("DELETE", "/owned-rg"), calls[1].args)
 
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+        side_effect=LisaException("Tasks are cancelled"),
+    )
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_cancellation_still_cleans_test_failover_protection_and_group(
+        self, sleep: Mock, cancelled: Mock
+    ) -> None:
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
+        self.scenario.arm = _Arm(platform, 60)
+        self.scenario.arm.session = Mock()
+        self.scenario.nodes = []
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = True
+        self.scenario.recovery_rg = "/owned-rg"
+        accepted = _response(202, {}, {"Location": "https://management.azure.com/op"})
+        running = _response(200, {"status": "InProgress"})
+        succeeded = _response(200, {"status": "Succeeded"})
+        self.scenario.arm.session.request.side_effect = [
+            _response(
+                200, {"properties": {"allowedOperations": ["TestFailoverCleanup"]}}
+            ),
+            accepted,
+            running,
+            succeeded,
+            accepted,
+            running,
+            succeeded,
+            _response(404, {}),
+            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
+            accepted,
+            running,
+            succeeded,
+        ]
+        self.scenario._cleanup()
+        mutations = [
+            (call.args[0], call.args[1].split("?")[0])
+            for call in self.scenario.arm.session.request.call_args_list
+            if call.args[0] != "GET"
+        ]
+        endpoint = "https://management.azure.com"
+        self.assertEqual(
+            [
+                ("POST", endpoint + self.scenario.item_id + "/testFailoverCleanup"),
+                ("POST", endpoint + self.scenario.item_id + "/remove"),
+                ("DELETE", endpoint + "/owned-rg"),
+            ],
+            mutations,
+        )
+        self.assertEqual(3, sleep.call_count)
+        cancelled.assert_not_called()
+        with self.assertRaisesRegex(LisaException, "cancelled"):
+            self.scenario.arm.get("/test")
+
     def test_cleanup_rejects_recovery_group_without_ownership_tag(self) -> None:
         self.scenario.nodes = []
         self.scenario.protection_started = False
@@ -479,7 +643,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._cleanup.assert_called_once()
         self.scenario.arm.session.close.assert_called_once()
 
-    @patch("microsoft.testsuites.azure.asr_540.get_node_context")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
     def test_full_flow_returns_to_original_vm_and_switches_both_ways(
         self, context: Mock
     ) -> None:
