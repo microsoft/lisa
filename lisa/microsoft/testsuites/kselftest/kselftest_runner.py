@@ -33,8 +33,8 @@ def _kill_session(session_id: int) -> None:
     # misses orphaned children that still own its output pipe.
     for stat_path in Path("/proc").glob("[0-9]*/stat"):
         try:
-            stat = stat_path.read_text(encoding="utf-8")
-            fields = stat.rsplit(")", 1)[1].split()
+            stat = stat_path.read_bytes()
+            fields = stat.rsplit(b")", 1)[1].split()
             if int(fields[3]) == session_id:
                 os.kill(int(stat_path.parent.name), signal.SIGKILL)
         except (FileNotFoundError, ProcessLookupError):

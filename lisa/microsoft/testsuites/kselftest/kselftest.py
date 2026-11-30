@@ -252,15 +252,20 @@ class Kselftest(Tool):
             env_var_dict["TMPDIR"] = new_tmp_path
             self._log.debug(f"Kselftest set TMPDIR to {new_tmp_path}!")
 
-        self._run_tests(
-            result_file=result_file,
-            work_dir=work_dir,
-            run_test_as_root=run_test_as_root,
-            run_collections=run_collections,
-            skip_tests=skip_tests,
-            timeout=timeout,
-            env_var_dict=env_var_dict,
-        )
+        execution_error: Optional[Exception] = None
+        try:
+            self._run_tests(
+                result_file=result_file,
+                work_dir=work_dir,
+                run_test_as_root=run_test_as_root,
+                run_collections=run_collections,
+                skip_tests=skip_tests,
+                timeout=timeout,
+                env_var_dict=env_var_dict,
+            )
+        except Exception as error:
+            # The runner saves partial TAP results even when its budget expires.
+            execution_error = error
 
         # Allow read permissions for "others" to remote copy the file
         # kselftest-results.txt
@@ -282,6 +287,8 @@ class Kselftest(Tool):
             results = self._parse_results(result_output)
 
         if not results:
+            if execution_error is not None:
+                raise execution_error
             raise LisaException("tests did not run, kselftest-results.txt is empty")
 
         # assert that all tests passed
@@ -300,6 +307,9 @@ class Kselftest(Tool):
                 test_status=result.status,
                 other_fields=info,
             )
+
+        if execution_error is not None:
+            raise execution_error
 
         # assert that none of the tests failed
         assert_that(failed_tests).described_as("kselftests failed").is_empty()
