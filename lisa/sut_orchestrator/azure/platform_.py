@@ -1750,6 +1750,21 @@ class AzurePlatform(Platform):
             node_name = f"{name_prefix}-n{index}"
         return truncate_keep_prefix(node_name, 50, node_name[:5])
 
+    def _resolve_gallery_image_is_linux(
+        self,
+        is_linux: Optional[bool],
+        image: Union[SharedImageGallerySchema, CommunityGalleryImageSchema],
+    ) -> Optional[bool]:
+        if is_linux is not None:
+            return is_linux
+
+        os_type = str(image.query_platform(self).os_type).lower()
+        if os_type == "linux":
+            return True
+        if os_type == "windows":
+            return False
+        return None
+
     def _create_node_runbook(
         self,
         index: int,
@@ -1811,10 +1826,17 @@ class AzurePlatform(Platform):
             azure_node_runbook.marketplace = None
             azure_node_runbook.community_gallery_image = None
             azure_node_runbook.shared_gallery.resolve_version(self)
+            azure_node_runbook.is_linux = self._resolve_gallery_image_is_linux(
+                azure_node_runbook.is_linux, azure_node_runbook.shared_gallery
+            )
             azure_node_runbook.update_raw()
         elif azure_node_runbook.community_gallery_image:
             azure_node_runbook.marketplace = None
             azure_node_runbook.community_gallery_image.resolve_version(self)
+            azure_node_runbook.is_linux = self._resolve_gallery_image_is_linux(
+                azure_node_runbook.is_linux,
+                azure_node_runbook.community_gallery_image,
+            )
             azure_node_runbook.update_raw()
         elif not azure_node_runbook.marketplace:
             # set to default marketplace, if nothing specified
@@ -1823,7 +1845,7 @@ class AzurePlatform(Platform):
             # marketplace value is already set in runbook
             ...
 
-        if azure_node_runbook.marketplace:
+        if azure_node_runbook.marketplace and azure_node_runbook.is_linux is None:
             # resolve "latest" to specified version
             # _resolve_marketplace_image may return a cached result,
             #   avoid overriding image properties by only setting the version
