@@ -1765,6 +1765,26 @@ class AzurePlatform(Platform):
             return False
         return None
 
+    def _resolve_marketplace_image_is_linux(
+        self,
+        is_linux: Optional[bool],
+        location: str,
+        image: AzureVmMarketplaceSchema,
+    ) -> Optional[bool]:
+        # Resolve "latest" even when the OS type was configured explicitly.
+        image.version = self._resolve_marketplace_image(location, image).version
+        if is_linux is not None:
+            return is_linux
+
+        image_info = self.get_image_info(location, image)
+        if (
+            image_info
+            and image_info.os_disk_image
+            and image_info.os_disk_image.operating_system == "Windows"
+        ):
+            return False
+        return is_linux
+
     def _create_node_runbook(
         self,
         index: int,
@@ -1845,24 +1865,12 @@ class AzurePlatform(Platform):
             # marketplace value is already set in runbook
             ...
 
-        if azure_node_runbook.marketplace and azure_node_runbook.is_linux is None:
-            # resolve "latest" to specified version
-            # _resolve_marketplace_image may return a cached result,
-            #   avoid overriding image properties by only setting the version
-            azure_node_runbook.marketplace.version = self._resolve_marketplace_image(
-                azure_node_runbook.location, azure_node_runbook.marketplace
-            ).version
-            image_info = self.get_image_info(
-                azure_node_runbook.location, azure_node_runbook.marketplace
+        if azure_node_runbook.marketplace:
+            azure_node_runbook.is_linux = self._resolve_marketplace_image_is_linux(
+                azure_node_runbook.is_linux,
+                azure_node_runbook.location,
+                azure_node_runbook.marketplace,
             )
-            # retrieve the os type for arm template.
-            if (
-                image_info
-                and image_info.os_disk_image
-                and image_info.os_disk_image.operating_system == "Windows"
-            ):
-                # TODO: Move this to an AzureImageSchema property
-                azure_node_runbook.is_linux = False
 
         if azure_node_runbook.is_linux is None:
             # fill it default value
