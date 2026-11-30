@@ -15,6 +15,8 @@ from lisa.tools.lspci import CONTROLLER_ID_DICT, VENDOR_ID_MICROSOFT, PciDevice
 from lisa.util import constants
 
 FEATURE_NAME_GPU = "Gpu"
+# Hyper-V PCI Express passthrough interface type (HV_PCIE_GUID in linux/hyperv.h).
+VMBUS_PCI_CLASS_ID = "44c4f61d-4444-4400-9d52-802e27ede19f"
 
 
 @dataclass_json()
@@ -76,7 +78,7 @@ class Gpu(Feature):
         )
         device_list = self._node.tools[Lsvmbus].get_device_channels(force_run=True)
         for device in device_list:
-            if device.class_id.lower() != "44c4f61d-4444-4400-9d52-802e27ede19f":
+            if device.class_id.lower() != VMBUS_PCI_CLASS_ID:
                 continue
             # Instance IDs are not GPU model identifiers. Inspect PCI endpoints
             # beneath each VMBus channel so bridges are not counted as GPUs.
