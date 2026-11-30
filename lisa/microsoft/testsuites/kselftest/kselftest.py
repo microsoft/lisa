@@ -235,6 +235,11 @@ class Kselftest(Tool):
 
         result_file_name = "kselftest-results.txt"
         result_file = f"{result_directory}/{result_file_name}"
+        self.node.execute(
+            f": > {quote(result_file)}",
+            sudo=run_test_as_root,
+            shell=True,
+        ).assert_exit_code(message="failed to initialize kselftest results")
 
         if self._tar_file_path:
             work_dir = PurePosixPath(self._installed_path)
@@ -267,24 +272,29 @@ class Kselftest(Tool):
             # The runner saves partial TAP results even when its budget expires.
             execution_error = error
 
-        # Allow read permissions for "others" to remote copy the file
-        # kselftest-results.txt
-        chmod = self.node.tools[Chmod]
-        chmod.update_folder(result_file, "644")
+        try:
+            # Allow read permissions for "others" to remote copy the file
+            # kselftest-results.txt
+            chmod = self.node.tools[Chmod]
+            chmod.update_folder(result_file, "644")
 
-        # copy kselftest-results.txt from remote to local node for processing results
-        remote_copy = self.node.tools[RemoteCopy]
-        remote_copy.copy_to_local(
-            PurePosixPath(result_file), PurePath(log_path), False, False
-        )
+            # Copy the remote results locally for processing.
+            remote_copy = self.node.tools[RemoteCopy]
+            remote_copy.copy_to_local(
+                PurePosixPath(result_file), PurePath(log_path), False, False
+            )
 
-        local_kselftest_results_path = PurePath(log_path) / result_file_name
+            local_kselftest_results_path = PurePath(log_path) / result_file_name
 
-        # parse results from local_kselftest_results_path file
-        # read the file
-        with open(local_kselftest_results_path, encoding="utf8") as f:
-            result_output = f.read()
-            results = self._parse_results(result_output)
+            # parse results from local_kselftest_results_path file
+            # read the file
+            with open(local_kselftest_results_path, encoding="utf8") as f:
+                result_output = f.read()
+                results = self._parse_results(result_output)
+        except Exception as recovery_error:
+            if execution_error is not None:
+                raise execution_error from recovery_error
+            raise
 
         if not results:
             if execution_error is not None:

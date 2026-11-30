@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 def _get_timeout(runner: Path, collection: str) -> int:
@@ -42,12 +42,18 @@ def _kill_session(session_id: int) -> None:
             continue
 
 
-def _run_test(runner: Path, test: str, timeout: float) -> Tuple[str, bool]:
+def _run_test(
+    runner: Path, test: str, timeout: float, no_error_on_fail: bool
+) -> Tuple[str, bool, Optional[RuntimeError]]:
     timed_out = False
+    command = [str(runner)]
+    if no_error_on_fail:
+        command.append("-f")
+    command.extend(["-t", test])
     # A regular file keeps leaked descriptors from blocking output collection.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
         process = subprocess.Popen(
-            [str(runner), "-f", "-t", test],
+            command,
             stdout=output,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -62,15 +68,29 @@ def _run_test(runner: Path, test: str, timeout: float) -> Tuple[str, bool]:
         output.seek(0)
         result = output.read()
 
-    if not timed_out and process.returncode != 0:
-        raise RuntimeError(
+    # Older runners lack -f and can return KSFT_FAIL/KSFT_SKIP for TAP outcomes.
+    test_exit = not no_error_on_fail and (
+        (
+            process.returncode == 1
+            and re.search(r"^not ok\s+\d+\s+selftests:", result, re.MULTILINE)
+        )
+        or (
+            process.returncode == 4
+            and re.search(r"^ok\s+\d+\s+selftests:.*#\s*SKIP\b", result, re.MULTILINE)
+        )
+    )
+    execution_error = None
+    if not timed_out and process.returncode != 0 and not test_exit:
+        execution_error = RuntimeError(
             f"kselftest runner failed for {test}, exit={process.returncode}:\n{result}"
         )
-    if not timed_out and not re.search(
+    elif not timed_out and not re.search(
         r"^(?:not ok|ok)\s+\d+\s+selftests:", result, re.MULTILINE
     ):
-        raise RuntimeError(f"kselftest runner produced no result for {test}:\n{result}")
-    return result, timed_out
+        execution_error = RuntimeError(
+            f"kselftest runner produced no result for {test}:\n{result}"
+        )
+    return result, timed_out, execution_error
 
 
 def run_tests(
@@ -82,6 +102,8 @@ def run_tests(
 ) -> None:
     deadline = time.monotonic() + timeout
     with result_file.open("a" if append else "w", encoding="utf-8") as log:
+        # Installed shell runners advertise this optional flag in their usage.
+        no_error_on_fail = b"--no-error-on-fail" in runner.read_bytes()
         for test in tests:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -92,7 +114,9 @@ def run_tests(
             hard_timeout = (
                 min(test_timeout + 10, remaining) if test_timeout else remaining
             )
-            output, timed_out = _run_test(runner, test, hard_timeout)
+            output, timed_out, execution_error = _run_test(
+                runner, test, hard_timeout, no_error_on_fail
+            )
             if timed_out:
                 output += (
                     f"\n# LISA: kselftest runner did not finish within "
@@ -103,6 +127,8 @@ def run_tests(
             log.write(output)
             log.flush()
             print(output, end="", flush=True)
+            if execution_error is not None:
+                raise execution_error
             if timed_out and hard_timeout == remaining:
                 raise TimeoutError("kselftest execution exceeded its overall timeout")
 
