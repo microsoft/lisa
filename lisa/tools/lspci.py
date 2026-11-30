@@ -301,6 +301,7 @@ class Lspci(Tool):
     # In such cases we need to retry after a short delay.
     @retry(KeyError, tries=30, delay=2)  # type: ignore
     def get_devices(self, force_run: bool = False) -> List[PciDevice]:
+        """Read PCI inventory with sudo diagnostics kept separate from stdout."""
         if (not self._pci_devices) or force_run:
             if not self._pciids_initialized:
                 # Ensure pci device ids and name mappings are updated.
@@ -331,6 +332,7 @@ class Lspci(Tool):
                 shell=True,
                 expected_exit_code=0,
                 sudo=True,
+                use_pty=False,
             )
             for pci_raw in result.stdout.splitlines():
                 pci_device_id_info = {}
@@ -350,6 +352,7 @@ class Lspci(Tool):
                 shell=True,
                 expected_exit_code=0,
                 sudo=True,
+                use_pty=False,
             )
             for pci_raw in result.stdout.splitlines():
                 pci_device = PciDevice(pci_raw)
