@@ -171,7 +171,8 @@ class Waagent(Tool):
         result = cat.run(waagent_conf_file, force_run=force_run, shell=True)
         if result.exit_code != 0:
             self._log.debug(
-                f"Cannot read {waagent_conf_file} without sudo: {result.stderr}. "
+                f"Initial read of {waagent_conf_file} failed "
+                f"(exit code {result.exit_code}): {result.stderr}. "
                 "Retrying with sudo."
             )
             result = cat.run(
