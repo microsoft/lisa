@@ -31,21 +31,42 @@ def _get_timeout(runner: Path, collection: str) -> int:
 def _kill_session(session_id: int) -> None:
     # The harness changes process groups, so killing only the runner's group
     # misses orphaned children that still own its output pipe.
-    for stat_path in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            stat = stat_path.read_bytes()
-            fields = stat.rsplit(b")", 1)[1].split()
-            if int(fields[3]) == session_id:
-                os.kill(int(stat_path.parent.name), signal.SIGKILL)
-        except (FileNotFoundError, ProcessLookupError):
-            # Processes can exit between listing /proc and sending the signal.
-            continue
+    cleanup_attempts = 10
+    for attempt in range(cleanup_attempts + 1):
+        members = []
+        for stat_path in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                stat = stat_path.read_bytes()
+                fields = stat.rsplit(b")", 1)[1].split()
+                if int(fields[3]) == session_id and fields[0] not in (
+                    b"Z",
+                    b"X",
+                    b"x",
+                ):
+                    members.append(int(stat_path.parent.name))
+            except (FileNotFoundError, ProcessLookupError):
+                # Processes can exit between listing /proc and reading stat.
+                continue
+        if not members:
+            return
+        if attempt == cleanup_attempts:
+            raise RuntimeError(
+                f"kselftest session {session_id} still has live processes: {members}"
+            )
+        for pid in members:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+        # Allow exits, then rescan for children forked during the previous pass.
+        time.sleep(0.05)
 
 
 def _run_test(
     runner: Path, test: str, timeout: float, no_error_on_fail: bool
-) -> Tuple[str, bool, Optional[RuntimeError]]:
+) -> Tuple[str, bool, Optional[Exception]]:
     timed_out = False
+    execution_error: Optional[Exception] = None
     command = [str(runner)]
     if no_error_on_fail:
         command.append("-f")
@@ -63,10 +84,23 @@ def _run_test(
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
-            _kill_session(process.pid)
-            process.wait(timeout=5)
+            try:
+                _kill_session(process.pid)
+            except (OSError, RuntimeError) as error:
+                execution_error = error
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                if execution_error is not None:
+                    error.__cause__ = execution_error
+                execution_error = error
+                if isinstance(error, subprocess.TimeoutExpired):
+                    timed_out = True
         output.seek(0)
         result = output.read()
+
+    if execution_error is not None:
+        return result, timed_out, execution_error
 
     # Older runners lack -f and can return KSFT_FAIL/KSFT_SKIP for TAP outcomes.
     test_exit = not no_error_on_fail and (
@@ -79,7 +113,6 @@ def _run_test(
             and re.search(r"^ok\s+\d+\s+selftests:.*#\s*SKIP\b", result, re.MULTILINE)
         )
     )
-    execution_error = None
     if not timed_out and process.returncode != 0 and not test_exit:
         execution_error = RuntimeError(
             f"kselftest runner failed for {test}, exit={process.returncode}:\n{result}"
@@ -118,9 +151,14 @@ def run_tests(
                 runner, test, hard_timeout, no_error_on_fail
             )
             if timed_out:
+                cleanup_result = (
+                    "process-session cleanup or reaping failed"
+                    if execution_error is not None
+                    else "cleaned up its process session"
+                )
                 output += (
                     f"\n# LISA: kselftest runner did not finish within "
-                    f"{hard_timeout:g} seconds; cleaned up its process session.\n"
+                    f"{hard_timeout:g} seconds; {cleanup_result}.\n"
                     f"not ok 1 selftests: {collection}: {name}"
                     f" # TIMEOUT {hard_timeout:g} seconds\n"
                 )

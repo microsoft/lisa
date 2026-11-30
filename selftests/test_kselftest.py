@@ -1,16 +1,18 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import functools
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
+from typing import Dict, Optional
 from unittest import TestCase
 from unittest.mock import MagicMock, call, mock_open, patch
 
 from lisa.messages import TestStatus
 from lisa.microsoft.testsuites.kselftest import kselftest, kselftest_runner
 from lisa.microsoft.testsuites.kselftest.kselftest import Kselftest
-from lisa.tools import Df, RemoteCopy
+from lisa.tools import Df, Python, RemoteCopy
 from lisa.util import LisaException
 from lisa.util.process import ExecutableResult
 
@@ -19,7 +21,10 @@ class KselftestTestCase(TestCase):
     def setUp(self) -> None:
         self.tool = Kselftest.__new__(Kselftest)
         self.node = MagicMock()
-        self.node.execute.return_value = MagicMock(spec=ExecutableResult)
+        # Python 3.9 rejects lazy mock attributes beginning with "assert".
+        self.node.execute.return_value = MagicMock(
+            spec=ExecutableResult, assert_exit_code=MagicMock()
+        )
         self.tool.node = self.node
         self.node.tools[Df].get_filesystem_available_space.return_value = 2
         self.tool._working_path = "."
@@ -85,29 +90,39 @@ class KselftestTestCase(TestCase):
                 publish.assert_called_once()
 
     def test_setup_failure_cannot_publish_stale_results(self) -> None:
+        def initialize(
+            artifact: Dict[str, Optional[str]], *args: object, **kwargs: object
+        ) -> MagicMock:
+            artifact["output"] = ""
+            return MagicMock(spec=ExecutableResult, assert_exit_code=MagicMock())
+
+        def read_results(artifact: Dict[str, Optional[str]]) -> str:
+            output = artifact["output"]
+            if output is None:
+                raise FileNotFoundError("no results file")
+            return output
+
         for stale_output in (None, "ok 1 selftests: pidfd: stale\n"):
             for setup_failure in ("listing", "filtering"):
                 with self.subTest(stale_output=stale_output, failure=setup_failure):
                     artifact = {"output": stale_output}
                     failure = AssertionError("failed to list tests")
-                    listing = MagicMock(spec=ExecutableResult, stdout="pidfd:test\n")
-
-                    def initialize(*args: object, **kwargs: object) -> MagicMock:
-                        artifact["output"] = ""
-                        return MagicMock(spec=ExecutableResult)
-
-                    def read_results() -> str:
-                        output = artifact["output"]
-                        if output is None:
-                            raise FileNotFoundError("no results file")
-                        return output
+                    listing = MagicMock(
+                        spec=ExecutableResult,
+                        stdout="pidfd:test\n",
+                        assert_exit_code=MagicMock(),
+                    )
 
                     if setup_failure == "listing":
                         listing.assert_exit_code.side_effect = failure
                     result_file = mock_open()
-                    result_file.return_value.read.side_effect = read_results
+                    result_file.return_value.read.side_effect = functools.partial(
+                        read_results, artifact
+                    )
                     with patch.object(
-                        self.node, "execute", side_effect=initialize
+                        self.node,
+                        "execute",
+                        side_effect=functools.partial(initialize, artifact),
                     ) as initialize_file, patch.object(
                         self.tool, "run", return_value=listing
                     ), patch(
@@ -178,6 +193,46 @@ class KselftestTestCase(TestCase):
                 self.tool.run_all(MagicMock(), ".")
 
         self.assertIs(context.exception, failure)
+
+    def test_helper_is_staged_outside_readonly_installation(self) -> None:
+        self.tool._installed_path = PurePosixPath("/opt/kselftest")
+        self.tool._command = self.tool._installed_path / "run_kselftest.sh"
+        self.tool._log = MagicMock()
+        working_path = PurePosixPath("/work/tools/kselftest")
+        helper = working_path / "lisa_kselftest_runner.py"
+        for run_as_root in (False, True):
+            with self.subTest(run_as_root=run_as_root), patch.object(
+                self.tool, "get_tool_path", return_value=working_path
+            ) as get_tool_path, patch.object(
+                self.tool,
+                "run",
+                return_value=MagicMock(
+                    spec=ExecutableResult,
+                    stdout="pidfd:test\n",
+                    assert_exit_code=MagicMock(),
+                ),
+            ):
+                self.node.tools[Python].run.return_value = MagicMock(
+                    spec=ExecutableResult, assert_exit_code=MagicMock()
+                )
+                self.tool._run_tests(
+                    result_file="/work/kselftest-results.txt",
+                    work_dir=self.tool._installed_path,
+                    run_test_as_root=run_as_root,
+                    run_collections=None,
+                    skip_tests=None,
+                    timeout=60,
+                    env_var_dict={},
+                )
+
+            get_tool_path.assert_called_once_with()
+            self.assertEqual(self.node.shell.copy.call_args.args[1], helper)
+            invocation = self.node.tools[Python].run.call_args
+            self.assertIn(str(helper), invocation.args[0])
+            self.assertIn(
+                "--runner /opt/kselftest/run_kselftest.sh", invocation.args[0]
+            )
+            self.assertEqual(invocation.kwargs["sudo"], run_as_root)
 
 
 class KselftestRunnerTestCase(TestCase):
@@ -292,6 +347,105 @@ class KselftestRunnerTestCase(TestCase):
         log.flush.assert_called_once()
         kill_session.assert_called_once_with(200)
 
+    def test_cleanup_failures_flush_captured_output_and_timeout_result(self) -> None:
+        captured = "ok 1 selftests: pidfd: preceding\n"
+        for failure_kind in ("reap", "session", "both"):
+            with self.subTest(failure_kind=failure_kind):
+                runner = MagicMock(spec=Path)
+                runner.read_bytes.return_value = b"--no-error-on-fail"
+                result_file = MagicMock(spec=Path)
+                process = MagicMock(pid=200, returncode=None)
+                reap_error = TimeoutExpired("runner", 5)
+                cleanup_error = RuntimeError("session still has live processes")
+                process.wait.side_effect = [
+                    TimeoutExpired("runner", 1),
+                    reap_error if failure_kind in ("reap", "both") else None,
+                ]
+                with patch.object(
+                    kselftest_runner, "_get_timeout", return_value=45
+                ), patch.object(
+                    kselftest_runner.tempfile,
+                    "TemporaryFile",
+                    return_value=StringIO(captured),
+                ), patch.object(
+                    kselftest_runner.subprocess, "Popen", return_value=process
+                ), patch.object(
+                    kselftest_runner,
+                    "_kill_session",
+                    side_effect=(
+                        cleanup_error if failure_kind in ("session", "both") else None
+                    ),
+                ), patch(
+                    "builtins.print"
+                ):
+                    with self.assertRaises((TimeoutExpired, RuntimeError)) as context:
+                        kselftest_runner.run_tests(
+                            runner, ["pidfd:hung"], result_file, 60
+                        )
+
+                expected_error = (
+                    cleanup_error if failure_kind == "session" else reap_error
+                )
+                self.assertIs(context.exception, expected_error)
+                if failure_kind == "both":
+                    self.assertIs(context.exception.__cause__, cleanup_error)
+                log = result_file.open.return_value.__enter__.return_value
+                output = log.write.call_args.args[0]
+                self.assertTrue(output.startswith(captured))
+                self.assertIn("not ok 1 selftests: pidfd: hung # TIMEOUT", output)
+                self.assertNotIn("cleaned up its process session", output)
+                log.flush.assert_called_once()
+                process.wait.assert_any_call(timeout=5)
+
+    def test_kill_session_rescans_for_children_forked_during_cleanup(self) -> None:
+        parent = MagicMock()
+        parent.parent.name = "201"
+        parent.read_bytes.return_value = b"201 (parent) S 1 201 200 0"
+        child = MagicMock()
+        child.parent.name = "202"
+        child.read_bytes.return_value = b"202 (child) S 1 202 200 0"
+        zombie = MagicMock()
+        zombie.parent.name = "202"
+        zombie.read_bytes.return_value = b"202 (child) Z 1 202 200 0"
+        unrelated = MagicMock()
+        unrelated.parent.name = "100"
+        unrelated.read_bytes.return_value = b"100 (host) S 1 100 100 0"
+        with patch.object(
+            Path,
+            "glob",
+            side_effect=[
+                [parent, unrelated],
+                [child, unrelated],
+                [zombie, unrelated],
+            ],
+        ) as scan, patch.object(kselftest_runner, "signal") as signals, patch.object(
+            kselftest_runner.os, "kill", create=True
+        ) as kill, patch.object(
+            kselftest_runner.time, "sleep"
+        ):
+            kselftest_runner._kill_session(200)
+
+        self.assertEqual(scan.call_count, 3)
+        self.assertEqual(
+            kill.call_args_list,
+            [call(201, signals.SIGKILL), call(202, signals.SIGKILL)],
+        )
+
+    def test_kill_session_reports_survivors_after_bounded_retries(self) -> None:
+        survivor = MagicMock()
+        survivor.parent.name = "201"
+        survivor.read_bytes.return_value = b"201 (blocked) D 1 201 200 0"
+        with patch.object(Path, "glob", return_value=[survivor]) as scan, patch.object(
+            kselftest_runner, "signal"
+        ), patch.object(kselftest_runner.os, "kill", create=True) as kill, patch.object(
+            kselftest_runner.time, "sleep"
+        ):
+            with self.assertRaisesRegex(RuntimeError, "201"):
+                kselftest_runner._kill_session(200)
+
+        self.assertEqual(kill.call_count, 10)
+        self.assertEqual(scan.call_count, 11)
+
     def test_kill_session_handles_non_utf8_names_and_embedded_parentheses(self) -> None:
         unrelated = MagicMock()
         unrelated.parent.name = "100"
@@ -307,10 +461,12 @@ class KselftestRunnerTestCase(TestCase):
         leader.read_bytes.return_value = b"200 (runner) S 1 200 200 0"
 
         with patch.object(
-            Path, "glob", return_value=[unrelated, member, leader]
+            Path, "glob", side_effect=[[unrelated, member, leader], []]
         ), patch.object(kselftest_runner, "signal") as signals, patch.object(
             kselftest_runner.os, "kill", create=True
-        ) as kill:
+        ) as kill, patch.object(
+            kselftest_runner.time, "sleep"
+        ):
             kselftest_runner._kill_session(200)
 
         self.assertEqual(
@@ -330,13 +486,15 @@ class KselftestRunnerTestCase(TestCase):
         leader.read_bytes.return_value = b"200 (runner) S 1 200 200 0"
 
         with patch.object(
-            Path, "glob", return_value=[vanished, member, leader]
+            Path, "glob", side_effect=[[vanished, member, leader], []]
         ), patch.object(kselftest_runner, "signal") as signals, patch.object(
             kselftest_runner.os,
             "kill",
             create=True,
             side_effect=[ProcessLookupError, None],
-        ) as kill:
+        ) as kill, patch.object(
+            kselftest_runner.time, "sleep"
+        ):
             kselftest_runner._kill_session(200)
 
         self.assertEqual(

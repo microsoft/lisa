@@ -397,7 +397,7 @@ class Kselftest(Tool):
             )
 
         self._log.debug(f"Running tests: {tests_to_run}")
-        runner_path = self._installed_path / "lisa_kselftest_runner.py"
+        runner_path = self.get_tool_path() / "lisa_kselftest_runner.py"
         self.node.shell.copy(
             PurePath(__file__).with_name("kselftest_runner.py"), runner_path
         )
