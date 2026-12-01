@@ -315,10 +315,10 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
                 f"handler codes {[status.code for status in statuses]}): {message}"
             )
             assert marker and marker in message, f"Missing fresh CSE output: {message}"
-            if self._version.count(".") >= 2:
-                assert AzureExtension.are_type_handler_versions_equal(
-                    self._version, view.type_handler_version or ""
-                ), f"Expected CSE {self._version}, got {view.type_handler_version}"
+        if self._version.count(".") >= 2:
+            assert AzureExtension.are_type_handler_versions_equal(
+                self._version, view.type_handler_version or ""
+            ), f"Expected CSE {self._version}, got {view.type_handler_version}"
         if "[stdout]\n" not in message:
             assert error, f"CSE status has no stdout: {message}"
             return "", ""
