@@ -958,13 +958,8 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
         maturity="preview",
     )
     def verify_runtime_policy(self) -> None:
-        try:
-            self._compute.virtual_machine_extensions.get(
-                self._rg, self._vm_name, self._extension_name
-            )
-        except ResourceNotFoundError:
-            marker = self._marker()
-            self._apply({"commandToExecute": f"echo {marker}"}, marker=marker)
+        marker = self._marker()
+        self._apply({"commandToExecute": f"echo {marker}"}, marker=marker)
         url = self._fixture()
         marker = self._marker()
         command = f"test ! -f {self._root}/unexpected && ./crlf.sh && echo {marker}"
