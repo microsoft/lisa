@@ -38,10 +38,9 @@ def _kill_session(session_id: int) -> None:
             try:
                 stat = stat_path.read_bytes()
                 fields = stat.rsplit(b")", 1)[1].split()
-                if int(fields[3]) == session_id and fields[0] not in (
-                    b"Z",
-                    b"X",
-                    b"x",
+                # Field 20 counts threads, including workers of a zombie leader.
+                if int(fields[3]) == session_id and (
+                    fields[0] not in (b"Z", b"X", b"x") or int(fields[17]) > 1
                 ):
                     members.append(int(stat_path.parent.name))
             except (FileNotFoundError, ProcessLookupError):

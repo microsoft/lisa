@@ -406,7 +406,9 @@ class KselftestRunnerTestCase(TestCase):
         child.read_bytes.return_value = b"202 (child) S 1 202 200 0"
         zombie = MagicMock()
         zombie.parent.name = "202"
-        zombie.read_bytes.return_value = b"202 (child) Z 1 202 200 0"
+        zombie.read_bytes.return_value = (
+            b"202 (child) Z 1 202 200 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123"
+        )
         unrelated = MagicMock()
         unrelated.parent.name = "100"
         unrelated.read_bytes.return_value = b"100 (host) S 1 100 100 0"
@@ -430,6 +432,36 @@ class KselftestRunnerTestCase(TestCase):
             kill.call_args_list,
             [call(201, signals.SIGKILL), call(202, signals.SIGKILL)],
         )
+
+    def test_kill_session_checks_workers_of_zombie_leaders_on_every_scan(self) -> None:
+        for thread_counts in ((2, 1), (1,), (3, 2, 1)):
+            with self.subTest(thread_counts=thread_counts):
+                leader = MagicMock()
+                leader.parent.name = "201"
+                leader.read_bytes.side_effect = [
+                    b"201 (zombie leader) Z 1 201 200 0 -1 "
+                    b"0 0 0 0 0 0 0 0 0 20 0 " + str(count).encode("ascii") + b" 0 123"
+                    for count in thread_counts
+                ]
+                unrelated = MagicMock()
+                unrelated.parent.name = "100"
+                unrelated.read_bytes.return_value = b"100 (host) Z 1 100 100 0"
+                with patch.object(
+                    Path, "glob", return_value=[leader, unrelated]
+                ) as scan, patch.object(
+                    kselftest_runner, "signal"
+                ) as signals, patch.object(
+                    kselftest_runner.os, "kill", create=True
+                ) as kill, patch.object(
+                    kselftest_runner.time, "sleep"
+                ):
+                    kselftest_runner._kill_session(200)
+
+                self.assertEqual(scan.call_count, len(thread_counts))
+                self.assertEqual(
+                    kill.call_args_list,
+                    [call(201, signals.SIGKILL)] * (len(thread_counts) - 1),
+                )
 
     def test_kill_session_reports_survivors_after_bounded_retries(self) -> None:
         survivor = MagicMock()
