@@ -278,6 +278,58 @@ class RebootTestCase(TestCase):
         self.sleep_mock.assert_not_called()
         self.run_mock.assert_not_called()
 
+    def test_retry_timeout_reports_prior_refusals_when_boot_time_is_unchanged(
+        self,
+    ) -> None:
+        def execute(command: str, **kwargs: object) -> ExecutableResult:
+            if command == "systemctl reboot -i":
+                if self.elapsed:
+                    self._advance_time(1)
+                    raise TimeoutError("retry systemctl timed out")
+                return _result(1, stderr="Interactive authentication required")
+            return _result(stdout="/sbin/reboot")
+
+        self.node.execute.side_effect = execute
+        self.run_mock.return_value = _result(
+            1, stdout="Operation inhibited by RPM", stderr="Transaction running"
+        )
+        self.boot_times.side_effect = [self.boot_time, self.boot_time]
+
+        with self.assertRaisesRegex(
+            LisaException, "node may not perform reboot"
+        ) as error:
+            self.reboot.reboot(time_out=6)
+
+        for diagnostic in (
+            "Interactive authentication required",
+            "Operation inhibited by RPM",
+            "Transaction running",
+            "retry systemctl timed out",
+        ):
+            self.assertIn(diagnostic, str(error.exception))
+        self.node.execute.assert_called_with(
+            "systemctl reboot -i", shell=True, sudo=True, timeout=1
+        )
+        self.run_mock.assert_called_once_with(force_run=True, sudo=True, timeout=10)
+        self.assertEqual(2, self.boot_times.call_count)
+        self.wait_stable.assert_not_called()
+
+    def test_retry_fallback_timeout_still_accepts_verified_reboot(self) -> None:
+        def run(**kwargs: object) -> ExecutableResult:
+            if self.elapsed:
+                self._advance_time(1)
+                raise TimeoutError("retry fallback timed out")
+            return _result(1, stderr="Operation inhibited by RPM")
+
+        self.node.execute.return_value = _result(1)
+        self.run_mock.side_effect = run
+
+        self.reboot.reboot(time_out=6)
+
+        self.assertEqual(2, self.boot_times.call_count)
+        self.assertEqual(2, self.run_mock.call_count)
+        self.run_mock.assert_called_with(force_run=True, sudo=True, timeout=1)
+
     def test_missing_status_or_command_timeout_still_checks_boot_time(self) -> None:
         timed_out = _result(1)
         timed_out.is_timeout = True
