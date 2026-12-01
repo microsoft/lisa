@@ -311,9 +311,14 @@ class Ip(Tool):
             or (result.stdout and "not exist" in result.stdout)
         )
 
+    def _get_address_fields(self, nic_name: str) -> Dict[str, str]:
+        result = self.run(
+            f"addr show {nic_name}", force_run=True, use_pty=False, expected_exit_code=0
+        )
+        return self._get_matched_dict(result.stdout)
+
     def get_mac(self, nic_name: str) -> str:
-        result = self.run(f"addr show {nic_name}", force_run=True, sudo=True)
-        matched = self._get_matched_dict(result.stdout)
+        matched = self._get_address_fields(nic_name)
         assert "mac" in matched, f"not find mac address for nic {nic_name}"
         return matched["mac"]
 
@@ -468,8 +473,7 @@ class Ip(Tool):
         self.up(name)
 
     def get_ip_address(self, nic_name: str) -> str:
-        result = self.run(f"addr show {nic_name}", force_run=True, sudo=True)
-        matched = self._get_matched_dict(result.stdout)
+        matched = self._get_address_fields(nic_name)
         assert "ip_addr" in matched, f"not find ip address for nic {nic_name}"
         return matched["ip_addr"]
 
@@ -490,8 +494,7 @@ class Ip(Tool):
         they usually include the host bits within the subnet mask.
         ex: '10.0.1.4/24'
         """
-        result = self.run(f"addr show {nic_name}", force_run=True, sudo=True)
-        matched = self._get_matched_dict(result.stdout)
+        matched = self._get_address_fields(nic_name)
         assert "ip_addr" in matched, f"not find ip address for nic {nic_name}"
         assert "subnet_mask" in matched, f"not find subnet_mask for nic {nic_name}"
 

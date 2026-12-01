@@ -1,3 +1,4 @@
+import re
 import time
 from typing import List, cast
 
@@ -19,11 +20,16 @@ class Pidof(Tool):
             return False
 
     def get_pids(self, process_name: str, sudo: bool = False) -> List[str]:
-        pids = []
-        # it's fine to fail
-        result = self.run(process_name, force_run=True, shell=True, sudo=sudo)
-        if result.exit_code == 0:
-            pids = [x.strip() for x in result.stdout.split(" ")]
+        """Return positive PIDs only; reject malformed output before signaling."""
+        result = self.run(process_name, force_run=True, sudo=sudo, use_pty=False)
+        if result.exit_code == 1:
+            return []
+        result.assert_exit_code(message=result.stderr)
+        pids = result.stdout.split()
+        if not pids or not all(re.fullmatch(r"[1-9][0-9]*", pid) for pid in pids):
+            raise LisaException(
+                f"Invalid PID list from pidof {process_name}: {result.stdout!r}"
+            )
         return pids
 
     def wait_processes(

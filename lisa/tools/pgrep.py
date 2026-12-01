@@ -45,7 +45,7 @@ class Pgrep(Tool):
     def get_processes(self, process_identifier: str) -> List[ProcessInfo]:
         running_process: List[ProcessInfo] = []
         output = self.run(
-            f'-l "{process_identifier}"', sudo=True, force_run=True
+            f'-l "{process_identifier}"', sudo=True, force_run=True, use_pty=False
         ).stdout
         found_processes = find_patterns_in_lines(output, [self._process_map_regex])
         running_process.extend(
