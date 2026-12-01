@@ -122,7 +122,9 @@ class Reboot(Tool):
             return None
         return self.run(force_run=True, sudo=True, timeout=command_timeout)
 
-    def _request_reboot(self, time_out: float) -> Optional[str]:
+    def _request_reboot(
+        self, time_out: float, last_failure: List[str]
+    ) -> Optional[str]:
         timer = create_timer()
         systemctl_result = self.node.execute(
             "command -v systemctl", shell=True, sudo=True, no_info_log=True
@@ -171,6 +173,8 @@ class Reboot(Tool):
                 f"stdout: {result.stdout}; stderr: {result.stderr}"
             )
             failure = "; ".join(failures)
+            # Keep the last refusal available if a subsequent request raises.
+            last_failure[:] = [failure]
             output = f"{result.stdout}\n{result.stderr}".lower()
             if not any(
                 message in output
@@ -228,19 +232,22 @@ class Reboot(Tool):
             self.node.close()
             current_delta = date.current().replace(tzinfo=None) - last_boot_time
 
-    def _trigger_reboot(self, time_out: float) -> None:
+    def _trigger_reboot(self, time_out: float) -> Optional[str]:
         reboot_failure: Optional[str] = None
+        last_failure: List[str] = []
         try:
             # Reboot is not reliable, and sometime stuck,
             # like SUSE sles-15-sp1-sapcal gen1 2020.10.23.
             # In this case, use timeout to prevent hanging.
-            reboot_failure = self._request_reboot(time_out)
+            reboot_failure = self._request_reboot(time_out, last_failure)
         except Exception as e:
             # it doesn't matter to exceptions here. The system may reboot fast
             self._log.debug(f"ignorable exception on rebooting: {e}")
+            return "; ".join([*last_failure, str(e)])
 
         if reboot_failure is not None:
             raise LisaException(reboot_failure)
+        return None
 
     def _wait_for_reboot(
         self, last_boot_time: datetime, time_out: int, timer: Any
@@ -283,8 +290,15 @@ class Reboot(Tool):
 
         self._wait_before_reboot(last_boot_time)
         self._log.debug(f"rebooting with boot time: {last_boot_time}")
-        self._trigger_reboot(time_out - timer.elapsed(False))
-        self._wait_for_reboot(last_boot_time, time_out, timer)
+        request_error = self._trigger_reboot(time_out - timer.elapsed(False))
+        try:
+            self._wait_for_reboot(last_boot_time, time_out, timer)
+        except LisaException as e:
+            if request_error:
+                raise LisaException(
+                    f"{e} Last reboot request error: {request_error}"
+                ) from e
+            raise
 
 
 class WindowsReboot(Reboot):
