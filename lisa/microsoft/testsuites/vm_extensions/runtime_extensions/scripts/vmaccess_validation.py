@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-# Executed as root inside the Linux guest by Custom Script.
+# Executed as root inside the Linux guest by Custom Script on Python 3.6+.
 import base64
 import ctypes
 import ctypes.util
@@ -48,7 +48,9 @@ def _account_fingerprint(users: List[str], groups: List[str]) -> str:
 
 def _validate_sshd_config() -> None:
     command = ["/usr/sbin/sshd", "-t"]
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True
+    )
     if result.returncode:
         for directory in ("/run/sshd", "/var/run/sshd"):
             if result.stderr.strip() == (
@@ -56,7 +58,12 @@ def _validate_sshd_config() -> None:
             ):
                 # Socket-activated SSH may not have started its service yet.
                 Path(directory).mkdir(mode=0o755, exist_ok=True)
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
                 break
     _require(
         result.returncode == 0,
@@ -94,7 +101,7 @@ def _snapshot_state() -> Dict[str, Any]:
                 stdout=output,
                 stderr=subprocess.PIPE,
                 check=True,
-                text=True,
+                universal_newlines=True,
             )
     (directory / "state.json").write_text(
         json.dumps(
@@ -127,9 +134,10 @@ def _restore_state(request: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(
                 ["iptables-restore"],
                 stdin=source,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 check=True,
-                text=True,
+                universal_newlines=True,
             )
     for account in pwd.getpwall():
         if account.pw_name not in state["users"] and account.pw_name.startswith(
@@ -138,8 +146,9 @@ def _restore_state(request: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(
                 ["userdel", "-r", account.pw_name],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             )
     for group in grp.getgrall():
         if group.gr_name not in state["groups"] and group.gr_name.startswith(
@@ -148,8 +157,9 @@ def _restore_state(request: Dict[str, Any]) -> Dict[str, Any]:
             subprocess.run(
                 ["groupdel", group.gr_name],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             )
     for index, filename in enumerate(_STATE_FILES):
         destination = Path(filename)
@@ -165,14 +175,16 @@ def _restore_state(request: Dict[str, Any]) -> Dict[str, Any]:
     service = subprocess.run(
         ["systemctl", "list-unit-files", "ssh.service", "--no-legend"],
         check=True,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
     )
     subprocess.run(
         ["systemctl", "restart", "ssh" if "ssh.service" in service.stdout else "sshd"],
         check=True,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
     )
     _require(
         hmac.compare_digest(
@@ -263,8 +275,9 @@ def _validate_account(request: Dict[str, Any]) -> Dict[str, Any]:
         subprocess.run(
             ["ssh-keygen", "-l", "-f", str(authorized_keys)],
             check=True,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
         actual_keys = [
             _key_fields(line)
@@ -287,14 +300,16 @@ def _validate_account(request: Dict[str, Any]) -> Dict[str, Any]:
         listing = subprocess.run(
             ["sudo", "-l", "-U", username],
             check=True,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         ).stdout
         _require("ALL" in listing, "Expected administrator sudo permissions")
         result = subprocess.run(
             ["su", "-", username, "-c", "sudo -k; sudo -n true"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
         if request["passwordless"]:
             _require("NOPASSWD" in listing, "Missing passwordless sudo permission")
@@ -331,14 +346,16 @@ def _generate_key(request: Dict[str, Any]) -> Dict[str, Any]:
                     "1",
                 ],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             )
             public_key = subprocess.run(
                 ["ssh-keygen", "-y", "-f", private_key],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             ).stdout.strip()
             setting = Path(certificate).read_text()
         else:
@@ -355,8 +372,9 @@ def _generate_key(request: Dict[str, Any]) -> Dict[str, Any]:
                     "",
                 ],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             )
             public_key = Path(private_key + ".pub").read_text().strip()
             setting = public_key
@@ -364,8 +382,9 @@ def _generate_key(request: Dict[str, Any]) -> Dict[str, Any]:
                 setting = subprocess.run(
                     ["ssh-keygen", "-e", "-f", private_key + ".pub"],
                     check=True,
-                    capture_output=True,
-                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
                 ).stdout
         return {"setting": setting, "public_key": public_key}
 
@@ -384,8 +403,9 @@ def _run(request: Dict[str, Any]) -> Dict[str, Any]:
     if operation == "command":
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", request["script"]],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
         _require(
             result.returncode == request.get("expected_exit_code", 0),

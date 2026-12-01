@@ -713,10 +713,11 @@ LISA deletes individual test VMs, NICs, and disks from this specified group;
 the group and shared networking remain. Do not run multiple validation jobs
 concurrently against the same group. Supply ``subscription_id``
 and ``admin_password`` for Azure deployment;
-no inbound guest access is needed. The guest must already provide Python 3,
-libcrypt, sudo, OpenSSL, and OpenSSH key/configuration utilities; validation does
-not download scripts or install packages. The helper is sent inline using Azure's
-protected settings, and each invocation must return a unique completion marker
+no inbound guest access is needed. The guest must already provide Python 3.6 or
+newer, libcrypt, sudo, OpenSSL, and OpenSSH key/configuration utilities;
+validation does not download scripts or install packages. This guest interpreter
+requirement is separate from LISA's runner-side Python requirement. The helper is
+sent inline using Azure's protected settings, and each invocation must return a unique completion marker
 through the extension instance view. Both VMAccess and the validation Custom
 Script extension are removed during case cleanup.
 
