@@ -327,19 +327,16 @@ class Nvmecli(Tool):
         return device_paths_namespace_ids
 
     def _get_list_json(self, force_run: bool = False) -> Dict[str, Any]:
-        # The captured stdout can occasionally be truncated even though the
-        # command exits with 0, e.g. sudo-rs in use_pty mode may drop the tail
-        # of the output when the command exits right after writing it, or drop
-        # it entirely. Re-run the command instead of failing on the first empty
-        # or incomplete JSON.
+        # Keep sudo diagnostics on stderr. Retry empty or incomplete captures
+        # even if nvme exits successfully.
         attempts = 3
         last_error = ""
         empty_count = 0
         for attempt in range(1, attempts + 1):
             nvme_list = self.run(
-                "list -o json 2>/dev/null",
-                shell=True,
+                "list -o json",
                 sudo=True,
+                use_pty=False,
                 force_run=force_run or attempt > 1,
                 no_error_log=True,
             )

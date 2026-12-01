@@ -67,11 +67,10 @@ class Find(Tool):
         ignore_not_exist: bool = False,
         force_run: bool = True,
     ) -> List[str]:
-        if not self.node.tools[Ls].path_exists(str(start_path), sudo=sudo):
-            if ignore_not_exist:
-                return []
-            else:
-                raise LisaException(f"Path {start_path} does not exist.")
+        if not ignore_not_exist and not self.node.tools[Ls].path_exists(
+            str(start_path), sudo=sudo
+        ):
+            raise LisaException(f"Path {start_path} does not exist.")
 
         cmd = str(start_path)
 
@@ -84,11 +83,20 @@ class Find(Tool):
         # for possibility of newline character in the file/folder name.
         cmd += " -print0"
 
-        result = self.run(cmd, sudo=sudo, shell=True, force_run=force_run)
-        if ignore_not_exist and "No such file or directory" in result.stdout:
-            return []
-        else:
-            result.assert_exit_code()
+        result = self.run(
+            cmd, sudo=sudo, shell=True, force_run=force_run, use_pty=False
+        )
+        if result.exit_code != 0:
+            errors = [
+                line for line in result.stderr.splitlines() if line.startswith("find:")
+            ]
+            if (
+                ignore_not_exist
+                and errors
+                and all(line.endswith("No such file or directory") for line in errors)
+            ):
+                return []
+            result.assert_exit_code(message=result.stderr)
         return list(filter(None, result.stdout.split("\x00")))
 
 

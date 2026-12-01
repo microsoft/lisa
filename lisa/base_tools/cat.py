@@ -19,15 +19,16 @@ class Cat(Tool):
         sudo: bool = False,
         no_debug_log: bool = False,
     ) -> str:
-        # Run `cat <file>`
+        """Return file contents without including sudo diagnostics."""
         result = self.run(
             file,
             force_run=force_run,
             sudo=sudo,
             shell=True,
             no_debug_log=no_debug_log,
+            use_pty=False,
         )
-        result.assert_exit_code(message=f"Error : {result.stdout}")
+        result.assert_exit_code(message=result.stderr)
         return result.stdout
 
     # Returns string composed of lines in file that contain grep_string
@@ -45,7 +46,9 @@ class Cat(Tool):
             params = f'{file} | grep -v "{grep_string}"'
         else:
             params = f'{file} | grep "{grep_string}"'
-        result = self.run(params, force_run=force_run, sudo=sudo, shell=True)
+        result = self.run(
+            params, force_run=force_run, sudo=sudo, shell=True, use_pty=False
+        )
         if not ignore_error:
-            result.assert_exit_code(message=f"Error : {result.stdout}")
+            result.assert_exit_code(message=result.stderr)
         return result.stdout
