@@ -27,6 +27,7 @@ from .find import Find
 from .ip import Ip
 from .lscpu import Lscpu
 from .make import Make
+from .pkgconfig import Pkgconfig
 from .tar import Tar
 
 
@@ -716,9 +717,6 @@ class Ethtool(Tool):
                 f"building ethtool {self._rx_cqe_ethtool_version} is supported "
                 "only on Debian-family, RPM-family, and SUSE systems",
             )
-        mnl_cflags = (
-            "-I/usr/include/libmnl" if isinstance(posix_os, Suse) else "-I/usr/include"
-        )
         # Install the compiler and build tool in the same transaction as the
         # development headers. This avoids a second package operation against
         # fast-moving mirrors after repository metadata has been refreshed.
@@ -727,6 +725,8 @@ class Ethtool(Tool):
             # Some minimal RPM images do not pull the linker and C runtime
             # headers in with gcc.
             build_packages.extend(["binutils", "glibc-devel"])
+        if isinstance(posix_os, Suse):
+            build_packages.append("pkg-config")
         if isinstance(posix_os, CBLMariner):
             # Azure Linux does not pull the userspace Linux API headers in
             # with glibc-devel.
@@ -758,6 +758,21 @@ class Ethtool(Tool):
                 )
 
         posix_os.install_packages(build_packages, extra_args=package_extra_args)
+        mnl_cflags = "-I/usr/include"
+        if isinstance(posix_os, Suse):
+            mnl_cflags = (
+                self.node.tools[Pkgconfig]
+                .run(
+                    "--cflags libmnl",
+                    force_run=True,
+                    expected_exit_code=0,
+                    expected_exit_code_failure_message=(
+                        "Cannot read libmnl pkg-config metadata. Verify "
+                        "libmnl-devel and pkg-config's search path."
+                    ),
+                )
+                .stdout
+            )
         make = self.node.tools[Make]
         tar = self.node.tools[Tar]
         wget = self.node.tools[Wget]
