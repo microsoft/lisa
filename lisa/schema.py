@@ -1668,10 +1668,13 @@ class Platform(TypedSchema, ExtendableSchemaMixin):
     admin_private_key_file: str = ""
 
     guest_enabled: bool = False
+    guest_count_from_requirement: bool = False
     guests: List[Any] = field(default_factory=list)
 
     # no/False: means to delete the environment regardless case fail or pass
     # yes/always/True: means to keep the environment regardless case fail or pass
+    # nothing: same as no, and also delete LISA-deployed VM resources in a
+    #   user-specified resource group (Azure)
     keep_environment: Optional[Union[str, bool]] = constants.ENVIRONMENT_KEEP_NO
 
     # platform can specify a default environment requirement
@@ -1706,6 +1709,7 @@ class Platform(TypedSchema, ExtendableSchemaMixin):
             constants.ENVIRONMENT_KEEP_ALWAYS,
             constants.ENVIRONMENT_KEEP_FAILED,
             constants.ENVIRONMENT_KEEP_NO,
+            constants.ENVIRONMENT_KEEP_NOTHING,
         ]
         assert isinstance(self.keep_environment, str), (
             f"keep_environment should be {allow_list} or bool, "
