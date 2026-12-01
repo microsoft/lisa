@@ -74,9 +74,9 @@ def print_results(
     output_with_ending(f"    TOTAL    : {len(test_results)}")
     for key in TestStatus:
         count = result_count_dict.get(key, 0)
-        if key == TestStatus.ATTEMPTED and count == 0:
-            # attempted is confusing if user don't know it.
-            # so hide it if there is no attempted cases.
+        if key in (TestStatus.ATTEMPTED, TestStatus.EXPUNGED) and count == 0:
+            # attempted/expunged are confusing if user doesn't know them.
+            # so hide them if there are no such cases.
             continue
         output_with_ending(f"    {key.name:<9}: {count}")
 
@@ -259,14 +259,16 @@ class RootRunner(Action):
             cancel()
             raise e
         finally:
-            self._cleanup()
+            try:
+                self._cleanup()
+            finally:
+                if self._results_collector:
+                    results: List[TestResultMessageBase] = [
+                        x for x in self._results_collector.results.values()
+                    ]
+                    print_results(results, self._log.info)
 
         if self._results_collector:
-            results: List[TestResultMessageBase] = [
-                x for x in self._results_collector.results.values()
-            ]
-            print_results(results, self._log.info)
-
             if any(x.status == TestStatus.QUEUED for x in results):
                 # if there is any queued, it means there is some error in runner
                 raise LisaException(

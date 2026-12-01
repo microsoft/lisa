@@ -4,14 +4,14 @@
 import re
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, List, Pattern, Type
+from typing import Any, Dict, List, Pattern, Type
 
 from dataclasses_json import dataclass_json
 
 from lisa import schema, search_space
 from lisa.feature import Feature
 from lisa.features import Disk
-from lisa.operating_system import BSD
+from lisa.operating_system import BSD, Linux
 from lisa.schema import FeatureSettings
 from lisa.tools import Ls, Lspci, Nvmecli
 from lisa.tools.lspci import PciDevice
@@ -52,7 +52,6 @@ class Nvme(Feature):
     NVME_DEVICE_PATTERN = re.compile(r"/dev/nvme[0-9]+", re.M)
 
     _pci_device_name = "Non-Volatile memory controller"
-    _ls_devices: str = ""
 
     @classmethod
     def settings_type(cls) -> Type[schema.FeatureSettings]:
@@ -67,8 +66,7 @@ class Nvme(Feature):
 
     def get_devices(self) -> List[str]:
         devices_list = []
-        self._get_device_from_ls()
-        for row in self._ls_devices.splitlines():
+        for row in self._get_device_from_ls().splitlines():
             matched_result = self._device_pattern.match(row)
             if matched_result:
                 devices_list.append(matched_result.group("device_name"))
@@ -76,8 +74,7 @@ class Nvme(Feature):
 
     def get_namespaces(self) -> List[str]:
         namespaces = []
-        self._get_device_from_ls()
-        for row in self._ls_devices.splitlines():
+        for row in self._get_device_from_ls().splitlines():
             if isinstance(self._node.os, BSD):
                 matched_result = self._namespace_pattern_bsd.match(row)
             else:
@@ -129,7 +126,7 @@ class Nvme(Feature):
 
     # With disk controller type NVMe, OS disk along with all remote iSCSI devices
     # appears as NVMe.
-    # All remote data disks share the same NVMe controller as OS disk.
+    # Remote data disks may use additional controllers without attached namespaces.
     # This method removes OS disk and all remote disks from the list of NVMe devices.
     # Sample output of lsblk command on a ASAP enabled VM:
     # lisa [ ~ ]$ lsblk
@@ -154,8 +151,30 @@ class Nvme(Feature):
             # Try model-based detection first if nvme-cli is available,
             # as it's more reliable. If not, fallback to legacy behavior.
             nvme_cli = self._node.tools[Nvmecli]
-            device_models = nvme_cli.get_device_models()
+            device_models = nvme_cli.get_device_models(force_run=True)
             if device_models:
+                controller_models: Dict[str, str] = {}
+                if isinstance(self._node.os, Linux) and any(
+                    self.NVME_CONTROLLER_PATTERN.fullmatch(disk) for disk in disk_list
+                ):
+                    # Include controllers without namespaces, omitted by nvme list.
+                    result = self._node.execute(
+                        "for controller in /sys/class/nvme/nvme*; do "
+                        "printf '%s\\t' \"${controller##*/}\"; "
+                        'cat "$controller/model" || exit 1; done',
+                        shell=True,
+                    )
+                    result.assert_exit_code(
+                        message="Failed to read NVMe controller models from sysfs."
+                    )
+                    for line in result.stdout.splitlines():
+                        controller, separator, model = line.partition("\t")
+                        if not separator or not model.strip():
+                            raise LisaException(
+                                f"Invalid NVMe controller model output: {line!r}"
+                            )
+                        controller_models[f"/dev/{controller}"] = model.strip()
+
                 # Remove any disk whose model contains "NVMe Accelerator".
                 # device_models keys are namespace paths (e.g., /dev/nvme0n1).
                 # disk_list may contain controller paths (e.g., /dev/nvme0) or
@@ -174,7 +193,7 @@ class Nvme(Feature):
                         if ns_path.startswith(f"{disk}n") and ns_model:
                             if "nvme accelerator" in ns_model.lower():
                                 return True
-                    return False
+                    return "nvme accelerator" in controller_models.get(disk, "").lower()
 
                 disk_list[:] = [disk for disk in disk_list if not _is_remote(disk)]
                 return disk_list
@@ -188,7 +207,7 @@ class Nvme(Feature):
         return disk_list
 
     def get_namespaces_from_cli(self) -> List[str]:
-        namespaces_list = self._node.tools[Nvmecli].get_namespaces()
+        namespaces_list = self._node.tools[Nvmecli].get_namespaces(force_run=True)
         return self._remove_nvme_remote_disks(namespaces_list)
 
     def get_os_disk_nvme_namespace(self) -> str:
@@ -234,12 +253,12 @@ class Nvme(Feature):
         nvme_namespaces = self.get_namespaces()
         return nvme_namespaces
 
-    def _get_device_from_ls(self, force_run: bool = False) -> None:
-        if (not self._ls_devices) or force_run:
-            execute_results = self._node.tools[Ls].run(
-                "-l /dev/nvme*", shell=True, sudo=True
-            )
-            self._ls_devices = execute_results.stdout
+    def _get_device_from_ls(self) -> str:
+        # PCI rescind can renumber controllers and namespaces between test cases.
+        execute_results = self._node.tools[Ls].run(
+            "-l /dev/nvme*", shell=True, sudo=True, force_run=True
+        )
+        return execute_results.stdout
 
 
 @dataclass_json()
