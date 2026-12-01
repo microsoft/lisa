@@ -129,6 +129,7 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
                 f"CSE fixture cleanup failed; discarding the environment: {error}"
             )
             kwargs["environment"].mark_dirty()
+            kwargs["result"].handle_exception(error, log, "CSE fixture cleanup")
             raise
 
     def _cleanup_case(self) -> None:
