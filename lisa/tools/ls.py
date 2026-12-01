@@ -31,6 +31,7 @@ class Ls(Tool):
             force_run=True,
             sudo=sudo,
             shell=True,
+            use_pty=False,
         )
 
         # can fail due to insufficient permissions, non existent

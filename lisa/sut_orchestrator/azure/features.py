@@ -1936,6 +1936,16 @@ class Disk(AzureFeatureMixin, features.Disk):
         ]
         return azure_scsi_disks
 
+    def _resolve_scsi_disk(self, lun_path: str) -> str:
+        """Resolve an Azure LUN symlink without mixing sudo warnings into the path."""
+        result = self._node.execute(
+            f"readlink -e {lun_path}", sudo=True, use_pty=False, expected_exit_code=0
+        )
+        path = result.stdout
+        if not re.fullmatch(r"/dev/(?:[\w.+-]+/)*[\w.+-]+", path):
+            raise LisaException(f"Invalid device path for {lun_path}: {path!r}")
+        return path
+
     def get_luns(self) -> Dict[str, int]:
         # get azure scsi attached disks
         device_luns = {}
@@ -2003,12 +2013,7 @@ class Disk(AzureFeatureMixin, features.Disk):
                 for disk in azure_scsi_disks:
                     # /dev/disk/azure/scsi1/lun20 -> 20
                     device_lun = int(get_matched_str(disk, lun_number_pattern))
-                    # readlink -f /dev/disk/azure/scsi1/lun0
-                    # /dev/sdc
-                    cmd_result = self._node.execute(
-                        f"readlink -f {disk}", shell=True, sudo=True
-                    )
-                    device_luns.update({cmd_result.stdout: device_lun})
+                    device_luns[self._resolve_scsi_disk(disk)] = device_lun
         return device_luns
 
     def get_raw_data_disks(self) -> List[str]:
@@ -2040,14 +2045,8 @@ class Disk(AzureFeatureMixin, features.Disk):
         assert azure_scsi_disks, "not find data disks"
         disk_array = [""] * len(azure_scsi_disks)
         for disk in azure_scsi_disks:
-            # readlink -f /dev/disk/azure/scsi1/lun0
-            # /dev/sdc
-            cmd_result = self._node.execute(
-                f"readlink -f {disk}", shell=True, sudo=True
-            )
-            disk_array[
-                int(disk.split("/")[-1].replace("lun", ""))
-            ] = cmd_result.stdout.strip()
+            lun = int(disk.split("/")[-1].replace("lun", ""))
+            disk_array[lun] = self._resolve_scsi_disk(disk)
         return disk_array
 
     def get_all_disks(self) -> List[str]:
