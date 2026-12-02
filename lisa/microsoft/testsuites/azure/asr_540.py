@@ -279,11 +279,22 @@ class _RunCommand:
             raise LisaException(
                 f"Azure Run Command reported guest execution failure. {diagnostics}"
             )
-        output = "\n".join(
+        messages = [
             value.get("message", "")
             for value in values
             if "/stdout/" in value.get("code", "").lower()
-        )
+        ]
+        if not messages:
+            for value in values:
+                if value.get("code", "").lower() == "provisioningstate/succeeded":
+                    combined = re.search(
+                        r"(?:^|\n)\[stdout\]\r?\n(.*)\r?\n\[stderr\](?:\r?\n|$)",
+                        value.get("message", ""),
+                        flags=re.DOTALL,
+                    )
+                    if combined:
+                        messages.append(combined[1])
+        output = "\n".join(messages)
         match = re.search(rf"(?:^|\n){marker}:(\d+)\s*\Z", output)
         if not match:
             raise LisaException(

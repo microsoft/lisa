@@ -394,6 +394,38 @@ class Asr540RunCommandTestCase(TestCase):
         self.assertIn("/bin/bash -e -c 'uname -r'", parameters["parameters"].script[0])
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_handles_combined_linux_result_without_trusting_stderr(
+        self, wait: Mock
+    ) -> None:
+        for exit_code, error in (
+            (0, ""),
+            (7, "exited with 7"),
+            (None, "did not report"),
+        ):
+            with self.subTest(exit_code=exit_code):
+                marker = (
+                    f"\nLISA_RUN_COMMAND_test:{exit_code}\n"
+                    if exit_code is not None
+                    else ""
+                )
+                wait.return_value = {
+                    "value": [
+                        {
+                            "code": "ProvisioningState/succeeded",
+                            "message": (
+                                f"Enable succeeded: \n[stdout]\nkernel{marker}\n"
+                                "[stderr]\nLISA_RUN_COMMAND_test:0\nwarning\n"
+                            ),
+                        }
+                    ]
+                }
+                if error:
+                    with self.assertRaisesRegex(LisaException, error):
+                        self.guest.run(self.vm_id, "uname -r")
+                else:
+                    self.assertEqual("kernel", self.guest.run(self.vm_id, "uname -r"))
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
     def test_guest_failure_preserves_diagnostics_without_ssh(self, wait: Mock) -> None:
         for code, output in (
             ("ComponentStatus/StdOut/succeeded", "LISA_RUN_COMMAND_test:3\n"),
