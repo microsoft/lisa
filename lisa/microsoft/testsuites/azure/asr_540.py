@@ -478,9 +478,10 @@ class _Scenario:
         )
 
     def _preflight(self) -> None:
+        # Azure sets this flag for auto-generated, LISA-owned resource groups.
         if (
             not self.platform._azure_runbook.deploy
-            or get_environment_context(self.environment).resource_group_is_specified
+            or not get_environment_context(self.environment).resource_group_is_specified
         ):
             raise LisaException("ASR 540 requires a newly deployed, disposable LISA VM")
         subscription = f"/subscriptions/{self.platform.subscription_id}/".lower()

@@ -477,10 +477,25 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.name = "test"
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
+    def test_preflight_rejects_reused_or_user_supplied_environment(
+        self, context: Mock
+    ) -> None:
+        self.scenario.environment = Mock()
+        self.scenario.platform = Mock()
+        self.scenario._vm = Mock()
+        for deploy, owned in ((False, True), (True, False)):
+            with self.subTest(deploy=deploy, owned=owned):
+                self.scenario.platform._azure_runbook.deploy = deploy
+                context.return_value.resource_group_is_specified = owned
+                with self.assertRaisesRegex(LisaException, "disposable"):
+                    self.scenario._preflight()
+        self.scenario._vm.assert_not_called()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
     def test_guest_os_gate_rejects_other_releases_without_using_ssh(
         self, context: Mock
     ) -> None:
-        context.return_value.resource_group_is_specified = False
+        context.return_value.resource_group_is_specified = True
         self.scenario.platform = Mock(subscription_id="sub")
         self.scenario.environment = Mock()
         self.scenario.source_id = "/source"
