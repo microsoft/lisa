@@ -30,7 +30,7 @@ from lisa.features import StartStop
 from lisa.nic import NicInfo
 from lisa.search_space import IntRange
 from lisa.sut_orchestrator import AZURE
-from lisa.tools import Cat, Dmesg, Iperf3
+from lisa.tools import Dmesg, Iperf3
 
 
 @TestSuiteMetadata(
@@ -49,6 +49,7 @@ class Stress(TestSuite):
         Steps,
         1. Start iperf3 on server node.
         2. Start iperf3 with 8 parallel TCP streams for 24 hours on client node.
+           Stream iperf3 output directly to the LISA log.
         3. Do VF connection test.
         4. Check both nodes' kernel logs for TX queue timeouts.
         5. Check both nodes' devlink health error counters are zero.
@@ -67,7 +68,6 @@ class Stress(TestSuite):
         client_node = cast(RemoteNode, environment.nodes[1])
         vm_nics = initialize_nic_info(environment)
 
-        client_iperf3_log = "iperfResults.log"
         run_time_seconds = 24 * 60 * 60
         server_iperf3 = server_node.tools[Iperf3]
         # 1. Start iperf3 on server node.
@@ -104,20 +104,17 @@ class Stress(TestSuite):
         client_iperf3 = client_node.tools[Iperf3]
         client_process = client_iperf3.run_as_client_async(
             server_ip=matched_server_nic_info.ip_addr,
-            log_file=client_iperf3_log,
             run_time_seconds=run_time_seconds,
             parallel_number=8,
             client_ip=client_nic_info.ip_addr,
         )
-        client_process.wait_result(
+        client_result = client_process.wait_result(
             timeout=run_time_seconds + 300,
             expected_exit_code=0,
             expected_exit_code_failure_message="fail to complete iperf3 client",
         )
-        client_cat = client_node.tools[Cat]
-        iperf_log = client_cat.read(client_iperf3_log, sudo=True, force_run=True)
-        assert_that(iperf_log).described_as(
-            f"iperf client run failed on client node, {iperf_log}"
+        assert_that(f"{client_result.stdout}\n{client_result.stderr}").described_as(
+            "iperf client run failed on client node"
         ).does_not_contain("error")
 
         # 3. Do VF connection test.
