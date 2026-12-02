@@ -196,7 +196,8 @@ class _Arm:
                     if not async_operation_url and response.status_code in (200, 202):
                         return bool(response.status_code == 200)
                     raise LisaException(
-                        f"ARM polling returned an empty response ({response.status_code})"
+                        "ARM polling returned an empty response "
+                        f"({response.status_code})"
                     )
                 result = response.json()
                 properties = result.get("properties", {})
