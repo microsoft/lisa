@@ -222,6 +222,36 @@ class Asr540ArmTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "TestFailure"):
             self.arm.operation("POST", "/test")
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_location_polling_handles_empty_pending_and_success(
+        self, sleep: Mock
+    ) -> None:
+        pending = _response(202, {})
+        pending.content = b""
+        succeeded = _response(200, {})
+        succeeded.content = b""
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            pending,
+            succeeded,
+        ]
+        self.arm.operation("DELETE", "/owned-rg")
+        sleep.assert_called_once()
+        pending.json.assert_not_called()
+        succeeded.json.assert_not_called()
+
+    def test_empty_async_status_does_not_count_as_success(self) -> None:
+        invalid = _response(200, {})
+        invalid.content = b""
+        self.arm.session.request.side_effect = [
+            _response(
+                202, {}, {"Azure-AsyncOperation": "https://management.azure.com/op"}
+            ),
+            invalid,
+        ]
+        with self.assertRaisesRegex(LisaException, "empty response"):
+            self.arm.operation("POST", "/test")
+
     def test_does_not_blindly_retry_failed_mutations(self) -> None:
         self.arm.session.request.return_value = _response(503, {})
         with self.assertRaises(LisaException):

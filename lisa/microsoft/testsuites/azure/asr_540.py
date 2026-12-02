@@ -184,15 +184,20 @@ class _Arm:
         version: str = _ASR_VERSION,
     ) -> None:
         response = self.request(method, resource, body, version)
-        polling_url = response.headers.get(
-            "Azure-AsyncOperation"
-        ) or response.headers.get("Location")
+        async_operation_url = response.headers.get("Azure-AsyncOperation")
+        polling_url = async_operation_url or response.headers.get("Location")
         if polling_url:
 
             def complete() -> bool:
                 response = self.request("GET", polling_url)
                 if response.status_code == 204:
                     return True
+                if not response.content:
+                    if not async_operation_url and response.status_code in (200, 202):
+                        return bool(response.status_code == 200)
+                    raise LisaException(
+                        f"ARM polling returned an empty response ({response.status_code})"
+                    )
                 result = response.json()
                 properties = result.get("properties", {})
                 state = (
