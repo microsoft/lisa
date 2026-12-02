@@ -669,7 +669,11 @@ The suite covers:
 
 All 15 cases reuse a VM serially. Before each case the suite snapshots the
 SSH configuration, provisioning metadata, agent sudoers file, and available
-iptables rules. Cleanup removes test accounts and their new groups, restores
+iptables rules. SSH configuration validation creates the standard privilege
+separation runtime directory if sshd reports it missing, as can happen before
+the SSH service starts on socket-activated images such as Ubuntu 24.04. It does
+not require an SSH connection; other validation errors remain fatal and include
+sshd's diagnostic output. Cleanup removes test accounts and their new groups, restores
 the snapshot, restarts the SSH service locally, and removes both extensions.
 The snapshot also fingerprints existing local account records in ``passwd``,
 ``shadow``, ``group``, and ``gshadow`` (when present). After test-account cleanup,
@@ -709,10 +713,11 @@ LISA deletes individual test VMs, NICs, and disks from this specified group;
 the group and shared networking remain. Do not run multiple validation jobs
 concurrently against the same group. Supply ``subscription_id``
 and ``admin_password`` for Azure deployment;
-no inbound guest access is needed. The guest must already provide Python 3,
-libcrypt, sudo, OpenSSL, and OpenSSH key/configuration utilities; validation does
-not download scripts or install packages. The helper is sent inline using Azure's
-protected settings, and each invocation must return a unique completion marker
+no inbound guest access is needed. The guest must already provide Python 3.6 or
+newer, libcrypt, sudo, OpenSSL, and OpenSSH key/configuration utilities;
+validation does not download scripts or install packages. This guest interpreter
+requirement is separate from LISA's runner-side Python requirement. The helper is
+sent inline using Azure's protected settings, and each invocation must return a unique completion marker
 through the extension instance view. Both VMAccess and the validation Custom
 Script extension are removed during case cleanup.
 
