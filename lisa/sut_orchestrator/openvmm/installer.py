@@ -173,9 +173,7 @@ class OpenVmmSourceInstaller(OpenVmmInstaller):
             "RUSTC": f"{cargo_bin_dir}/rustc",
             "RUSTDOC": f"{cargo_bin_dir}/rustdoc",
         }
-        restore_packages_cmd = (
-            f"{shlex.quote(cargo_command)} xflowey restore-packages --no-compat-igvm"
-        )
+        restore_packages_cmd = f"{shlex.quote(cargo_command)} xflowey restore-packages"
         restore_result = self._node.execute(
             restore_packages_cmd,
             shell=True,

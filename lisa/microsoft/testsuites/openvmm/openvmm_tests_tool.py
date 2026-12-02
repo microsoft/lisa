@@ -1117,7 +1117,6 @@ class OpenVmmTests(Tool):
             self.node.tools[Cargo].command,
             "xflowey",
             "restore-packages",
-            "--no-compat-igvm",
         ]
         if include_emulated:
             command.extend(["x86-64", "aarch64"])
