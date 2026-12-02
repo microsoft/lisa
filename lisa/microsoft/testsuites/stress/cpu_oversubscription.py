@@ -185,7 +185,7 @@ class CpuOversubscription(TestSuite):
             floor = self._get_performance_floor(node)
             assert_that(baseline_ratio).described_as(
                 f"slowest window on '{node.name}' ({self._get_vm_size(node)}) "
-                f"reached {baseline_ratio:.0%} of the baseline, below the "
+                f"reached {baseline_ratio:.1%} of the baseline, below the "
                 f"{floor:.0%} floor for this size family. Confirm the baseline "
                 f"came from an unpacked run of the same size, then review host "
                 f"contention."
@@ -288,7 +288,7 @@ class CpuOversubscription(TestSuite):
             floor = self._get_performance_floor(node)
             if baseline_ratio is not None and baseline_ratio < floor:
                 below_floor[node.name] = (
-                    f"{self._get_vm_size(node)}: {baseline_ratio:.0%} of "
+                    f"{self._get_vm_size(node)}: {baseline_ratio:.1%} of "
                     f"baseline, floor {floor:.0%}"
                 )
         assert_that(below_floor).described_as(
@@ -371,7 +371,7 @@ class CpuOversubscription(TestSuite):
                 )
                 if quiet_ratio < self.STANDARD_PERFORMANCE_FLOOR:
                     failures[f"{node.name} scenario 2"] = (
-                        f"{self._get_vm_size(node)} reached {quiet_ratio:.0%} of "
+                        f"{self._get_vm_size(node)} reached {quiet_ratio:.1%} of "
                         f"baseline, expected full speed "
                         f"(>= {self.STANDARD_PERFORMANCE_FLOOR:.0%})"
                     )
@@ -384,7 +384,7 @@ class CpuOversubscription(TestSuite):
             if busy_ratio < floor:
                 reference_name = "baseline" if baseline else "scenario 2 median"
                 failures[f"{node.name} scenario 1"] = (
-                    f"{self._get_vm_size(node)} reached {busy_ratio:.0%} of its "
+                    f"{self._get_vm_size(node)} reached {busy_ratio:.1%} of its "
                     f"{reference_name}, floor {floor:.0%}"
                 )
         for node in standard:
@@ -397,8 +397,9 @@ class CpuOversubscription(TestSuite):
             )
             if busy_ratio < self.STANDARD_PERFORMANCE_FLOOR:
                 failures[f"{node.name} scenario 1"] = (
-                    f"{self._get_vm_size(node)} reached {busy_ratio:.0%} of its "
-                    f"speed with oversubscribed VMs idle, expected no degradation "
+                    f"{self._get_vm_size(node)} reached {busy_ratio:.1%} of its "
+                    f"phase 1 speed (oversubscribed VMs idle) with all VMs busy, "
+                    f"expected no degradation "
                     f"(>= {self.STANDARD_PERFORMANCE_FLOOR:.0%})"
                 )
 
@@ -502,7 +503,7 @@ class CpuOversubscription(TestSuite):
             )
             if ratio < self.STANDARD_PERFORMANCE_FLOOR:
                 failures[name] = (
-                    f"{ratio:.0%} of idle value, expected no degradation "
+                    f"{ratio:.1%} of idle value, expected no degradation "
                     f"(>= {self.STANDARD_PERFORMANCE_FLOOR:.0%})"
                 )
         assert_that(failures).described_as(
