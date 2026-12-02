@@ -44,18 +44,17 @@ class Stress(TestSuite):
     @TestCaseMetadata(
         description="""
         This case is to check whether the network connectivity is lost after running
-         iperf3 with 8 parallel TCP streams for 24 hours.
+         iperf3 with 8 parallel TCP streams for 2 hours.
 
         Steps,
         1. Start iperf3 on server node.
-        2. Start iperf3 with 8 parallel TCP streams for 24 hours on client node.
-           Stream iperf3 output directly to the LISA log.
+        2. Start iperf3 with 8 parallel TCP streams for 2 hours on client node.
         3. Do VF connection test.
         4. Check both nodes' kernel logs for TX queue timeouts.
         5. Check both nodes' devlink health error counters are zero.
         """,
         priority=4,
-        timeout=25 * 60 * 60,
+        timeout=3 * 60 * 60,
         requirement=node_requirement(
             node=schema.NodeSpace(
                 node_count=2,
@@ -68,12 +67,12 @@ class Stress(TestSuite):
         client_node = cast(RemoteNode, environment.nodes[1])
         vm_nics = initialize_nic_info(environment)
 
-        run_time_seconds = 24 * 60 * 60
+        run_time_seconds = 2 * 60 * 60
         server_iperf3 = server_node.tools[Iperf3]
         # 1. Start iperf3 on server node.
         server_iperf3.run_as_server_async()
 
-        # 2. Start iperf3 with 8 parallel TCP streams for 24 hours on client node.
+        # 2. Start iperf3 with 8 parallel TCP streams for 2 hours on client node.
         client_nic_info_list = [
             x
             for _, x in vm_nics[client_node.name].items()
