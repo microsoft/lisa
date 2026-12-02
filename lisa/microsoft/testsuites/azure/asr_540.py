@@ -1017,9 +1017,10 @@ class Asr540(TestSuite):
         self,
         environment: Environment,
         node: Node,
-        platform: AzurePlatform,
         log: Logger,
         variables: Dict[str, Any],
     ) -> None:
         settings = _Settings.from_variables(variables)
-        _Scenario(platform, environment, node, log, settings).run()
+        _Scenario(
+            cast(AzurePlatform, environment.platform), environment, node, log, settings
+        ).run()

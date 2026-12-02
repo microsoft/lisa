@@ -15,6 +15,7 @@ from azure.core.exceptions import HttpResponseError
 from lisa import schema
 from lisa.environment import EnvironmentStatus
 from lisa.microsoft.testsuites.azure.asr_540 import (
+    Asr540,
     _Arm,
     _disk_inputs,
     _RunCommand,
@@ -72,6 +73,29 @@ def _response(
 
 
 class Asr540SettingsTestCase(TestCase):
+    @patch("lisa.microsoft.testsuites.azure.asr_540._Scenario")
+    def test_framework_entrypoint_uses_environment_platform(
+        self, scenario: Mock
+    ) -> None:
+        environment = Mock()
+        node = Mock()
+        log = Mock()
+        Asr540.verify_asr_540(
+            Mock(),
+            environment=environment,
+            node=node,
+            log=log,
+            variables=_variables(),
+        )
+        scenario.assert_called_once_with(
+            environment.platform,
+            environment,
+            node,
+            log,
+            _Settings.from_variables(_variables()),
+        )
+        scenario.return_value.run.assert_called_once_with()
+
     def test_pilot_runbook_selects_the_preview_case(self) -> None:
         runbook = (
             Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
