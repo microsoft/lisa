@@ -25,6 +25,7 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
 from lisa.testselector import select_testcases
 from lisa.testsuite import get_cases_metadata
 from lisa.util import LisaException, SkippedException
+from lisa.variable import get_case_variables, load_variables
 
 _VAULT = (
     "/subscriptions/sub/resourceGroups/vault-rg/providers/"
@@ -114,6 +115,17 @@ class Asr540SettingsTestCase(TestCase):
         )
         self.assertFalse(metadata.requirement.remote_connection_required)
         self.assertFalse(data["platform"][0]["azure"]["create_public_address"])
+        overrides = _variables()
+        overrides["asr_operation_timeout"] = 60
+        case_variables = get_case_variables(
+            load_variables(
+                data, [f"{name}:{value}" for name, value in overrides.items()]
+            )
+        )
+        self.assertEqual(
+            _Settings.from_variables(overrides),
+            _Settings.from_variables(case_variables),
+        )
 
     def test_selects_scsi_disk_capability_without_a_disk_feature(self) -> None:
         requirement = get_cases_metadata()["Asr540.verify_asr_540"].requirement

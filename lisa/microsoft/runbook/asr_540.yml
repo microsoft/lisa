@@ -24,26 +24,37 @@ variable:
     value: ""
   - name: asr_540_enabled
     value: false
+    is_case_visible: true
   - name: asr_primary_container_id
     value: ""
+    is_case_visible: true
   - name: asr_recovery_container_id
     value: ""
+    is_case_visible: true
   - name: asr_policy_id
     value: ""
+    is_case_visible: true
   - name: asr_primary_cache_id
     value: ""
+    is_case_visible: true
   - name: asr_recovery_cache_id
     value: ""
+    is_case_visible: true
   - name: asr_recovery_network_id
     value: ""
+    is_case_visible: true
   - name: asr_test_network_id
     value: ""
+    is_case_visible: true
   - name: asr_recovery_subnet
     value: default
+    is_case_visible: true
   - name: asr_test_subnet
     value: default
+    is_case_visible: true
   - name: asr_operation_timeout
     value: 7200
+    is_case_visible: true
 concurrency: 1
 notifier:
   - type: html
