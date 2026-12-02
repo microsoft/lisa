@@ -897,12 +897,12 @@ class _Scenario:
             # Extension updates can outlive a failed enable-protection job.
             self.arm.wait(
                 "stable VM provisioning before disabling replication",
-                lambda: bool(
+                lambda: str(
                     self.arm.get(vm_id, _COMPUTE_VERSION)
                     .get("properties", {})
                     .get("provisioningState")
-                    == "Succeeded"
-                ),
+                ).lower()
+                not in ("creating", "updating", "deleting"),
             )
         self.arm.operation(
             "POST",

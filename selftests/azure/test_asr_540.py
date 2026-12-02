@@ -889,6 +889,39 @@ class Asr540ScenarioTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "cancelled"):
             self.scenario.arm.get("/test")
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_terminal_vm_failure_does_not_exhaust_disable_cleanup(
+        self, sleep: Mock
+    ) -> None:
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
+        self.scenario.arm = _Arm(platform, 60)
+        self.scenario.arm.session = Mock()
+        self.scenario.arm.session.request.side_effect = [
+            _response(
+                200,
+                {
+                    "properties": {
+                        "providerSpecificDetails": {"fabricObjectId": "/source"},
+                        "allowedOperations": ["DisableProtection"],
+                    }
+                },
+            ),
+            _response(200, {"properties": {"provisioningState": "Failed"}}),
+            _response(200, {}),
+            _response(404, {}),
+        ]
+        self.scenario._disable(self.scenario.item_id)
+        mutations = [
+            call
+            for call in self.scenario.arm.session.request.call_args_list
+            if call.args[0] != "GET"
+        ]
+        self.assertEqual(1, len(mutations))
+        self.assertEqual("POST", mutations[0].args[0])
+        self.assertTrue(mutations[0].args[1].split("?")[0].endswith("/remove"))
+        sleep.assert_not_called()
+
     def test_cleanup_rejects_recovery_group_without_ownership_tag(self) -> None:
         self.scenario.nodes = []
         self.scenario.protection_started = False
