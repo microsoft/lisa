@@ -345,6 +345,31 @@ class Asr540RunCommandTestCase(TestCase):
         self.assertEqual("RunShellScript", parameters["parameters"].command_id)
         self.assertIn("/bin/bash -e -c 'uname -r'", parameters["parameters"].script[0])
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_guest_failure_preserves_diagnostics_without_ssh(self, wait: Mock) -> None:
+        for code, output in (
+            ("ComponentStatus/StdOut/succeeded", "LISA_RUN_COMMAND_test:3\n"),
+            ("ComponentStatus/StdOut/failed", "agent error"),
+            ("ComponentStatus/StdOut/succeeded", "no exit status"),
+        ):
+            with self.subTest(code=code, output=output):
+                wait.return_value = {
+                    "value": [
+                        {"code": code, "message": output},
+                        {
+                            "code": "ComponentStatus/StdErr/succeeded",
+                            "message": "mount: wrong fs type",
+                        },
+                    ]
+                }
+                with self.assertRaises(LisaException) as raised:
+                    self.guest.run(self.vm_id, "mount /dev/disk /scratch")
+                message = str(raised.exception)
+                self.assertIn(self.vm_id, message)
+                self.assertIn("mount /dev/disk /scratch", message)
+                self.assertIn("mount: wrong fs type", message)
+                self.assertIn(output.strip(), message.replace("\\n", "\n"))
+
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
     def test_waits_for_guest_agent_after_failover(

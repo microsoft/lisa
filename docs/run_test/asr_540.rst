@@ -59,7 +59,11 @@ The source VM is provisioned by LISA in the chosen primary region. For existing
 source-network selection and ASR network mappings, use the normal Azure platform
 ``virtual_network_resource_group``, ``virtual_network_name``, and ``subnet_prefix``
 variables in the runbook. Do not select an existing VM with ``deploy=false``.
-The sample disables public VM addresses and enables explicit outbound NAT.
+The sample disables public VM addresses. Its ``enable_vm_nat`` setting permits
+default outbound access on LISA-created subnets; despite the setting's name,
+it does not provision a NAT gateway and has no effect on existing source
+subnets. Configure and verify outbound access separately for an existing
+source network, for example with a NAT gateway.
 Its SSH private key setting is used only to provision the source VM's admin
 account, not to execute commands. Recovery and isolated test-failover networks
 must have their own working outbound access.

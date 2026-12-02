@@ -272,8 +272,13 @@ class _RunCommand:
             failure_identity="ASR guest Run Command",
         )
         values = (result or {}).get("value", [])
+        diagnostics = (
+            f"VM: {vm_id}; command: {command}; " f"guest result: {json.dumps(values)}"
+        )
         if any(value.get("code", "").lower().endswith("/failed") for value in values):
-            raise LisaException("Azure Run Command reported guest execution failure")
+            raise LisaException(
+                f"Azure Run Command reported guest execution failure. {diagnostics}"
+            )
         output = "\n".join(
             value.get("message", "")
             for value in values
@@ -281,9 +286,13 @@ class _RunCommand:
         )
         match = re.search(rf"(?:^|\n){marker}:(\d+)\s*\Z", output)
         if not match:
-            raise LisaException("Azure Run Command did not report a script exit code")
+            raise LisaException(
+                f"Azure Run Command did not report a script exit code. {diagnostics}"
+            )
         if match[1] != "0":
-            raise LisaException(f"Azure Run Command script exited with {match[1]}")
+            raise LisaException(
+                f"Azure Run Command script exited with {match[1]}. {diagnostics}"
+            )
         return output[: match.start()].strip()
 
 
