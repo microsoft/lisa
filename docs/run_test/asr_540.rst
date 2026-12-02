@@ -32,6 +32,10 @@ Use an isolated test subscription or an appropriately scoped test identity.
 Existing VMs and explicitly supplied source resource groups are rejected.
 Provision the following reusable infrastructure before running the test:
 
+* An Ubuntu 22.04 image with a stock kernel supported by the Mobility Service
+  version that the vault actually installs. Pin an immutable image version:
+  ``latest`` can contain a kernel newer than the available agent supports.
+  The testcase does not downgrade kernels or patch agent packages.
 * A Recovery Services vault with an Azure fabric and protection container for
   each region, an A2A policy, and **paired protection-container mappings in both
   directions** using that policy. Configure network mappings in both directions
@@ -75,6 +79,8 @@ Start with ``lisa/microsoft/runbook/asr_540.yml``. Supply the subscription,
 SSH private key, and the required ``asr_*`` resource IDs using LISA runbook
 variables or a private variables file. Do not commit credentials, SAS URLs, or
 subscription-specific settings. Set ``asr_540_enabled=true`` explicitly.
+Keep ``is_case_visible: true`` on the ``asr_*`` inputs in custom runbooks so
+LISA passes them to the testcase.
 The default image is Ubuntu 22.04; for candidate-image validation, supply the
 exact immutable image version or candidate VHD and clear ``marketplace_image``
 when using ``vhd``.
