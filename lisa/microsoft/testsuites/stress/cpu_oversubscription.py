@@ -493,6 +493,7 @@ class CpuOversubscription(TestSuite):
                     metric_unit=metric_unit,
                     metric_relativity=MetricRelativity.HigherIsBetter,
                     tool="fio" if name == "storage_iops" else "iperf3",
+                    other_fields=self._get_vm_size_fields(standard[0]),
                 )
             log.info(
                 f"standard-VM {name} on '{standard[0].name}': idle "
@@ -576,6 +577,7 @@ class CpuOversubscription(TestSuite):
             metric_value=ratio,
             metric_relativity=MetricRelativity.HigherIsBetter,
             tool="stress-ng",
+            other_fields=self._get_vm_size_fields(node),
         )
 
     def _assert_no_new_kernel_errors(
@@ -721,6 +723,7 @@ class CpuOversubscription(TestSuite):
                 metric_unit=unit,
                 metric_relativity=relativity,
                 tool="stress-ng",
+                other_fields=self._get_vm_size_fields(node),
             )
         metric_summary = ", ".join(
             f"{name}={value:.3f}{unit}" for name, (value, unit) in metrics.items()
@@ -886,6 +889,10 @@ class CpuOversubscription(TestSuite):
         except LisaException:
             # Non-Azure node with another platform's schema; no size family.
             return ""
+
+    def _get_vm_size_fields(self, node: Node) -> Dict[str, str]:
+        # Perf messages otherwise carry the first node's size in mixed-size runs.
+        return {"vmsize": self._get_vm_size(node)}
 
     def _get_min_to_peak_guardrail(self, node: Node) -> float:
         vm_size = self._get_vm_size(node)
