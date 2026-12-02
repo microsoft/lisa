@@ -5,8 +5,8 @@
   "metadata": {
     "_generator": {
       "name": "bicep",
-      "version": "0.48.1.52935",
-      "templateHash": "16271687924675044954"
+      "version": "0.46.1.21595",
+      "templateHash": "10549492784064731734"
     }
   },
   "functions": [
@@ -274,6 +274,7 @@
               "computername": "[parameters('node').short_name]",
               "adminUsername": "[parameters('admin_username')]",
               "adminPassword": "[if(empty(parameters('admin_password')), null(), parameters('admin_password'))]",
+              "customData": "[if(parameters('node').is_linux, base64('#cloud-config\r\nruncmd:\r\n  - |\r\n    set -e\r\n    [ -r /etc/os-release ] || exit 0\r\n    . /etc/os-release\r\n    [ \"${ID:-}\" = ubuntu ] && [ -n \"${VERSION_ID:-}\" ] || exit 0\r\n    dpkg --compare-versions \"$VERSION_ID\" ge 26.04 || exit 0\r\n    # Work around Azure/azure-linux-extensions#2223 when classic sudo is available.\r\n    if [ -x /usr/bin/sudo.ws ]; then\r\n      update-alternatives --set sudo /usr/bin/sudo.ws\r\n    else\r\n      echo \"LISA: classic sudo is unavailable; leaving sudo unchanged\" >&2\r\n    fi\r\n'), null())]",
               "linuxConfiguration": "[if(and(not(empty(parameters('admin_key_data'))), parameters('node').is_linux), __bicep.getLinuxConfiguration(format('/home/{0}/.ssh/authorized_keys', parameters('admin_username')), parameters('admin_key_data'), empty(parameters('admin_password'))), null())]"
             }
           }
@@ -906,8 +907,8 @@
           "metadata": {
             "_generator": {
               "name": "bicep",
-              "version": "0.48.1.52935",
-              "templateHash": "5952549825050948697"
+              "version": "0.46.1.21595",
+              "templateHash": "17560912025030056345"
             }
           },
           "functions": [

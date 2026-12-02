@@ -1,0 +1,14 @@
+#cloud-config
+runcmd:
+  - |
+    set -e
+    [ -r /etc/os-release ] || exit 0
+    . /etc/os-release
+    [ "${ID:-}" = ubuntu ] && [ -n "${VERSION_ID:-}" ] || exit 0
+    dpkg --compare-versions "$VERSION_ID" ge 26.04 || exit 0
+    # Work around Azure/azure-linux-extensions#2223 when classic sudo is available.
+    if [ -x /usr/bin/sudo.ws ]; then
+      update-alternatives --set sudo /usr/bin/sudo.ws
+    else
+      echo "LISA: classic sudo is unavailable; leaving sudo unchanged" >&2
+    fi

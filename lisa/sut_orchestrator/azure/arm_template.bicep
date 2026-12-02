@@ -184,6 +184,7 @@ func generateOsProfile(node object, admin_username string, admin_password string
   computername: node.short_name
   adminUsername: admin_username
   adminPassword: (empty(admin_password) ? null : admin_password)
+  customData: node.is_linux ? base64(loadTextContent('cloud-init-sudo.yml')) : null
   linuxConfiguration: (((!empty(admin_key_data)) && node.is_linux) ? getLinuxConfiguration('/home/${admin_username}/.ssh/authorized_keys', admin_key_data, empty(admin_password)) : null)
 }
 
