@@ -555,6 +555,7 @@ class _Scenario:
             if cache["location"] != location:
                 raise LisaException("Each cache account must be in its source region")
         self.kernel = self._command(self.source, "uname -r")
+        self.log.info(f"ASR 540 source kernel: {self.kernel}")
         self.source_network_id, self.source_subnet = self._network(source_vm)
 
     def _network(self, vm: Dict[str, Any]) -> Tuple[str, str]:
@@ -883,6 +884,20 @@ class _Scenario:
         self.item_id = item_id
         if "TestFailoverCleanup" in item["properties"].get("allowedOperations", []):
             self._clean_test_failover()
+        vm_id = (
+            item["properties"].get("providerSpecificDetails", {}).get("fabricObjectId")
+        )
+        if vm_id:
+            # Extension updates can outlive a failed enable-protection job.
+            self.arm.wait(
+                "stable VM provisioning before disabling replication",
+                lambda: bool(
+                    self.arm.get(vm_id, _COMPUTE_VERSION)
+                    .get("properties", {})
+                    .get("provisioningState")
+                    == "Succeeded"
+                ),
+            )
         self.arm.operation(
             "POST",
             item_id + "/remove",

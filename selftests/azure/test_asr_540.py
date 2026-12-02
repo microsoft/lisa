@@ -769,6 +769,41 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual(self.scenario.item_id + "/remove", calls[0].args[1])
         self.assertEqual(("DELETE", "/owned-rg"), calls[1].args)
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_disable_waits_for_extension_updates_after_failed_enable(
+        self, sleep: Mock
+    ) -> None:
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
+        self.scenario.arm = _Arm(platform, 60)
+        self.scenario.arm.session = Mock()
+        self.scenario.arm.session.request.side_effect = [
+            _response(
+                200,
+                {
+                    "properties": {
+                        "providerSpecificDetails": {"fabricObjectId": "/source"},
+                        "allowedOperations": ["DisableProtection"],
+                    }
+                },
+            ),
+            _response(200, {"properties": {"provisioningState": "Updating"}}),
+            _response(200, {"properties": {"provisioningState": "Succeeded"}}),
+            _response(200, {}),
+            _response(404, {}),
+        ]
+        self.scenario._disable(self.scenario.item_id)
+        requests = self.scenario.arm.session.request.call_args_list
+        self.assertEqual(
+            ["GET", "GET", "GET", "POST", "GET"], [call.args[0] for call in requests]
+        )
+        self.assertEqual(
+            "https://management.azure.com/source",
+            requests[2].args[1].split("?")[0],
+        )
+        self.assertTrue(requests[3].args[1].split("?")[0].endswith("/remove"))
+        sleep.assert_called_once()
+
     @patch(
         "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
         side_effect=LisaException("Tasks are cancelled"),
