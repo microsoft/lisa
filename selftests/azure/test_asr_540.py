@@ -91,6 +91,18 @@ class Asr540SettingsTestCase(TestCase):
         self.assertFalse(metadata.requirement.remote_connection_required)
         self.assertFalse(data["platform"][0]["azure"]["create_public_address"])
 
+    def test_selects_scsi_disk_capability_without_a_disk_feature(self) -> None:
+        requirement = get_cases_metadata()["Asr540.verify_asr_540"].requirement
+        assert requirement.environment
+        capability = schema.NodeSpace(
+            disk=schema.DiskOptionSettings(
+                data_disk_type=schema.DiskType.StandardSSDLRS,
+                disk_controller_type=schema.DiskControllerType.SCSI,
+            )
+        )
+        result = requirement.environment.nodes[0].check(capability)
+        self.assertTrue(result.result, result.reasons)
+
     def test_requires_explicit_opt_in(self) -> None:
         with self.assertRaises(SkippedException):
             _Settings.from_variables({})

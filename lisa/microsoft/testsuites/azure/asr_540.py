@@ -1005,7 +1005,10 @@ class Asr540(TestSuite):
         requirement=simple_requirement(
             supported_platform_type=[AZURE],
             supported_os=[Ubuntu],
-            supported_features=[Disk],
+            disk=schema.DiskOptionSettings(
+                data_disk_type=schema.DiskType.StandardSSDLRS,
+                disk_controller_type=schema.DiskControllerType.SCSI,
+            ),
             environment_status=EnvironmentStatus.Deployed,
             remote_connection_required=False,
         ),
