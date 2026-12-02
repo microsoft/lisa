@@ -594,7 +594,11 @@ class NetworkPerformance(TestSuite):
         device_bdf = self._get_device_bdf(device_addr_obj)
 
         host_nic_name = ""
-        if host_node is not None and device_bdf:
+        if (
+            host_node is not None
+            and not isinstance(host_node.os, Windows)
+            and device_bdf
+        ):
             _h = host_node.execute(
                 f"ls /sys/bus/pci/devices/{device_bdf}/net/ 2>/dev/null"
                 " | head -1 || true",
@@ -670,7 +674,12 @@ class NetworkPerformance(TestSuite):
         dhcp_result = self._run_dhcp_on_iface(node, interface_name)
         if dhcp_result.exit_code != 0:
             self._raise_dhcp_failure(
-                node, interface_name, dhcp_result, host_node, host_nic_name
+                node,
+                interface_name,
+                dhcp_result,
+                host_node,
+                host_nic_name,
+                device_addr_obj,
             )
 
         # Wait briefly for IP address assignment.
@@ -1053,6 +1062,7 @@ class NetworkPerformance(TestSuite):
         dhcp_result: Any,
         host_node: Optional[RemoteNode] = None,
         host_nic_name: str = "",
+        host_device: Any = None,
     ) -> None:
         """Gather diagnostics and raise LisaException for a DHCP failure."""
         fail_link = node.execute(
@@ -1070,20 +1080,24 @@ class NetworkPerformance(TestSuite):
         ).stdout
         fail_host_info = ""
         if host_node is not None:
-            _iface_arg = host_nic_name or ""
-            _rp_iface = (
-                f" net.ipv4.conf.{host_nic_name}.rp_filter" if host_nic_name else ""
-            )
-            _h = host_node.execute(
-                f"echo '--- HOST ip link ---';"
-                f" ip -d link show {_iface_arg} 2>/dev/null || ip -d link show;"
-                f" echo '--- HOST ip route default ---';"
-                f" ip -4 route show default;"
-                f" echo '--- HOST rp_filter ---';"
-                f" sysctl net.ipv4.conf.all.rp_filter{_rp_iface} 2>/dev/null || true",
-                sudo=True,
-                shell=True,
-            ).stdout
+            if isinstance(host_node.os, Windows):
+                _h = self._collect_windows_host_diagnostics(host_node, host_device)
+            else:
+                _iface_arg = host_nic_name or ""
+                _rp_iface = (
+                    f" net.ipv4.conf.{host_nic_name}.rp_filter" if host_nic_name else ""
+                )
+                _h = host_node.execute(
+                    f"echo '--- HOST ip link ---';"
+                    f" ip -d link show {_iface_arg} 2>/dev/null || ip -d link show;"
+                    f" echo '--- HOST ip route default ---';"
+                    f" ip -4 route show default;"
+                    f" echo '--- HOST rp_filter ---';"
+                    f" sysctl net.ipv4.conf.all.rp_filter{_rp_iface}"
+                    " 2>/dev/null || true",
+                    sudo=True,
+                    shell=True,
+                ).stdout
             fail_host_info = f"--- HOST diagnostics ---\n{_h}\n"
         raise LisaException(
             f"DHCP lease failed on interface {interface_name} "
@@ -1095,6 +1109,66 @@ class NetworkPerformance(TestSuite):
             f"--- rp_filter ---\n{fail_rp}\n"
             f"{fail_host_info}"
         )
+
+    def _collect_windows_host_diagnostics(
+        self, host_node: RemoteNode, host_device: Any
+    ) -> str:
+        instance_id = str(getattr(host_device, "instance_id", "") or "").strip()
+        location_path = str(getattr(host_device, "location_path", "") or "").strip()
+        friendly_name = str(getattr(host_device, "friendly_name", "") or "").strip()
+        if not instance_id and not location_path:
+            return "Windows passthrough device identity is unavailable."
+
+        escaped_instance_id = instance_id.replace("'", "''")
+        escaped_location_path = location_path.replace("'", "''")
+        escaped_friendly_name = friendly_name.replace("'", "''")
+        diagnostics = cast(
+            str,
+            host_node.tools[PowerShell].run_cmdlet(
+                cmdlet=(
+                    f"$instanceId = '{escaped_instance_id}'; "
+                    f"$locationPath = '{escaped_location_path}'; "
+                    f"$friendlyName = '{escaped_friendly_name}'; "
+                    "Write-Output '--- HOST passthrough device context ---'; "
+                    "[PSCustomObject]@{ "
+                    "FriendlyName = $friendlyName; "
+                    "InstanceId = $instanceId; "
+                    "LocationPath = $locationPath "
+                    "} | Format-List | Out-String -Width 4096 | Write-Output; "
+                    "Write-Output '--- HOST DDA assignment ---'; "
+                    "if ($locationPath) { "
+                    "Get-VM | ForEach-Object { "
+                    "$vmName = $_.Name; "
+                    "Get-VMAssignableDevice -VMName $vmName "
+                    "-LocationPath $locationPath -ErrorAction SilentlyContinue | "
+                    "Select-Object @{Name='VMName';Expression={$vmName}}, "
+                    "LocationPath, InstancePath "
+                    "} | Format-List | Out-String -Width 4096 | Write-Output "
+                    "} else { Write-Output 'Location path is unavailable.' }; "
+                    "Write-Output '--- HOST PnP device ---'; "
+                    "if ($instanceId) { "
+                    "Get-PnpDevice -InstanceId $instanceId "
+                    "-ErrorAction SilentlyContinue | "
+                    "Select-Object Status, Class, FriendlyName, InstanceId, "
+                    "Problem, ConfigManagerErrorCode | "
+                    "Format-List | Out-String -Width 4096 | Write-Output "
+                    "} else { Write-Output 'Instance ID is unavailable.' }; "
+                    "Write-Output '--- HOST network adapter ---'; "
+                    "if ($instanceId) { "
+                    "Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
+                    "Where-Object { $_.PnPDeviceID -eq $instanceId } | "
+                    "Select-Object Name, InterfaceDescription, Status, "
+                    "MacAddress, LinkSpeed, PnPDeviceID | "
+                    "Format-List | Out-String -Width 4096 | Write-Output "
+                    "} else { Write-Output 'Instance ID is unavailable.' }"
+                ),
+                force_run=True,
+                fail_on_error=False,
+            ),
+        ).strip()
+        if not diagnostics:
+            return "Windows host diagnostic command returned no output."
+        return diagnostics
 
     def _get_host_as_server(self, variables: Dict[str, Any]) -> RemoteNode:
         ip = variables.get("baremetal_host_ip", "")
