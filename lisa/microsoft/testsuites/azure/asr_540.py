@@ -120,6 +120,7 @@ class _Arm:
         deadline = time.monotonic() + self.timeout
         if self._cleanup_deadline is not None:
             deadline = min(deadline, self._cleanup_deadline)
+        transport_failures = 0
         while True:
             if self._cleanup_deadline is None:
                 check_cancelled()
@@ -129,14 +130,28 @@ class _Arm:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LisaException("Timed out waiting for ARM request")
-            response = self.session.request(
-                method,
-                url,
-                json=body,
-                headers={"Authorization": f"Bearer {token.token}"},
-                timeout=min(60, remaining),
-                allow_redirects=False,
-            )
+            try:
+                response = self.session.request(
+                    method,
+                    url,
+                    json=body,
+                    headers={"Authorization": f"Bearer {token.token}"},
+                    timeout=min(60, remaining),
+                    allow_redirects=False,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                # A lost mutation response may already have taken effect.
+                if method != "GET" or transport_failures == 3:
+                    raise
+                transport_failures += 1
+                time.sleep(
+                    min(
+                        15 * transport_failures,
+                        30,
+                        max(0, deadline - time.monotonic()),
+                    )
+                )
+                continue
             retryable = response.status_code == 429 or (
                 method == "GET" and response.status_code in (500, 502, 503, 504)
             )

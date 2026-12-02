@@ -258,6 +258,57 @@ class Asr540ArmTestCase(TestCase):
             self.arm.operation("POST", "/test")
         self.arm.session.request.assert_called_once()
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_get_recovers_from_transient_transport_failure(self, sleep: Mock) -> None:
+        for error in (
+            requests.ReadTimeout("read timed out"),
+            requests.ConnectionError(),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.arm.session.request.side_effect = [
+                    error,
+                    _response(200, {"id": "/test"}),
+                ]
+                self.assertEqual({"id": "/test"}, self.arm.get("/test"))
+        self.assertEqual(2, sleep.call_count)
+
+    def test_ambiguous_mutation_transport_failure_is_never_replayed(self) -> None:
+        for method in ("POST", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = requests.ReadTimeout("timeout")
+                with self.assertRaises(requests.ReadTimeout):
+                    self.arm.operation(method, "/test")
+                self.arm.session.request.assert_called_once()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_get_transport_retries_are_limited(self, sleep: Mock) -> None:
+        self.arm.session.request.side_effect = requests.ReadTimeout("timeout")
+        with self.assertRaises(requests.ReadTimeout):
+            self.arm.get("/test")
+        self.assertEqual(4, self.arm.session.request.call_count)
+        self.assertEqual(3, sleep.call_count)
+
+    def test_transport_retry_respects_shared_cleanup_deadline(self) -> None:
+        self.arm.timeout = 1
+        self.arm.session.request.side_effect = requests.ReadTimeout("timeout")
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep", side_effect=advance
+        ):
+            with self.arm.cleanup_mode():
+                with self.assertRaisesRegex(LisaException, "Timed out"):
+                    self.arm.get("/test")
+        self.arm.session.request.assert_called_once()
+        self.assertEqual(1, clock[0])
+
     def test_lists_all_pages(self) -> None:
         self.arm.session.request.side_effect = [
             _response(
