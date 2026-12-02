@@ -14,6 +14,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 
 import requests
+from azure.core.exceptions import HttpResponseError
+from azure.mgmt.compute.models import RunCommandInput
 
 from lisa import (
     Environment,
@@ -25,11 +27,15 @@ from lisa import (
     schema,
     simple_requirement,
 )
-from lisa.feature import Features
-from lisa.node import RemoteNode
+from lisa.environment import EnvironmentStatus
 from lisa.operating_system import Ubuntu
 from lisa.sut_orchestrator import AZURE
-from lisa.sut_orchestrator.azure.common import get_environment_context, get_node_context
+from lisa.sut_orchestrator.azure.common import (
+    get_compute_client,
+    get_environment_context,
+    get_node_context,
+    wait_operation,
+)
 from lisa.sut_orchestrator.azure.features import Disk
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.util import LisaException, SkippedException
@@ -205,6 +211,82 @@ class _Arm:
             raise LisaException(f"ARM accepted {resource} without a polling URL")
 
 
+class _RunCommand:
+    def __init__(self, platform: AzurePlatform, arm: _Arm) -> None:
+        self.arm = arm
+        self.compute = get_compute_client(platform)
+
+    def run(self, vm_id: str, command: str) -> str:
+        deadline = time.monotonic() + 900
+
+        def ready() -> bool:
+            view = self.arm.get(vm_id + "/instanceView", _COMPUTE_VERSION)
+            return any(
+                status.get("code") == "PowerState/running"
+                for status in view.get("statuses", [])
+            ) and any(
+                status.get("code") == "ProvisioningState/succeeded"
+                for status in view.get("vmAgent", {}).get("statuses", [])
+            )
+
+        _wait("the VM and Azure VM Agent", ready, 900, deadline=deadline)
+        marker = f"LISA_RUN_COMMAND_{uuid.uuid4().hex}"
+        script = (
+            "#!/bin/bash\n"
+            f"/bin/bash -e -c {shlex.quote(command)}\n"
+            "result=$?\n"
+            f"printf '\\n{marker}:%s\\n' \"$result\"\n"
+            'exit "$result"\n'
+        )
+        for attempt in range(4):
+            check_cancelled()
+            if time.monotonic() >= deadline:
+                raise LisaException("Timed out submitting Azure Run Command")
+            try:
+                operation = self.compute.virtual_machines.begin_run_command(
+                    resource_group_name=vm_id.split("/")[4],
+                    vm_name=vm_id.rsplit("/", 1)[1],
+                    parameters=RunCommandInput(
+                        command_id="RunShellScript", script=[script]
+                    ),
+                )
+                break
+            except HttpResponseError as error:
+                # Only retry a rejected submission, never replay a script after
+                # an ambiguous timeout or an accepted operation's failure.
+                busy = error.status_code == 409 and re.search(
+                    r"(?i)run command.*(progress|execut)|"
+                    r"(operation|extension).*(progress|conflict)",
+                    str(error),
+                )
+                agent_unavailable = (
+                    getattr(error.error, "code", "")
+                    == "VMAgentStatusCommunicationError"
+                )
+                if attempt == 3 or not (busy or agent_unavailable):
+                    raise
+                time.sleep(min(60, max(0, deadline - time.monotonic())))
+        result = wait_operation(
+            operation,
+            time_out=max(1, int(deadline - time.monotonic())),
+            failure_identity="ASR guest Run Command",
+        )
+        values = (result or {}).get("value", [])
+        if any(value.get("code", "").lower().endswith("/failed") for value in values):
+            raise LisaException("Azure Run Command reported guest execution failure")
+        output = "\n".join(
+            value.get("message", "")
+            for value in values
+            if "/stdout/" in value.get("code", "").lower()
+        )
+        match = re.search(rf"(?:^|\n){marker}:(\d+)\s*\Z", output)
+        if not match:
+            raise LisaException("Azure Run Command did not report a script exit code")
+        if match[1] != "0":
+            raise LisaException(f"Azure Run Command script exited with {match[1]}")
+        return output[: match.start()].strip()
+
+
 @dataclass
 class _Settings:
     primary_container_id: str
@@ -310,6 +392,7 @@ class _Scenario:
         self.log = log
         self.settings = settings
         self.arm = _Arm(platform, settings.operation_timeout)
+        self.guest = _RunCommand(platform, self.arm)
         self.run_id = uuid.uuid4().hex[:12]
         self.name = f"lisa540-{self.run_id}"
         context = get_node_context(node)
@@ -397,6 +480,12 @@ class _Scenario:
                 if not value.lower().startswith(subscription):
                     raise LisaException("ASR 540 currently requires one subscription")
         source_vm = self._vm(self.source_id)
+        identity = self._command(
+            self.source,
+            '. /etc/os-release; printf "%s\\n%s\\n" "$ID" "$VERSION_ID"',
+        )
+        if identity.splitlines() != ["ubuntu", "22.04"]:
+            raise SkippedException("The initial ASR 540 pilot targets Ubuntu 22.04")
         if (
             source_vm["properties"]["storageProfile"].get("diskControllerType", "SCSI")
             != "SCSI"
@@ -464,9 +553,13 @@ class _Scenario:
         return network_id, subnet
 
     def _command(self, node: Node, command: str) -> str:
-        result = node.execute(command, shell=True, sudo=True, timeout=300)
-        result.assert_exit_code(0)
-        return result.stdout.strip()
+        context = get_node_context(node)
+        vm_id = (
+            f"/subscriptions/{self.platform.subscription_id}/resourceGroups/"
+            f"{context.resource_group_name}/providers/Microsoft.Compute/"
+            f"virtualMachines/{context.vm_name}"
+        )
+        return self.guest.run(vm_id, command)
 
     def _prepare_disk(self) -> None:
         self.source.mark_dirty()
@@ -480,20 +573,11 @@ class _Scenario:
             count=1, disk_type=schema.DiskType.StandardSSDLRS, size_in_gb=4, lun=lun
         )
 
-        def device() -> str:
-            return next(
-                (
-                    path.strip()
-                    for path, number in self.source.features[Disk].get_luns().items()
-                    if number == lun
-                ),
-                "",
-            )
-
-        path = shlex.quote(_wait("new scratch disk", device, 300))
+        path = f"/dev/disk/azure/scsi1/lun{lun}"
         self._command(
             self.source,
-            f"test -b {path} && "
+            f"for attempt in $(seq 1 60); do test -b {path} && break; sleep 5; done\n"
+            f"test -b {path}\n"
             f"test -z \"$(lsblk -nr -o MOUNTPOINT {path} | tr -d '[:space:]')\" && "
             f'test "$(blkid -p {path} >/dev/null 2>&1; echo $?)" = 2 && '
             f"mkfs.ext4 -L {self.run_id} {path} && mkdir -p {self.mount} && "
@@ -519,18 +603,12 @@ class _Scenario:
         if self._command(node, "uname -r") != self.kernel:
             raise LisaException("The candidate image's kernel changed during ASR 540")
 
-        def mounted() -> bool:
-            return (
-                node.execute(
-                    f"mountpoint -q {self.mount}",
-                    shell=True,
-                    sudo=True,
-                    timeout=30,
-                ).exit_code
-                == 0
-            )
-
-        _wait("the replicated scratch filesystem to mount", mounted, 300)
+        self._command(
+            node,
+            f"for attempt in $(seq 1 60); do "
+            f"mountpoint -q {self.mount} && break; sleep 5; done\n"
+            f"mountpoint -q {self.mount}",
+        )
         for name, checksum in self.checksums.items():
             actual = self._command(node, f"sha256sum {self.mount}/{name}.bin").split()[
                 0
@@ -540,33 +618,12 @@ class _Scenario:
 
     def _attach(self, vm_id: str) -> Node:
         vm = self._vm(vm_id)
-        nics = vm["properties"]["networkProfile"]["networkInterfaces"]
-        nic = next(
-            (value for value in nics if value.get("properties", {}).get("primary")),
-            nics[0],
-        )
-        nic_details = self.arm.get(nic["id"], _NETWORK_VERSION)
-        configs = nic_details["properties"]["ipConfigurations"]
-        config = next(
-            (value for value in configs if value["properties"].get("primary")),
-            configs[0],
-        )["properties"]
-        private_ip = config["privateIPAddress"]
-        public_ip = ""
-        if config.get("publicIPAddress"):
-            public_ip = self.arm.get(config["publicIPAddress"]["id"], _NETWORK_VERSION)[
-                "properties"
-            ].get("ipAddress", "")
-        source_context = get_node_context(self.source)
-        node = cast(
-            RemoteNode,
-            Node.create(
-                index=len(self.nodes) + 1,
-                runbook=schema.RemoteNode(
-                    name=vm["name"], capability=copy.deepcopy(self.source.capability)
-                ),
-                parent_logger=self.log,
+        node = Node.create(
+            index=len(self.nodes) + 1,
+            runbook=schema.RemoteNode(
+                name=vm["name"], capability=copy.deepcopy(self.source.capability)
             ),
+            parent_logger=self.log,
         )
         self.nodes.append(node)
         context = get_node_context(node)
@@ -574,22 +631,6 @@ class _Scenario:
         context.resource_group_name = vm_id.split("/")[4]
         context.subscription_id = self.platform.subscription_id
         context.location = vm["location"]
-        context.username = source_context.username
-        context.password = source_context.password
-        context.private_key_file = source_context.private_key_file
-        context.use_public_address = bool(public_ip)
-        context.private_ip_address = private_ip
-        context.public_ip_address = public_ip
-        node.set_connection_info(
-            address=private_ip,
-            public_address=public_ip,
-            use_public_address=bool(public_ip),
-            username=context.username,
-            password=context.password,
-            private_key_file=context.private_key_file,
-        )
-        node.features = Features(node, self.platform)
-        node.initialize()
         return node
 
     def _configure_target(
@@ -944,7 +985,8 @@ class Asr540(TestSuite):
         reverse switch protection, and disable replication. Verify the original
         kernel and SHA-256 data on a newly created managed data disk after each
         boot. Uses production ASR with preconfigured vault/container mappings,
-        cache accounts, and controller-reachable recovery/test networks.
+        cache accounts, and recovery/test networks with Azure VM Agent outbound
+        access. Guest checks use Run Command without SSH connections.
         """,
         priority=5,
         maturity="preview",
@@ -955,6 +997,8 @@ class Asr540(TestSuite):
             supported_platform_type=[AZURE],
             supported_os=[Ubuntu],
             supported_features=[Disk],
+            environment_status=EnvironmentStatus.Deployed,
+            remote_connection_required=False,
         ),
     )
     def verify_asr_540(
@@ -966,7 +1010,4 @@ class Asr540(TestSuite):
         variables: Dict[str, Any],
     ) -> None:
         settings = _Settings.from_variables(variables)
-        version = node.os.information.version
-        if version.major != 22 or version.minor != 4:
-            raise SkippedException("The initial ASR 540 pilot targets Ubuntu 22.04")
         _Scenario(platform, environment, node, log, settings).run()

@@ -55,6 +55,9 @@ platform:
       subscription_id: $(subscription_id)
       deploy: true
       wait_delete: true
+      create_public_address: false
+      use_public_address: false
+      enable_vm_nat: true
       virtual_network_resource_group: $(virtual_network_resource_group)
       virtual_network_name: $(virtual_network_name)
       subnet_prefix: $(subnet_prefix)

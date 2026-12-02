@@ -4,18 +4,20 @@
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Optional
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import requests
 import yaml
+from azure.core.exceptions import HttpResponseError
 
 from lisa import schema
+from lisa.environment import EnvironmentStatus
 from lisa.microsoft.testsuites.azure.asr_540 import (
-    Asr540,
     _Arm,
     _disk_inputs,
+    _RunCommand,
     _Scenario,
     _Settings,
 )
@@ -83,33 +85,15 @@ class Asr540SettingsTestCase(TestCase):
         self.assertEqual(
             ["Asr540.verify_asr_540"], [case.full_name for case in selected]
         )
+        self.assertEqual(
+            EnvironmentStatus.Deployed, metadata.requirement.environment_status
+        )
+        self.assertFalse(metadata.requirement.remote_connection_required)
+        self.assertFalse(data["platform"][0]["azure"]["create_public_address"])
 
     def test_requires_explicit_opt_in(self) -> None:
         with self.assertRaises(SkippedException):
             _Settings.from_variables({})
-
-    @patch("lisa.microsoft.testsuites.azure.asr_540._Scenario")
-    def test_only_ubuntu_22_04_starts_the_scenario(self, scenario: Mock) -> None:
-        suite = object.__new__(cast(Any, Asr540).__wrapped__)
-        node = Mock()
-        for major, minor in ((22, 10), (24, 4), (22, 4)):
-            with self.subTest(major=major, minor=minor):
-                scenario.reset_mock()
-                node.os.information.version = Mock(major=major, minor=minor)
-                arguments = {
-                    "environment": Mock(),
-                    "node": node,
-                    "platform": Mock(),
-                    "log": Mock(),
-                    "variables": _variables(),
-                }
-                if (major, minor) == (22, 4):
-                    suite.verify_asr_540(**arguments)
-                    scenario.return_value.run.assert_called_once()
-                else:
-                    with self.assertRaises(SkippedException):
-                        suite.verify_asr_540(**arguments)
-                    scenario.assert_not_called()
 
     def test_enabled_run_rejects_missing_settings(self) -> None:
         variables = _variables()
@@ -305,6 +289,107 @@ class Asr540ArmTestCase(TestCase):
         sleep.assert_called_once()
 
 
+class Asr540RunCommandTestCase(TestCase):
+    def setUp(self) -> None:
+        self.guest = object.__new__(_RunCommand)
+        self.guest.arm = Mock()
+        self.guest.arm.get.return_value = {
+            "statuses": [{"code": "PowerState/running"}],
+            "vmAgent": {"statuses": [{"code": "ProvisioningState/succeeded"}]},
+        }
+        self.guest.compute = Mock()
+        self.vm_id = (
+            "/subscriptions/sub/resourceGroups/recovery/providers/"
+            "Microsoft.Compute/virtualMachines/recovered"
+        )
+        self.uuid = patch("lisa.microsoft.testsuites.azure.asr_540.uuid.uuid4").start()
+        self.uuid.return_value.hex = "test"
+        self.addCleanup(patch.stopall)
+
+    def _result(self, output: str) -> Dict[str, Any]:
+        return {
+            "value": [
+                {"code": "ComponentStatus/StdOut/succeeded", "message": output},
+                {"code": "ComponentStatus/StdErr/succeeded", "message": ""},
+            ]
+        }
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_checks_script_exit_code_not_just_successful_azure_operation(
+        self, wait: Mock
+    ) -> None:
+        for output, error in (
+            ("output\nLISA_RUN_COMMAND_test:3\n", "exited with 3"),
+            ("Enable succeeded: Last script execution didn't finish", "exit code"),
+            ("output\nLISA_RUN_COMMAND_other:0\n", "exit code"),
+        ):
+            with self.subTest(output=output):
+                wait.return_value = self._result(output)
+                self.guest.compute.reset_mock()
+                with self.assertRaisesRegex(LisaException, error):
+                    self.guest.run(self.vm_id, "uname -r")
+                submit = self.guest.compute.virtual_machines.begin_run_command
+                submit.assert_called_once()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_runs_on_exact_recovered_vm_and_returns_only_stdout(
+        self, wait: Mock
+    ) -> None:
+        wait.return_value = self._result("kernel\nLISA_RUN_COMMAND_test:0\n")
+        self.assertEqual("kernel", self.guest.run(self.vm_id, "uname -r"))
+        parameters = (
+            self.guest.compute.virtual_machines.begin_run_command.call_args.kwargs
+        )
+        self.assertEqual("recovery", parameters["resource_group_name"])
+        self.assertEqual("recovered", parameters["vm_name"])
+        self.assertEqual("RunShellScript", parameters["parameters"].command_id)
+        self.assertIn("/bin/bash -e -c 'uname -r'", parameters["parameters"].script[0])
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_waits_for_guest_agent_after_failover(
+        self, wait: Mock, sleep: Mock
+    ) -> None:
+        ready = self.guest.arm.get.return_value
+        self.guest.arm.get.side_effect = [
+            {"statuses": [{"code": "PowerState/running"}]},
+            ready,
+        ]
+        wait.return_value = self._result("ok\nLISA_RUN_COMMAND_test:0\n")
+        self.assertEqual("ok", self.guest.run(self.vm_id, "echo ok"))
+        self.assertEqual(2, self.guest.arm.get.call_count)
+        sleep.assert_called_once()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_retries_rejected_busy_submission_but_not_accepted_failure(
+        self, wait: Mock, sleep: Mock
+    ) -> None:
+        response = Mock(status_code=409, headers={})
+        busy = HttpResponseError(
+            message="Run command execution is in progress", response=response
+        )
+        submit = self.guest.compute.virtual_machines.begin_run_command
+        submit.side_effect = [busy, Mock()]
+        wait.return_value = self._result("ok\nLISA_RUN_COMMAND_test:0\n")
+        self.assertEqual("ok", self.guest.run(self.vm_id, "echo ok"))
+        self.assertEqual(2, submit.call_count)
+        sleep.assert_called_once()
+        submit.reset_mock(side_effect=True)
+        wait.side_effect = LisaException("accepted operation timed out")
+        with self.assertRaisesRegex(LisaException, "timed out"):
+            self.guest.run(self.vm_id, "echo ok")
+        submit.assert_called_once()
+
+    def test_does_not_retry_permission_errors(self) -> None:
+        response = Mock(status_code=403, headers={})
+        submit = self.guest.compute.virtual_machines.begin_run_command
+        submit.side_effect = HttpResponseError(message="Forbidden", response=response)
+        with self.assertRaises(HttpResponseError):
+            self.guest.run(self.vm_id, "echo ok")
+        submit.assert_called_once()
+
+
 class Asr540ScenarioTestCase(TestCase):
     def setUp(self) -> None:
         self.scenario = object.__new__(_Scenario)
@@ -317,6 +402,46 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.item_ids = [self.scenario.item_id]
         self.scenario.run_id = "run"
         self.scenario.name = "test"
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
+    def test_guest_os_gate_rejects_other_releases_without_using_ssh(
+        self, context: Mock
+    ) -> None:
+        context.return_value.resource_group_is_specified = False
+        self.scenario.platform = Mock(subscription_id="sub")
+        self.scenario.environment = Mock()
+        self.scenario.source_id = "/source"
+        self.scenario.source = Mock()
+        self.scenario._vm = Mock(
+            return_value={
+                "properties": {"storageProfile": {"diskControllerType": "NVME"}}
+            }
+        )
+        self.scenario._command = Mock()
+        for identity in ("ubuntu\n22.10", "ubuntu\n24.04", "debian\n22.04"):
+            with self.subTest(identity=identity):
+                self.scenario._command.return_value = identity
+                with self.assertRaises(SkippedException):
+                    self.scenario._preflight()
+        self.scenario._command.return_value = "ubuntu\n22.04"
+        with self.assertRaisesRegex(LisaException, "SCSI"):
+            self.scenario._preflight()
+        self.scenario.source.execute.assert_not_called()
+        self.scenario.arm.operation.assert_not_called()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
+    def test_guest_commands_use_node_arm_identity_not_ssh(self, context: Mock) -> None:
+        context.return_value = Mock(resource_group_name="source", vm_name="original")
+        self.scenario.platform = Mock(subscription_id="sub")
+        self.scenario.guest = Mock()
+        node = Mock()
+        self.scenario._command(node, "uname -r")
+        self.scenario.guest.run.assert_called_once_with(
+            "/subscriptions/sub/resourceGroups/source/providers/"
+            "Microsoft.Compute/virtualMachines/original",
+            "uname -r",
+        )
+        node.execute.assert_not_called()
 
     def test_failback_attaches_to_original_vm_resource(self) -> None:
         original_id = (
@@ -351,36 +476,33 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._command = Mock(
             side_effect=[
                 "kernel",
+                "",
                 "first /scratch/source.bin",
                 "bad /scratch/recovery.bin",
             ]
         )
         with self.assertRaisesRegex(LisaException, "recovery"):
             node = Mock()
-            node.execute.return_value.exit_code = 0
             self.scenario._validate(node)
 
-    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
-    def test_validation_waits_for_data_disk_mount_after_boot(self, sleep: Mock) -> None:
+    def test_validation_waits_for_data_disk_mount_via_run_command(self) -> None:
         self.scenario.kernel = "kernel"
         self.scenario.mount = "/scratch"
         self.scenario.checksums = {"source": "hash"}
         self.scenario._command = Mock(
-            side_effect=["kernel", "hash /scratch/source.bin"]
+            side_effect=["kernel", "", "hash /scratch/source.bin"]
         )
         node = Mock()
-        node.execute.side_effect = [
-            Mock(exit_code=1),
-            Mock(exit_code=0),
-        ]
         self.scenario._validate(node)
-        sleep.assert_called_once()
+        mount_script = self.scenario._command.call_args_list[1].args[1]
+        self.assertIn("sleep 5", mount_script)
+        self.assertTrue(mount_script.endswith("mountpoint -q /scratch"))
+        node.execute.assert_not_called()
 
-    @patch("lisa.microsoft.testsuites.azure.asr_540.Features")
     @patch("lisa.microsoft.testsuites.azure.asr_540.Node.create")
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
     def test_attach_wraps_existing_vm_without_deploying_another(
-        self, context: Mock, create: Mock, features: Mock
+        self, context: Mock, create: Mock
     ) -> None:
         self.scenario.platform = Mock(subscription_id="sub")
         self.scenario.source = Mock()
@@ -389,21 +511,10 @@ class Asr540ScenarioTestCase(TestCase):
             return_value={
                 "name": "original",
                 "location": "primary",
-                "properties": {
-                    "networkProfile": {"networkInterfaces": [{"id": "/nic"}]}
-                },
             }
         )
-        self.scenario.arm.get.return_value = {
-            "properties": {
-                "ipConfigurations": [
-                    {"properties": {"primary": True, "privateIPAddress": "10.0.0.4"}}
-                ]
-            }
-        }
-        source_context = Mock(username="user", password="", private_key_file="key")
         fresh_context = Mock()
-        context.side_effect = [source_context, fresh_context]
+        context.return_value = fresh_context
         attached = self.scenario._attach(
             "/subscriptions/sub/resourceGroups/source/providers/"
             "Microsoft.Compute/virtualMachines/original"
@@ -412,7 +523,8 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual("original", fresh_context.vm_name)
         self.assertEqual("source", fresh_context.resource_group_name)
         self.assertEqual("primary", fresh_context.location)
-        attached.initialize.assert_called_once()
+        attached.initialize.assert_not_called()
+        attached.set_connection_info.assert_not_called()
         self.scenario.arm.operation.assert_not_called()
         self.assertIsNot(self.scenario.source, attached)
 

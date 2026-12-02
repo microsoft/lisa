@@ -12,7 +12,10 @@ failover and commit, switch protection to the primary region, failback and commi
 switch protection to the recovery region, and disable replication. Fresh LISA
 nodes attach to the VMs returned by ASR. Failback must return the original
 source VM's ARM resource ID; a fresh controller-side Node does not mean another
-source VM is deployed.
+source VM is deployed. LISA runs on the controller, not inside the test VM.
+Guest commands use Azure **Run Command** through the Azure VM Agent at every
+stage, including after failover and failback. Nodes retain Azure resource
+identity without opening SSH connections or initializing an SSH-based guest OS.
 
 The test adds and formats only a new 4-GiB scratch managed disk. It mounts that
 disk by UUID, writes randomized data, and checks SHA-256 hashes after reboot,
@@ -38,19 +41,28 @@ Provision the following reusable infrastructure before running the test:
   by the ASR service and source/recovery VMs.
 * A recovery VNet and a **separate, isolated** test-failover VNet in the recovery
   region, with the configured subnets.
-* SSH reachability from the LISA controller to both target networks. ASR-created
-  NICs generally have private addresses; do not assume the source VM's public
-  IP is copied. The source SSH key must remain usable after recovery.
+* A working Azure VM Agent with extensions enabled in the source image, retained
+  after recovery, and outbound connectivity to Azure agent/extension endpoints
+  in the source, recovery, and test-failover networks. Configure explicit
+  outbound access (for example NAT) where needed; Run Command does not bypass
+  guest outbound-network requirements. No inbound SSH, jump VM, network peering,
+  or controller route to guest private IPs is required.
 * An Azure identity authorized to read the candidate image; manage the
   disposable source VM and its disks; create/delete the per-run recovery
   resource group; and enable, configure, fail over, switch, and disable ASR
-  protection in the configured vault. The prerequisite infrastructure is not
+  protection in the configured vault; and invoke
+  ``Microsoft.Compute/virtualMachines/runCommand/action`` and read VM instance
+  view. The prerequisite infrastructure is not
   created, reconfigured, or deleted by the testcase.
 
-The source VM is provisioned by LISA in the chosen primary region. For private
-connectivity/network mappings, use the normal Azure platform
+The source VM is provisioned by LISA in the chosen primary region. For existing
+source-network selection and ASR network mappings, use the normal Azure platform
 ``virtual_network_resource_group``, ``virtual_network_name``, and ``subnet_prefix``
 variables in the runbook. Do not select an existing VM with ``deploy=false``.
+The sample disables public VM addresses and enables explicit outbound NAT.
+Its SSH private key setting is used only to provision the source VM's admin
+account, not to execute commands. Recovery and isolated test-failover networks
+must have their own working outbound access.
 
 Run
 ---
@@ -96,6 +108,13 @@ Required variables:
 replication wait. The testcase budget is 24 hours. Hosted AITL/AzCertify job
 limits, identity permissions, and candidate-image access still need independent
 configuration and validation; this runbook does not change those services.
+
+Guest commands wait for the Azure VM Agent and run serially with a 15-minute
+per-command budget. Every result must include a per-invocation script exit
+status: a successful Azure operation alone is not accepted as script success.
+Only rejected busy/agent-unavailable submissions are retried, at most three
+times. Accepted operations that time out or fail are not blindly replayed,
+because disk formatting and data writes must not be repeated ambiguously.
 
 Results and cleanup
 -------------------
