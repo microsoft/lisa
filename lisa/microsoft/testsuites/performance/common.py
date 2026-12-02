@@ -2,6 +2,7 @@
 # Licensed under the MIT license.
 import inspect
 import pathlib
+import sys
 import time
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
@@ -410,8 +411,7 @@ def perf_ntttcp(  # noqa: C901
     server_lagscope = None
     client_ntttcp = None
     server_ntttcp = None
-    pending_exception: Optional[Exception] = None
-
+    test_completed = False
     try:
         client_ntttcp, server_ntttcp = run_in_parallel(
             [lambda: client.tools[Ntttcp], lambda: server.tools[Ntttcp]]  # type: ignore
@@ -708,11 +708,13 @@ def perf_ntttcp(  # noqa: C901
                 )
             notifier.notify(ntttcp_message)
             perf_ntttcp_message_list.append(ntttcp_message)
+        test_completed = True
     except Exception as ex:
-        pending_exception = ex
         client.log.info(f"Exception during ntttcp performance test: {ex}")
         raise
     finally:
+        # Includes FunctionTimedOut and interrupts without catching BaseException.
+        pending_exception = sys.exc_info()[1] if not test_completed else None
         unreachable_nodes: List[str] = []
         for node in [client, server]:
             if node.is_connected:
@@ -745,15 +747,24 @@ def perf_ntttcp(  # noqa: C901
             if not recovered:
                 unreachable_nodes.append(node.name)
 
-        if client_ntttcp and server_ntttcp:
-            for ntttcp in [client_ntttcp, server_ntttcp]:
-                if ntttcp.node.is_connected:
-                    ntttcp.restore_system(udp_mode)
-        if client_lagscope and server_lagscope:
-            for lagscope in [client_lagscope, server_lagscope]:
-                if lagscope.node.is_connected:
-                    lagscope.kill()
-                    lagscope.restore_busy_poll()
+        try:
+            if client_ntttcp and server_ntttcp:
+                for ntttcp in [client_ntttcp, server_ntttcp]:
+                    if ntttcp.node.is_connected:
+                        ntttcp.restore_system(udp_mode)
+            if client_lagscope and server_lagscope:
+                for lagscope in [client_lagscope, server_lagscope]:
+                    if lagscope.node.is_connected:
+                        lagscope.kill()
+                        lagscope.restore_busy_poll()
+        except Exception as cleanup_error:
+            if pending_exception is None:
+                raise
+            client.log.error(
+                f"ntttcp cleanup failed: {cleanup_error}. "
+                f"Preserve original test exception: {pending_exception}",
+                exc_info=True,
+            )
         if unreachable_nodes:
             error_msg = (
                 " ".join(

@@ -54,9 +54,14 @@ class Reboot(Tool):
     def _get_last_boot_time(self) -> datetime:
         try:
             last_boot_time = cast(datetime, _who_last(self.node.tools[Who]))
-        except Exception:
-            last_boot_time = self.node.tools[Uptime].since_time()
-        return last_boot_time
+        except (Exception, FunctionTimedOut) as error:
+            self._log.debug(
+                f"who -b failed ({type(error).__name__}: {error}); "
+                "falling back to uptime -s"
+            )
+            last_boot_time = self.node.tools[Uptime].since_time(timeout=30)
+        # Match who -b's minute precision even when the source changes after reboot.
+        return last_boot_time.replace(second=0, microsecond=0)
 
     def _wait_ssh_session_stable(self, time_out: int) -> None:
         from lisa.node import RemoteNode
@@ -195,7 +200,7 @@ class Reboot(Tool):
                 if remaining_stability_wait > 0:
                     self._wait_ssh_session_stable(remaining_stability_wait)
                 break
-        if last_boot_time == current_boot_time:
+        if current_boot_time <= last_boot_time:
             if connected:
                 raise LisaException(
                     "timeout to wait reboot, the node may not perform reboot."
