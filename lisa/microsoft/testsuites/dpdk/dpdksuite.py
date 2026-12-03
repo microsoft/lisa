@@ -1706,6 +1706,7 @@ def run_ovs_test(
         UnsupportedDistroException,
     ) as err:
         raise SkippedException(err)
+    test_nics = test_kit.test_nics
     # checkout OpenVirtualSwitch
     ovs: DpdkOvs = node.tools.create(DpdkOvs)
 

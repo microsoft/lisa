@@ -2433,6 +2433,7 @@ def run_dpdk_symmetric_mp(
     ) as err:
         raise SkippedException(err)
 
+    test_nics = test_kit.test_nics
     testpmd = test_kit.testpmd
     testpmd.set_instance_id("symmetric_mp")
     if isinstance(testpmd.installer, PackageManagerInstall):
