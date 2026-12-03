@@ -751,7 +751,7 @@ def do_pmd_driver_setup(
     if testpmd.is_mana:
         ip = node.tools[Ip]
         for test_nic in test_nics:
-            test_nic.lower = _wait_for_vf(node, test_nic)
+            _refresh_vf(node, test_nic)
             if ip.is_device_up(test_nic.lower):
                 ip.down(test_nic.lower)
 
@@ -790,17 +790,17 @@ def _list_vf_netdevs(node: Node) -> List[Tuple[str, str, str, str]]:
     return vfs
 
 
-def _wait_for_vf(node: Node, nic: NicInfo) -> str:
+def _refresh_vf(node: Node, nic: NicInfo) -> None:
     if not nic.mac_addr:
         raise LisaException(f"Cannot identify VF without a MAC address: {nic}")
     inventory: List[Tuple[str, str, str, str]] = []
-    matches: List[str] = []
+    matches: List[Tuple[str, str]] = []
 
     def found() -> bool:
         nonlocal inventory, matches
         inventory = _list_vf_netdevs(node)
         matches = [
-            name
+            (name, slot)
             for name, mac, slot, master in inventory
             if mac == nic.mac_addr.lower()
             and (not nic.pci_slot or slot == nic.pci_slot)
@@ -817,7 +817,7 @@ def _wait_for_vf(node: Node, nic: NicInfo) -> str:
             f"No matching VF for {nic}; driver={_vmbus_driver(node, nic)!r}; "
             f"PCI netdevs (name, MAC, slot, master): {inventory}"
         ) from err
-    return matches[0]
+    nic.lower, nic.pci_slot = matches[0]
 
 
 def undo_pmd_driver_setup(
@@ -855,9 +855,9 @@ def undo_pmd_driver_setup(
 
     if testpmd.is_mana:
         for nic in test_nics:
-            lower = _wait_for_vf(node, nic)
-            if not ip.is_device_up(lower):
-                ip.up(lower)
+            _refresh_vf(node, nic)
+            if not ip.is_device_up(nic.lower):
+                ip.up(nic.lower)
 
 
 def initialize_node_resources(
@@ -978,10 +978,18 @@ def _select_test_nics(
     )
     for nic in selected:
         if not nic.pci_slot:
-            raise AssertionError(
-                f"DPDK test setup selected NIC {nic.name!r} with an empty PCI slot "
-                f"after inventory reload (MAC={nic.mac_addr}, VMBus UUID={nic.dev_uuid})"
-            )
+            # A synthetic NIC can appear before its MANA VF after a reboot.
+            if (
+                node.nics.is_mana_device_present()
+                and node.nics.is_mana_driver_enabled()
+            ):
+                _refresh_vf(node, nic)
+            else:
+                raise AssertionError(
+                    f"DPDK test setup selected NIC {nic.name!r} with an empty PCI slot "
+                    f"after inventory reload (MAC={nic.mac_addr}, "
+                    f"VMBus UUID={nic.dev_uuid})"
+                )
         if pmd == Pmd.NETVSC or (pmd != Pmd.MANA and nic.lower):
             driver = _vmbus_driver(node, nic)
             if driver != HV_NETVSC_SYSFS_PATH or str(nic.driver_sysfs_path) != driver:
