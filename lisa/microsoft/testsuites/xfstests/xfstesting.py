@@ -308,10 +308,14 @@ def _prepare_data_disk(
         mount.umount(disk, mount_point)
 
     parted.make_label(disk_name)
-    parted.make_partition(disk_name, "primary", "1", "50%")
+    # Percentage boundaries give parted room to honor the disk's optimal alignment.
+    parted.make_partition(disk_name, "primary", "0%", "50%")
     node.execute("sync")
     parted.make_partition(disk_name, "secondary", "50%", "100%")
     node.execute("sync")
+
+    for number in (1, 2):
+        parted.check_optimal_alignment(disk_name, number)
 
     for disk, mount_point in disk_mount.items():
         mkfs.format_disk(disk, file_system)
