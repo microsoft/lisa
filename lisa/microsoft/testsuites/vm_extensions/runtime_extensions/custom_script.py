@@ -290,9 +290,9 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
                 f"handler codes {[status.code for status in statuses]}"
             )
             time.sleep(2)
-        assert view and statuses, (
-            f"CSE returned no handler status (resource state {state!r})"
-        )
+        assert (
+            view and statuses
+        ), f"CSE returned no handler status (resource state {state!r})"
         if error:
             assert handler_failed, (
                 "CSE did not report the expected handler failure "
