@@ -977,6 +977,11 @@ def _select_test_nics(
         else [node.nics.get_nic_by_identity(uuid, mac) for uuid, mac in identities]
     )
     for nic in selected:
+        if not nic.pci_slot:
+            raise AssertionError(
+                f"DPDK test setup selected NIC {nic.name!r} with an empty PCI slot "
+                f"after inventory reload (MAC={nic.mac_addr}, VMBus UUID={nic.dev_uuid})"
+            )
         if pmd == Pmd.NETVSC or (pmd != Pmd.MANA and nic.lower):
             driver = _vmbus_driver(node, nic)
             if driver != HV_NETVSC_SYSFS_PATH or str(nic.driver_sysfs_path) != driver:
