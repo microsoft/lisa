@@ -540,7 +540,7 @@ def generate_send_receive_run_info(
     use_service_cores: int = 1,
     set_mtu: int = 0,
 ) -> Dict[DpdkTestResources, str]:
-    snd_nic, rcv_nic = [x.node.nics.get_secondary_nic() for x in [sender, receiver]]
+    snd_nic, rcv_nic = sender.test_nics[0], receiver.test_nics[0]
     # for MTU test: check that we can fetch the max MTU size for the NIC
     if set_mtu:
         check_nic = sender.node.nics.get_primary_nic().lower
@@ -1080,6 +1080,7 @@ def verify_dpdk_build(
             pmd,
             hugepage_size=hugepage_size,
             cleanup_manager=cleanup_manager,
+            test_nics=[node.nics.get_nic_by_subnet("10.0.1.0/24")],
         )
     except (NotEnoughMemoryException, UnsupportedOperationException) as err:
         raise SkippedException(err)
@@ -1087,8 +1088,7 @@ def verify_dpdk_build(
     # annotate testpmd result
     if result is not None:
         annotate_dpdk_test_result(test_kit, test_result=result, log=log)
-    # grab a nic and run testpmd
-    test_nic = node.nics.get_secondary_nic()
+    test_nic = test_kit.test_nics[0]
 
     testpmd_cmd = testpmd.generate_testpmd_command(
         [test_nic], 0, "txonly", pmd=pmd, queues=queues
