@@ -107,6 +107,9 @@ class BareMetalPlatform(Platform):
             for node_requirement in environment.runbook.nodes_requirement:
                 convert_to_baremetal_node_space(node_requirement)
 
+        for client_capability in self.cluster.clients:
+            convert_to_baremetal_node_space(client_capability)
+
         return self._check_capability(environment, log, self.cluster.clients)
 
     def _deploy_environment(self, environment: Environment, log: Logger) -> None:
