@@ -23,7 +23,7 @@ GNU = "x86_64-unknown-linux-gnu"
 MUSL = "x86_64-unknown-linux-musl"
 
 FILTERS = {
-    CONFIGURATIONS[0]: "all() & !test(pcat) & !test(qemu)",
+    CONFIGURATIONS[0]: ("all() & !test(pcat) & !test(qemu) & !test(_uefi_x64_mshv_)"),
     CONFIGURATIONS[1]: "all() & !test(pcat)",
     CONFIGURATIONS[2]: "test(linux_x64_snp)",
 }

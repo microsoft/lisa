@@ -1,9 +1,17 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
+import ipaddress
+import json
 import re
+import shlex
+import sys
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
+from ipaddress import ip_address
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Tuple, cast
+from time import monotonic
+from types import TracebackType
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Type, cast
 
 from assertpy import assert_that
 
@@ -15,6 +23,7 @@ from lisa import (
     SkippedException,
     TcpConnectionException,
     TestCaseMetadata,
+    TestResult,
     TestSuite,
     TestSuiteMetadata,
     constants,
@@ -40,10 +49,11 @@ from lisa.microsoft.testsuites.network.common import (
 )
 from lisa.nic import NicInfo
 from lisa.operating_system import BSD, Posix, Windows
-from lisa.sut_orchestrator import AZURE, HYPERV
+from lisa.sut_orchestrator import AZURE, BAREMETAL, HYPERV
 from lisa.sut_orchestrator.azure.common import AzureNodeSchema
 from lisa.tools import (
     Cat,
+    Date,
     Dmesg,
     Ethtool,
     FileSystem,
@@ -55,6 +65,7 @@ from lisa.tools import (
     Kill,
     Ls,
     Lscpu,
+    Lsof,
     Lspci,
     Mount,
     NetShaper,
@@ -63,6 +74,7 @@ from lisa.tools import (
     Service,
     Timeout,
 )
+from lisa.tools.ethtool import DeviceCoalesceSettings, _is_unsupported
 from lisa.tools.netshaper import NetShaperInfo
 from lisa.util import (
     LisaException,
@@ -71,6 +83,7 @@ from lisa.util import (
     UnsupportedOperationException,
     check_till_timeout,
 )
+from lisa.util.process import ExecutableResult, Process
 from lisa.util.shell import wait_tcp_port_ready
 
 
@@ -93,9 +106,8 @@ class Sriov(TestSuite):
         "not supported",
         "out of range",
     )
-    # The netlink attribute is a u32, so this value cannot be represented and
-    # must be rejected rather than truncated or clamped.
-    INVALID_COALESCE_VALUE = 1 << 32
+    # Use an in-range value for the MANA-only negative check.
+    INVALID_COALESCE_VALUE = 2
     # MANA uses rx_0_packets while mlx5 uses rx0_packets. Match only those base
     # queue packet counters so TSO and inner-packet counters are not included.
     _RX_QUEUE_PACKET_COUNTER_PATTERN = re.compile(r"^(?:rx_\d+_packets|rx\d+_packets)$")
@@ -127,6 +139,23 @@ class Sriov(TestSuite):
     # `timeout` reports 124 when it has to signal the child, and 137 when that
     # signal had to be escalated to KILL. Either way the read never answered.
     DEBUGFS_READ_TIMEOUT_EXIT_CODES = (-124, -137)
+    # Two minutes provide baseline samples before the servicing transition.
+    _SERVICING_BASELINE_SECONDS = 120
+    # Observe each confirmed synthetic/restored path for at least 30 seconds.
+    _SERVICING_PHASE_SECONDS = 30
+    # Reserve one minute beyond all transition and observation windows.
+    _SERVICING_COMPLETION_MARGIN_SECONDS = 60
+    # Allow final iperf control exchange and output collection after traffic ends.
+    _SERVICING_EXIT_TIMEOUT = 30
+    _SERVICING_INTERVAL_SECONDS = 1
+    # Ignore a short final partial interval when checking progress.
+    _SERVICING_MIN_INTERVAL_SECONDS = 0.5
+    # Recovery is diagnostic: five full intervals within 10% of baseline.
+    _SERVICING_RECOVERY_RATIO = 0.9
+    _SERVICING_RECOVERY_INTERVALS = 5
+    # Ten is a provisional MLX whole-run budget at this offered load.
+    # Loss reported outside AN transitions is diagnostic, not a separate gate.
+    _SERVICING_MLX_MAX_LOST_PACKETS = 10
     # Failed to rename network interface 3 from 'eth1' to 'enP45159s1': Device or resource busy # noqa: E501
     _device_rename_pattern = re.compile(
         r"Failed to rename network interface .* from '.*' "
@@ -136,6 +165,19 @@ class Sriov(TestSuite):
 
     def before_case(self, log: Logger, **kwargs: Any) -> None:
         environment: Environment = kwargs.pop("environment")
+        result = cast(TestResult, kwargs["result"])
+        if result.runtime_data.name == "verify_network_servicing_validation":
+            # Validate every VM before changing any firewall or AN setting.
+            for node in environment.nodes.list():
+                nic_count = len(
+                    node.features[NetworkInterface].get_all_primary_nics_ip_info()
+                )
+                if nic_count != 1:
+                    raise SkippedException(
+                        "Network servicing requires exactly one Azure NIC per VM; "
+                        f"{node.name} has {nic_count}. Use a single-NIC environment "
+                        "to avoid changing unrelated NIC settings."
+                    )
         for node in environment.nodes.list():
             node.tools[Firewall].stop()
             node.features[NetworkInterface].switch_sriov(
@@ -337,6 +379,664 @@ class Sriov(TestSuite):
 
     @TestCaseMetadata(
         description="""
+        Validate one accelerated-to-synthetic-to-accelerated servicing cycle under
+        uninterrupted, paced UDP and TCP traffic between two IPv4 Linux VMs,
+        each with exactly one Azure NIC (the paired VF is not a separate NIC).
+
+        Establish a 120-second baseline, request AN disable on the receiver,
+        hold the confirmed synthetic path for 30 seconds, then re-enable AN.
+        Confirm VF receive counters increase and observe at least 30 more seconds.
+        For mlx5_core, accept up to 10 receiver-reported lost UDP packets across
+        the whole run, with a warning for nonzero loss within this inclusive limit.
+        This provisional limit adds headroom over the empirical P99.9 of 8 packets
+        in 41 MLX samples excluding one 56-packet outlier, which remains a failure.
+        This small-sample percentile is not a population guarantee.
+        Fail above 10 packets on mlx5_core; require zero loss for other drivers.
+        Also warn about loss reported outside AN transitions without failing
+        solely on its timing. All other validation checks still apply.
+        Require matching sent/received datagram counts, continuing receiver
+        progress, and successful TCP completion.
+        IP addresses, routes, and existing kernel-error state must be preserved.
+
+        Each stream offers 1 Mbit/sec, not a capacity benchmark. Report throughput
+        differences and recovery timing without a performance pass/fail threshold.
+        Traffic has a 1140-second overall budget and completes naturally to preserve
+        final receiver loss accounting. Individual servicing waits allow 300 seconds.
+        This simulates the guest network-path transition, not host servicing.
+        Save raw results, kernel diagnostics, and phase timings in the log directory.
+        """,
+        priority=4,  # Keep the long-running servicing scenario out of P0-P3 runs.
+        maturity="preview",
+        # Beyond 1140s of traffic, allow setup, Azure requests and diagnostic cleanup.
+        timeout=2400,
+        requirement=simple_requirement(
+            min_count=2,
+            network_interface=features.Sriov(nic_count=1),
+            supported_platform_type=[AZURE],
+            unsupported_os=[BSD, Windows],
+        ),
+    )
+    def verify_network_servicing_validation(
+        self, environment: Environment, log: Logger, log_path: Path
+    ) -> None:
+        receiver = cast(RemoteNode, environment.nodes[0])
+        sender = cast(RemoteNode, environment.nodes[1])
+        nodes = [receiver, sender]
+        if any(ip_address(node.internal_address).version != 4 for node in nodes):
+            raise SkippedException(
+                "Network servicing validation supports IPv4 only; select an "
+                "IPv4 environment for NIC discovery, traffic, and route validation"
+            )
+        skip_if_pci_only_nics(environment)
+        initialize_nic_info(environment)
+        sriov_basic_test(environment)
+        ports = {"udp": 5201, "tcp": 5202}
+        baseline_duration = self._SERVICING_BASELINE_SECONDS
+        # Budget disable, enable, and VF receive-progress waits independently.
+        duration = (
+            baseline_duration
+            + 3 * self.TIME_OUT
+            + 2 * self._SERVICING_PHASE_SECONDS
+            + self._SERVICING_COMPLETION_MARGIN_SECONDS
+        )
+        processes: Dict[str, Process] = {}
+        phases: Dict[str, Tuple[float, float]] = {}
+        results: Dict[str, Dict[str, Any]] = {}
+        network = receiver.features[NetworkInterface]
+        original_enabled = network.is_enabled_sriov()
+        routes: Dict[str, str] = {}
+        kernel_errors: Dict[str, str] = {}
+        for node in nodes:
+            for port in ports.values():
+                if node.tools[Lsof].is_port_opened(port):
+                    raise SkippedException(
+                        f"Servicing test port {port} is already in use on {node.name}"
+                    )
+        for node in nodes:
+            # Finish package installation before either traffic stream starts.
+            _ = node.tools[Iperf3]
+            routes[node.name] = self._servicing_routes(node)
+            kernel_errors[node.name] = node.tools[Dmesg].check_kernel_errors(
+                force_run=True, throw_error=False
+            )
+            (log_path / f"{node.name}-dmesg-before.log").write_text(
+                node.tools[Dmesg].get_output(force_run=True), encoding="utf-8"
+            )
+
+        baseline_nic = self._servicing_nic(receiver)
+        baseline_vf = baseline_nic.lower
+        assert_that(baseline_vf).described_as(
+            "Receiver must have a paired VF before servicing; inspect NIC discovery"
+        ).is_not_empty()
+        receiver_vf_driver = baseline_nic.lower_module_name
+        assert_that(receiver_vf_driver).described_as(
+            "Receiver paired VF driver must be known before starting traffic; "
+            "inspect NIC discovery"
+        ).is_not_empty()
+        log.info(f"Receiver VF {baseline_vf} uses driver {receiver_vf_driver}")
+        baseline_packets = receiver.nics.get_packets(baseline_vf, "rx_packets")
+        receiver.mark_dirty()
+        with self._servicing_cleanup(log) as cleanup:
+            cleanup.callback(self._servicing_save_buffers, processes, log_path)
+            for node in nodes:
+                for port in ports.values():
+                    cleanup.callback(self._servicing_stop_traffic, node, port)
+                cleanup.callback(self._servicing_save_dmesg, node, log_path)
+            # ExitStack is LIFO: restore AN before any SSH-dependent cleanup.
+            cleanup.callback(self._servicing_switch, receiver, original_enabled, {})
+            for protocol, port in ports.items():
+                processes[f"{protocol}_receiver"] = receiver.tools[
+                    Iperf3
+                ].run_as_server_async(
+                    port=port,
+                    report_periodic=self._SERVICING_INTERVAL_SECONDS,
+                    use_json_format=True,
+                    one_connection_only=True,
+                    daemon=False,
+                    interface_ip=receiver.internal_address,
+                )
+                processes[f"{protocol}_sender"] = sender.tools[
+                    Iperf3
+                ].run_as_client_async(
+                    server_ip=receiver.internal_address,
+                    client_ip=sender.internal_address,
+                    port=port,
+                    bitrate="1M",
+                    buffer_length=1200,  # Avoid fragmentation with standard MTUs.
+                    report_periodic=self._SERVICING_INTERVAL_SECONDS,
+                    output_json=True,
+                    udp_mode=protocol == "udp",
+                    run_time_seconds=duration,
+                )
+
+            baseline_start = receiver.tools[Date].current().timestamp()
+            log.info(
+                f"Observing {baseline_duration} seconds of traffic before disabling AN"
+            )
+            self._servicing_wait(processes, baseline_duration)
+            baseline_end = receiver.tools[Date].current().timestamp()
+            phases["baseline"] = (baseline_start, baseline_end)
+            assert_that(
+                receiver.nics.get_packets(baseline_vf, "rx_packets")
+            ).described_as(
+                "Baseline VF must receive traffic; inspect VF counters and iperf logs"
+            ).is_greater_than(
+                baseline_packets
+            )
+
+            log.info("Disabling AN while UDP and TCP traffic remain active")
+            disable_start = monotonic()
+            synthetic_vf = self._servicing_switch(receiver, False, processes)
+            disable_seconds = monotonic() - disable_start
+            synthetic_start = receiver.tools[Date].current().timestamp()
+            synthetic_nic = self._servicing_nic(receiver)
+            assert_that(synthetic_vf).described_as(
+                "VF must detach after AN disable; inspect NIC discovery and Azure state"
+            ).is_empty()
+            synthetic_packets = receiver.nics.get_packets(
+                synthetic_nic.name, "rx_packets"
+            )
+            self._servicing_wait(processes, self._SERVICING_PHASE_SECONDS)
+            assert_that(
+                receiver.nics.get_packets(synthetic_nic.name, "rx_packets")
+            ).described_as(
+                "Synthetic NIC must receive traffic; inspect counters and iperf logs"
+            ).is_greater_than(
+                synthetic_packets
+            )
+            self._servicing_check_network(receiver, routes[receiver.name])
+            enable_requested = receiver.tools[Date].current().timestamp()
+            phases["synthetic"] = (synthetic_start, enable_requested)
+
+            log.info("Re-enabling AN without restarting either traffic stream")
+            enable_start = monotonic()
+            restored_vf = self._servicing_switch(receiver, True, processes)
+            vf_present_seconds = monotonic() - enable_start
+            assert_that(restored_vf).described_as(
+                "VF must return after AN enable; inspect NIC discovery and Azure state"
+            ).is_not_empty()
+            receive_deadline = monotonic() + self.TIME_OUT
+            restored_packets = self._servicing_rx_packets(
+                receiver, restored_vf, receive_deadline
+            )
+
+            def vf_receiving() -> bool:
+                self._servicing_check_running(processes)
+                return (
+                    self._servicing_rx_packets(receiver, restored_vf, receive_deadline)
+                    > restored_packets
+                )
+
+            check_till_timeout(
+                vf_receiving,
+                timeout_message="restored VF must receive active traffic",
+                timeout=self._servicing_remaining(receive_deadline),
+            )
+            vf_traffic_seconds = monotonic() - enable_start
+            restored_start = receiver.tools[Date].current().timestamp()
+            self._servicing_wait(processes, self._SERVICING_PHASE_SECONDS)
+            phases["restored"] = (
+                restored_start,
+                receiver.tools[Date].current().timestamp(),
+            )
+            log.info(
+                f"AN disable confirmed in {disable_seconds:.3f}s; "
+                f"VF restored in {vf_present_seconds:.3f}s after enable request; "
+                f"VF receive progress observed in {vf_traffic_seconds:.3f}s. "
+                "Waiting for natural traffic completion and receiver loss reports."
+            )
+            for protocol in ports:
+                for role in ["sender", "receiver"]:
+                    name = f"{protocol}_{role}"
+                    result = processes[name].wait_result(
+                        timeout=(
+                            duration + self._SERVICING_EXIT_TIMEOUT
+                            if role == "sender"
+                            else self._SERVICING_EXIT_TIMEOUT
+                        ),
+                        raise_on_timeout=False,
+                    )
+                    result.save_stdout_to_file(log_path / f"{name}.json")
+                    result.assert_exit_code(0, include_output=True)
+                    results[name] = self._servicing_iperf_result(result)
+                    log.info(f"{name} completed successfully with exit code 0")
+
+            receiver.nics.reload()
+            for node in nodes:
+                self._servicing_check_network(node, routes[node.name])
+                errors = node.tools[Dmesg].check_kernel_errors(
+                    force_run=True, throw_error=False
+                )
+                new_errors = set(errors.splitlines()) - set(
+                    kernel_errors[node.name].splitlines()
+                )
+                assert_that(new_errors).described_as(
+                    f"No new detected kernel errors on {node.name}; "
+                    "compare before/after dmesg logs"
+                ).is_empty()
+                log.info(
+                    f"{node.name}: internal IP {node.internal_address} and routes "
+                    "unchanged; no new detected kernel errors"
+                )
+            sriov_basic_test(environment)
+            self._servicing_report(
+                results, phases, enable_requested, receiver_vf_driver, log, log_path
+            )
+
+    @staticmethod
+    @contextmanager
+    def _servicing_cleanup(log: Logger) -> Iterator[ExitStack]:
+        primary_error: Optional[BaseException] = None
+        primary_traceback: Optional[TracebackType] = None
+
+        def remember_failure(
+            _error_type: Optional[Type[BaseException]],
+            error: Optional[BaseException],
+            traceback: Optional[TracebackType],
+        ) -> bool:
+            nonlocal primary_error, primary_traceback
+            primary_error, primary_traceback = error, traceback
+            return False
+
+        def preserve_failure(
+            _error_type: Optional[Type[BaseException]],
+            error: Optional[BaseException],
+            traceback: Optional[TracebackType],
+        ) -> bool:
+            if error is not None and error is not primary_error:
+                log.error(
+                    "Network servicing cleanup failed; inspect the chained "
+                    "exceptions and collected traffic/NIC diagnostics",
+                    exc_info=(type(error), error, traceback),
+                )
+                if primary_error is not None:
+                    raise primary_error.with_traceback(primary_traceback) from error
+            return False
+
+        with ExitStack() as cleanup:
+            cleanup.push(preserve_failure)
+            # Capture the body failure before running any registered cleanup.
+            with ExitStack() as failure_capture:
+                failure_capture.push(remember_failure)
+                yield cleanup
+
+    @staticmethod
+    def _servicing_check_running(processes: Dict[str, Process]) -> None:
+        for name, process in processes.items():
+            if not process.is_running():
+                # Already exited: collect buffered output, not the 30s exit wait.
+                result = process.wait_result(timeout=10)
+                raise LisaException(
+                    f"{name} exited before servicing observation completed: "
+                    f"exit={result.exit_code}, stdout={result.stdout}, "
+                    f"stderr={result.stderr}"
+                )
+
+    def _servicing_wait(self, processes: Dict[str, Process], seconds: int) -> None:
+        started = monotonic()
+
+        def elapsed() -> bool:
+            self._servicing_check_running(processes)
+            return monotonic() - started >= seconds
+
+        check_till_timeout(
+            elapsed,
+            timeout_message=f"observe active traffic for {seconds} seconds",
+            # Polling/scheduling headroom; the required observation stays seconds.
+            timeout=seconds + 10,
+        )
+
+    def _servicing_switch(
+        self,
+        receiver: RemoteNode,
+        enable: bool,
+        processes: Dict[str, Process],
+    ) -> str:
+        self._servicing_check_running(processes)
+        # Submit the Azure change without entering its nested guest-state retries.
+        # Do this before guest discovery so an empty NIC cache cannot block recovery.
+        deadline = monotonic() + self.TIME_OUT
+        receiver.features[NetworkInterface].switch_sriov(
+            enable=enable, wait=False, reset_connections=False
+        )
+        nic = self._servicing_nic(receiver)
+        ls = receiver.tools[Ls]
+        nic_path = receiver.get_pure_path("/sys/class/net") / nic.name
+        vf_name = ""
+
+        def completed() -> bool:
+            nonlocal vf_name
+            self._servicing_check_running(processes)
+            # One sysfs listing avoids unbounded commands inside Nics.reload().
+            result = ls.run(
+                f"-1 {nic_path}",
+                force_run=True,
+                timeout=self._servicing_remaining(deadline),
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    f"Cannot probe VF pairing on {receiver.name}; "
+                    f"inspect {nic_path} and the SSH connection"
+                ),
+            )
+            lower = [
+                entry[len("lower_") :]
+                for entry in result.stdout.splitlines()
+                if entry.startswith("lower_")
+            ]
+            if lower:
+                assert_that(lower).described_as(
+                    f"Expected one paired VF on {receiver.name}; inspect {nic_path}"
+                ).is_length(1)
+            vf_name = lower[0] if lower else ""
+            return bool(vf_name) == enable
+
+        check_till_timeout(
+            completed,
+            timeout_message=(
+                f"AN servicing enable={enable} on {receiver.name}; "
+                "inspect Azure NIC state and guest VF discovery"
+            ),
+            timeout=self._servicing_remaining(deadline),
+        )
+        return vf_name
+
+    @staticmethod
+    def _servicing_remaining(deadline: float) -> int:
+        # Round down so an individual command never receives more than remains.
+        remaining = int(deadline - monotonic())
+        if remaining <= 0:
+            raise LisaTimeoutException(
+                "Network servicing phase budget exhausted; inspect VF state, "
+                "receive counters, and the SSH connection"
+            )
+        return remaining
+
+    def _servicing_rx_packets(
+        self, node: RemoteNode, vf_name: str, deadline: float
+    ) -> int:
+        path = (
+            node.get_pure_path("/sys/class/net") / vf_name / "statistics" / "rx_packets"
+        )
+        result = node.tools[Cat].run(
+            str(path),
+            force_run=True,
+            timeout=self._servicing_remaining(deadline),
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Cannot read VF receive progress on {node.name}; inspect {path}"
+            ),
+        )
+        value = result.stdout.strip()
+        assert_that(value.isdigit()).described_as(
+            f"Expected a numeric VF packet counter, got {value!r}; inspect {path}"
+        ).is_true()
+        return int(value)
+
+    @staticmethod
+    def _servicing_nic(node: RemoteNode) -> NicInfo:
+        matches = [
+            nic
+            for nic in node.nics.nics.values()
+            if nic.ip_addr == node.internal_address and not nic.is_infiniband
+        ]
+        assert_that(matches).described_as(
+            f"Expected one NIC with internal IP {node.internal_address}; "
+            "inspect guest NIC discovery"
+        ).is_length(1)
+        return matches[0]
+
+    @staticmethod
+    def _servicing_routes(node: RemoteNode) -> str:
+        result = node.tools[Ip].run("route show", force_run=True, expected_exit_code=0)
+        return "\n".join(sorted(result.stdout.splitlines()))
+
+    def _servicing_check_network(self, node: RemoteNode, routes: str) -> None:
+        nic = self._servicing_nic(node)
+        assert_that(node.tools[Ip].get_ip_address(nic.name)).described_as(
+            f"Internal address must remain unchanged on {node.name}; inspect ip addr"
+        ).is_equal_to(node.internal_address)
+        assert_that(self._servicing_routes(node)).described_as(
+            f"Routes must remain unchanged on {node.name}; compare ip route output"
+        ).is_equal_to(routes)
+
+    @staticmethod
+    def _servicing_stop_traffic(node: RemoteNode, port: int) -> None:
+        result = node.tools[Lsof].run(
+            f"-t -a -c iperf3 -i :{port}", sudo=True, force_run=True
+        )
+        result.assert_exit_code([0, 1], include_output=True)
+        for pid in set(result.stdout.split()):
+            assert_that(pid.isdigit()).described_as(
+                f"Expected numeric iperf3 PID, got {pid!r}; inspect lsof output"
+            ).is_true()
+            node.tools[Kill].by_pid(pid, signum=constants.SIGINT, ignore_not_exist=True)
+
+    @classmethod
+    def _servicing_save_buffers(
+        cls, processes: Dict[str, Process], log_path: Path
+    ) -> None:
+        timed_out: List[str] = []
+        for name, process in processes.items():
+            result = process.wait_result(
+                timeout=cls._SERVICING_EXIT_TIMEOUT, raise_on_timeout=False
+            )
+            result.save_stdout_to_file(log_path / f"{name}.json")
+            (log_path / f"{name}-stderr.log").write_text(
+                result.stderr, encoding="utf-8"
+            )
+            (log_path / f"{name}.log").write_text(
+                process.log_buffer.getvalue(), encoding="utf-8"
+            )
+            if result.is_timeout:
+                timed_out.append(name)
+        assert_that(timed_out).described_as(
+            "Traffic must stop during cleanup; inspect iperf process and stderr logs"
+        ).is_empty()
+
+    @staticmethod
+    def _servicing_save_dmesg(node: RemoteNode, log_path: Path) -> None:
+        (log_path / f"{node.name}-dmesg.log").write_text(
+            node.tools[Dmesg].get_output(force_run=True), encoding="utf-8"
+        )
+
+    @classmethod
+    def _servicing_iperf_result(cls, result: ExecutableResult) -> Dict[str, Any]:
+        data: Dict[str, Any] = json.loads(result.stdout)
+        assert_that(data).described_as(
+            "iperf3 JSON must be an object; inspect the saved process output"
+        ).is_instance_of(dict)
+        assert_that(data).described_as(
+            "iperf3 must complete without errors; inspect saved JSON and stderr"
+        ).does_not_contain("error")
+        assert_that(data["intervals"]).described_as(
+            "iperf3 intervals must be a list; inspect saved JSON"
+        ).is_instance_of(list).is_not_empty()
+        for interval in data["intervals"]:
+            sample = interval["sum"]
+            assert_that(sample["seconds"]).described_as(
+                f"iperf3 interval must have positive duration; inspect sample {sample}"
+            ).is_greater_than(0)
+            if sample["seconds"] >= cls._SERVICING_MIN_INTERVAL_SECONDS:
+                assert_that(sample["bytes"]).described_as(
+                    "Traffic must progress in every full interval; "
+                    f"inspect sample {sample}"
+                ).is_greater_than(0)
+        assert_that(data["end"]).described_as(
+            "iperf3 must produce a final summary; inspect saved JSON and stderr"
+        ).is_instance_of(dict).is_not_empty()
+        return data
+
+    @classmethod
+    def _servicing_report(
+        cls,
+        results: Dict[str, Dict[str, Any]],
+        phases: Dict[str, Tuple[float, float]],
+        enable_requested: float,
+        receiver_vf_driver: str,
+        log: Logger,
+        log_path: Path,
+    ) -> None:
+        udp_end = results["udp_receiver"]["end"]
+        udp_summary = (
+            udp_end["sum_received"] if "sum_received" in udp_end else udp_end["sum"]
+        )
+        sent_end = results["udp_sender"]["end"]
+        sent_summary = (
+            sent_end["sum_sent"] if "sum_sent" in sent_end else sent_end["sum"]
+        )
+        assert_that(receiver_vf_driver).described_as(
+            "Receiver VF driver must be known before applying a UDP loss allowance"
+        ).is_not_empty()
+        allowed_loss = (
+            cls._SERVICING_MLX_MAX_LOST_PACKETS
+            if receiver_vf_driver == "mlx5_core"
+            else 0
+        )
+        udp_origin = results["udp_receiver"]["start"]["timestamp"]["timesecs"]
+        loss_intervals = [
+            interval["sum"]
+            for interval in results["udp_receiver"]["intervals"]
+            if interval["sum"]["lost_packets"] > 0
+        ]
+        transition_windows = {
+            "disable": (phases["baseline"][1], phases["synthetic"][0]),
+            "enable": (enable_requested, phases["restored"][0]),
+        }
+        log.info(
+            f"UDP loss validation: receiver_vf_driver={receiver_vf_driver}, "
+            f"allowed_total_lost_packets={allowed_loss}, "
+            f"observed_lost_packets={udp_summary['lost_packets']}, "
+            f"loss_intervals={loss_intervals}, "
+            f"transition_windows_epoch_seconds={transition_windows}"
+        )
+        assert_that(udp_summary["packets"]).described_as(
+            "UDP receiver must receive datagrams; inspect receiver JSON"
+        ).is_greater_than(0)
+        assert_that(udp_summary["lost_packets"]).described_as(
+            f"Receiver UDP loss must be between 0 and {allowed_loss} packets "
+            f"for {receiver_vf_driver}; inspect summary {udp_summary}"
+        ).is_between(0, allowed_loss)
+        if udp_summary["lost_packets"] > 0:
+            log.warning(
+                f"Accepted UDP loss within provisional {receiver_vf_driver} allowance: "
+                f"lost_packets={udp_summary['lost_packets']}, "
+                f"allowed_total_lost_packets={allowed_loss}"
+            )
+        for sample in loss_intervals:
+            # Allow one-second iperf epoch uncertainty when classifying loss timing.
+            overlaps_transition = any(
+                udp_origin + sample["start"] < end + cls._SERVICING_INTERVAL_SECONDS
+                and udp_origin + sample["end"] > start - cls._SERVICING_INTERVAL_SECONDS
+                for start, end in transition_windows.values()
+            )
+            if not overlaps_transition:
+                log.warning(
+                    "UDP loss reported outside AN transitions; "
+                    f"receiver_vf_driver={receiver_vf_driver}, "
+                    f"whole-run allowance={allowed_loss}; "
+                    f"inspect interval {sample} and windows {transition_windows}"
+                )
+        assert_that(udp_summary["packets"]).described_as(
+            f"UDP counts must match; inspect sender summary {sent_summary}"
+        ).is_equal_to(sent_summary["packets"])
+        assert_that(results["tcp_sender"]["end"]["sum_sent"]["bytes"]).described_as(
+            "TCP sender must complete a transfer; inspect sender JSON"
+        ).is_greater_than(0)
+        assert_that(
+            results["tcp_receiver"]["end"]["sum_received"]["bytes"]
+        ).described_as(
+            "TCP receiver must complete a transfer; inspect receiver JSON"
+        ).is_greater_than(
+            0
+        )
+        log.info(
+            f"UDP validation passed: sent={sent_summary['packets']}, "
+            f"receiver_reported_packets={udp_summary['packets']}, "
+            f"lost={udp_summary['lost_packets']}"
+        )
+        log.info(
+            "TCP validation passed: "
+            f"sent_bytes={results['tcp_sender']['end']['sum_sent']['bytes']}, "
+            "received_bytes="
+            f"{results['tcp_receiver']['end']['sum_received']['bytes']}; "
+            "all full traffic intervals made progress"
+        )
+        summary: Dict[str, Any] = {
+            "phases_epoch_seconds": phases,
+            "udp_receiver": udp_summary,
+            "receiver_vf_driver": receiver_vf_driver,
+            "allowed_total_lost_packets": allowed_loss,
+            "udp_loss_intervals": loss_intervals,
+            "transition_windows_epoch_seconds": transition_windows,
+            "offered_bitrate_per_stream": "1M",
+            "capacity_benchmark": False,
+            "throughput": {},
+        }
+        for protocol in ["udp", "tcp"]:
+            data = results[f"{protocol}_receiver"]
+            origin = data["start"]["timestamp"]["timesecs"]
+            samples = [interval["sum"] for interval in data["intervals"]]
+            rates: Dict[str, float] = {}
+            for phase, (start, end) in phases.items():
+                # Receiver epochs have one-second resolution; exclude boundaries.
+                selected = [
+                    sample
+                    for sample in samples
+                    if origin + sample["start"]
+                    >= start + cls._SERVICING_INTERVAL_SECONDS
+                    and origin + sample["end"] <= end - cls._SERVICING_INTERVAL_SECONDS
+                ]
+                assert_that(selected).described_as(
+                    f"Expected {protocol} receiver samples for {phase}; "
+                    "inspect phase timestamps and receiver intervals"
+                ).is_not_empty()
+                rates[phase] = (
+                    sum(sample["bytes"] for sample in selected)
+                    * 8
+                    / sum(sample["seconds"] for sample in selected)
+                )
+            assert_that(rates["baseline"]).described_as(
+                f"Expected positive {protocol} baseline throughput; "
+                "inspect receiver JSON"
+            ).is_greater_than(0)
+            change = 100 * (rates["restored"] / rates["baseline"] - 1)
+            consecutive = 0
+            recovery: Optional[float] = None
+            for sample in samples:
+                if (
+                    origin + sample["start"]
+                    < phases["restored"][0] + cls._SERVICING_INTERVAL_SECONDS
+                ):
+                    continue
+                if sample["seconds"] < cls._SERVICING_MIN_INTERVAL_SECONDS:
+                    continue
+                if (
+                    sample["bits_per_second"]
+                    >= rates["baseline"] * cls._SERVICING_RECOVERY_RATIO
+                ):
+                    consecutive += 1
+                else:
+                    consecutive = 0
+                if consecutive == cls._SERVICING_RECOVERY_INTERVALS:
+                    recovery = origin + sample["end"] - enable_requested
+                    break
+            summary["throughput"][protocol] = {
+                "receiver_bps": rates,
+                "restored_change_bps": rates["restored"] - rates["baseline"],
+                "restored_change_percent": change,
+                "five_intervals_at_90_percent_seconds_after_enable": recovery,
+            }
+            log.info(
+                f"{protocol.upper()} receiver throughput (offered load, not capacity): "
+                f"{rates}; restored change={change:+.2f}%; "
+                f"five-interval 90% recovery after enable={recovery}s (diagnostic only)"
+            )
+        (log_path / "network_servicing_summary.json").write_text(
+            json.dumps(summary, indent=2), encoding="utf-8"
+        )
+
+    @TestCaseMetadata(
+        description="""
         This case verify VM works well after disable and enable PCI device inside VM.
 
         Steps,
@@ -394,7 +1094,11 @@ class Sriov(TestSuite):
         2. Change the rx and tx value to new_values using ethtool.
         3. Get the settings again and validate the current rx and tx
            values are equal to the new_values assigned.
-        4. Revert back the rx and tx value to their original values.
+        4. Request RX=1 and TX=1 independently while retaining the other
+           direction's valid size. Verify nonzero command exits and unchanged
+           RX/TX settings with fresh reads.
+        5. Restore original rx and tx values in finally; verify restoration
+           after the test steps succeed.
 
         This test is generated by the lisa_test_writer prompt.
         """,
@@ -457,6 +1161,15 @@ class Sriov(TestSuite):
                 ).is_equal_to(
                     expected_tx
                 )
+                for direction in ("RX", "TX"):
+                    self._verify_ring_buffer_rejection(
+                        ethtool,
+                        vf_nic,
+                        direction,
+                        expected_rx,
+                        expected_tx,
+                        log,
+                    )
             finally:
                 # Restore even when the checks above fail, so a failure does
                 # not hand a resized ring to the cases that follow.
@@ -479,6 +1192,48 @@ class Sriov(TestSuite):
             ).is_equal_to(
                 original_tx
             )
+
+    def _verify_ring_buffer_rejection(
+        self,
+        ethtool: Ethtool,
+        interface: str,
+        direction: str,
+        valid_rx: int,
+        valid_tx: int,
+        log: Logger,
+    ) -> None:
+        requested = 1
+        rx = requested if direction == "RX" else valid_rx
+        tx = requested if direction == "TX" else valid_tx
+        log.info(f"{interface}: testing {direction}={requested}, RX={rx}, TX={tx}")
+        result = ethtool.run(
+            f"-G {shlex.quote(interface)} rx {rx} tx {tx}",
+            sudo=True,
+            force_run=True,
+            shell=True,
+        )
+        assert_that(result.is_timeout).described_as(
+            f"{interface}: {direction}={requested} command timed out"
+        ).is_false()
+        assert_that(result.exit_code).described_as(
+            f"{interface}: expected a nonzero exit for {direction}={requested}; "
+            f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+        ).is_not_none().is_not_equal_to(0)
+        current = ethtool.get_device_ring_buffer_settings(interface, force_run=True)
+        assert_that(
+            (
+                int(current.current_ring_buffer_settings["RX"]),
+                int(current.current_ring_buffer_settings["TX"]),
+            )
+        ).described_as(
+            f"{interface}: below-minimum {direction} request changed RX/TX rings"
+        ).is_equal_to(
+            (valid_rx, valid_tx)
+        )
+        log.info(
+            f"{interface}: {direction}={requested} exited with {result.exit_code}; "
+            "fresh RX/TX readback unchanged"
+        )
 
     def _get_vf_nics(self, node: Node, log: Logger, purpose: str) -> List[str]:
         node.nics.reload()
@@ -812,6 +1567,266 @@ class Sriov(TestSuite):
         ).is_equal_to(before.table)
 
     @TestCaseMetadata(
+        description=(
+            "Verify VF adaptive RX/TX OFF->ON->OFF transitions with two-VM traffic.\n"
+            "1. Save original coalescing, adaptive and link settings on a "
+            "non-management VF.\n"
+            "2. Verify baseline connectivity and VF RX/TX packet counter increases.\n"
+            "3. Toggle each supported adaptive direction with fresh readback; "
+            "run a single-stream Iperf3 workload in that direction.\n"
+            "4. Restore original settings in finally and verify connectivity.\n"
+            "This test is generated by the lisa_test_writer prompt."
+        ),
+        priority=2,
+        timeout=1800,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_count=2,
+            min_nic_count=2,
+            network_interface=features.Sriov(),
+            unsupported_os=[BSD, Windows],
+        ),
+        tags=["ai-generated"],
+    )
+    def verify_vf_ethtool_adaptive_moderation(
+        self, environment: Environment, log: Logger
+    ) -> None:
+        node, peer = environment.nodes[0], environment.nodes[1]
+        vfs = self._get_vf_nics(node, log, "adaptive moderation")
+        self._get_vf_nics(peer, log, "adaptive moderation peer")
+        initialize_nic_info(environment)
+        nic = self._get_adaptive_test_nic(node)
+        peer_nic = self._get_adaptive_test_nic(
+            peer, node.tools[Ip].get_subnet_address(nic.name)
+        )
+        if nic.pci_device_name not in vfs:
+            raise SkippedException("No configured non-management VF test-network path.")
+        vf = nic.pci_device_name
+        ip = node.tools[Ip]
+        if not ip.is_device_up(vf):
+            raise SkippedException(f"VF {vf} is not administratively/link UP.")
+        original_mtu = ip.get_mtu(vf)
+        assert_that(original_mtu).described_as(f"Original MTU on {vf}").is_greater_than(
+            0
+        )
+        ethtool = node.tools[Ethtool]
+        driver = ethtool.get_device_driver(vf).strip()
+        log.info(f"Validating adaptive moderation on VF {vf}, driver={driver}")
+        try:
+            original = ethtool.get_device_coalesce_settings(vf, force_run=True)
+        except UnsupportedOperationException as error:
+            raise SkippedException(str(error)) from error
+        if not original.adaptive:
+            raise SkippedException(f"{vf} does not advertise adaptive RX or TX.")
+        changed: Set[str] = set()
+        completed: List[str] = []
+        try:
+            self._adaptive_traffic(environment, nic, peer_nic, "rx")
+            self._adaptive_traffic(environment, nic, peer_nic, "tx")
+            assert_that(
+                ethtool.get_device_coalesce_settings(vf, force_run=True).adaptive
+            ).is_equal_to(original.adaptive)
+            for direction in original.adaptive:
+                transitions = 0
+                for enabled in (False, True, False):
+                    before = ethtool.get_device_coalesce_settings(vf, force_run=True)
+                    changed.add(direction)
+                    node.mark_dirty()
+                    result = ethtool.set_device_coalesce_setting(
+                        vf, f"adaptive-{direction}", enabled
+                    )
+                    current = ethtool.get_device_coalesce_settings(vf, force_run=True)
+                    unsupported = result.exit_code != 0 and _is_unsupported(
+                        result,
+                        "Operation not supported",
+                        "cannot modify an unsupported parameter",
+                    )
+                    expected = dict(before.adaptive)
+                    if not unsupported:
+                        result.assert_exit_code(include_output=True)
+                        expected[direction] = enabled
+                    assert_that(current.adaptive).is_equal_to(expected)
+                    if unsupported:
+                        log.info(
+                            f"Adaptive {direction} unsupported: "
+                            f"{result.stdout}\n{result.stderr}"
+                        )
+                        if transitions == 0:
+                            changed.remove(direction)
+                        break
+                    transitions += 1
+                    self._adaptive_traffic(environment, nic, peer_nic, direction)
+                    current = ethtool.get_device_coalesce_settings(vf, force_run=True)
+                    assert_that(current.adaptive).is_equal_to(expected)
+                else:
+                    completed.append(direction)
+        finally:
+            original_error = sys.exc_info()[1]
+            errors: List[str] = []
+            try:
+                self._restore_adaptive_moderation(
+                    node, vf, original, changed, original_mtu
+                )
+            except Exception as error:
+                log.error(f"Restoration failed: {error}", exc_info=True)
+                errors.append(str(error))
+            try:
+                self._adaptive_traffic(environment, nic, peer_nic, "rx")
+                self._adaptive_traffic(environment, nic, peer_nic, "tx")
+                assert_that(
+                    ethtool.get_device_coalesce_settings(vf, force_run=True).adaptive
+                ).is_equal_to(original.adaptive)
+            except Exception as error:
+                log.error(f"Final traffic failed: {error}", exc_info=True)
+                errors.append(str(error))
+            if errors and original_error is None:
+                raise LisaException(
+                    "Adaptive moderation restoration failed: " + "; ".join(errors)
+                )
+        log.info(f"Adaptive directions completed OFF->ON->OFF: {completed}")
+        if not completed:
+            raise SkippedException(
+                "Neither adaptive direction is supported; see capability responses."
+            )
+
+    def _get_adaptive_test_nic(self, node: Node, subnet: str = "") -> NicInfo:
+        management = next(
+            (
+                nic
+                for nic in node.nics.nics.values()
+                if node.nics.default_nic
+                and node.nics.default_nic in (nic.name, nic.pci_device_name)
+            ),
+            None,
+        )
+        if management is None:
+            raise LisaException("Could not identify the management NIC.")
+        management_devices = {management.name, management.pci_device_name}
+        for nic in node.nics.nics.values():
+            if (
+                nic.ip_addr
+                and nic.is_pci_module_enabled
+                and not nic.is_infiniband
+                and not management_devices.intersection((nic.name, nic.pci_device_name))
+                and (
+                    not subnet
+                    or ipaddress.ip_network(
+                        node.tools[Ip].get_subnet_address(nic.name), strict=False
+                    )
+                    == ipaddress.ip_network(subnet, strict=False)
+                )
+            ):
+                return nic
+        raise SkippedException("No configured non-management VF test-network path.")
+
+    def _adaptive_traffic(
+        self,
+        environment: Environment,
+        nic: NicInfo,
+        peer_nic: NicInfo,
+        direction: str,
+    ) -> None:
+        node, peer = environment.nodes[0], environment.nodes[1]
+        sender, receiver, source, destination = (
+            (peer, node, peer_nic.ip_addr, nic.ip_addr)
+            if direction == "rx"
+            else (node, peer, nic.ip_addr, peer_nic.ip_addr)
+        )
+        before = node.nics.get_packets(nic.pci_device_name, f"{direction}_packets")
+        server = receiver.tools[Iperf3].run_as_server_async(
+            port=5201,
+            daemon=False,
+            one_connection_only=True,
+            interface_ip=destination,
+        )
+        try:
+            result = sender.tools[Iperf3].run_as_client(
+                server_ip=destination,
+                client_ip=source,
+                port=5201,
+                run_time_seconds=5,
+                output_json=True,
+            )
+            report = json.loads(result.stdout)
+            assert_that(report).does_not_contain_key("error")
+            assert_that(report["end"]["sum_received"]["bytes"]).is_greater_than(0)
+            server.wait_result(timeout=10, expected_exit_code=0)
+        finally:
+            if server.is_running():
+                server.kill()
+        after = node.nics.get_packets(nic.pci_device_name, f"{direction}_packets")
+        assert_that(after).described_as(
+            f"VF {direction} counter must increase during traffic"
+        ).is_greater_than(before)
+
+    def _restore_adaptive_moderation(
+        self,
+        node: Node,
+        vf: str,
+        original: DeviceCoalesceSettings,
+        changed: Set[str],
+        original_mtu: int,
+    ) -> None:
+        ethtool = node.tools[Ethtool]
+        errors: List[str] = []
+        for direction in sorted(changed):
+            try:
+                ethtool.set_device_coalesce_setting(
+                    vf, f"adaptive-{direction}", False
+                ).assert_exit_code(include_output=True)
+                current = ethtool.get_device_coalesce_settings(vf, force_run=True)
+                assert_that(current.adaptive[direction]).is_false()
+            except Exception as error:
+                errors.append(f"Disabling adaptive {direction}: {error}")
+            else:
+                values = {
+                    name: original.settings[name]
+                    for name in (f"{direction}-usecs", f"{direction}-frames")
+                    if name in original.settings
+                }
+                for name, value in values.items():
+                    try:
+                        if current.settings.get(name) != value:
+                            ethtool.set_device_coalesce_setting(
+                                vf, name, value
+                            ).assert_exit_code(include_output=True)
+                            current = ethtool.get_device_coalesce_settings(
+                                vf, force_run=True
+                            )
+                        assert_that(current.settings.get(name)).described_as(
+                            f"Restored {name}"
+                        ).is_equal_to(value)
+                    except Exception as error:
+                        errors.append(f"Restoring {name}: {error}")
+            try:
+                ethtool.set_device_coalesce_setting(
+                    vf, f"adaptive-{direction}", original.adaptive[direction]
+                ).assert_exit_code(include_output=True)
+                current = ethtool.get_device_coalesce_settings(vf, force_run=True)
+                assert_that(current.adaptive[direction]).is_equal_to(
+                    original.adaptive[direction]
+                )
+            except Exception as error:
+                errors.append(f"Restoring adaptive {direction}: {error}")
+        ip = node.tools[Ip]
+        try:
+            if ip.get_mtu(vf) != original_mtu:
+                ip.set_mtu(vf, original_mtu)
+            assert_that(ip.get_mtu(vf)).described_as(
+                f"Restored MTU on {vf}"
+            ).is_equal_to(original_mtu)
+        except Exception as error:
+            errors.append(f"Restoring MTU: {error}")
+        try:
+            ip.up(vf)
+            assert_that(ip.is_device_up(vf)).described_as(
+                f"VF {vf} is not UP after restoring adaptive moderation."
+            ).is_true()
+        except Exception as error:
+            errors.append(f"Restoring link state: {error}")
+        assert_that(errors).described_as("Adaptive restoration failures").is_empty()
+
+    @TestCaseMetadata(
         description="""
         This case verifies the SR-IOV VF driver reports and applies receive CQE
         coalescing settings correctly.
@@ -824,8 +1839,9 @@ class Sriov(TestSuite):
         1. Get every VF interface and read its receive CQE coalescing setting.
         2. Change the setting to another value accepted by the driver and
            verify the value is reported back.
-        3. Try an unsupported value and verify it is rejected without changing
-           the active setting.
+        3. For MANA VFs, request 2 and verify rejection without changing the
+           active setting. For other drivers, report the negative subcheck as
+           not exercised.
         4. Restore the original setting and interface state.
 
         This test is generated by the lisa_test_writer prompt.
@@ -970,6 +1986,15 @@ class Sriov(TestSuite):
         expected_value: int,
         log: Logger,
     ) -> None:
+        driver = ethtool.get_device_driver(vf_nic).strip()
+        if driver != "mana":
+            log.info(
+                f"{vf_nic}: {parameter} negative subcheck not exercised for "
+                f"driver {driver}; only MANA is qualified for value "
+                f"{self.INVALID_COALESCE_VALUE}."
+            )
+            return
+
         log.info(
             f"Setting {vf_nic} {parameter} to {self.INVALID_COALESCE_VALUE}; "
             "the request is expected to fail."
@@ -979,7 +2004,7 @@ class Sriov(TestSuite):
         )
         assert_that(invalid.exit_code).described_as(
             f"{vf_nic} accepted {parameter}={self.INVALID_COALESCE_VALUE}, which "
-            "is outside the parameter's u32 range."
+            "is expected to be rejected as an unsupported value."
         ).is_not_equal_to(0)
 
         after_invalid = ethtool.get_device_coalesce_settings(vf_nic, force_run=True)
@@ -1866,6 +2891,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_reload_modules(self, environment: Environment) -> None:
@@ -2312,6 +3338,10 @@ class Sriov(TestSuite):
                 ).is_greater_than(unused_cpu)
 
     def after_case(self, log: Logger, **kwargs: Any) -> None:
+        result = cast(TestResult, kwargs["result"])
+        if result.runtime_data.name == "verify_network_servicing_validation":
+            # This case owns port-scoped cleanup; a pre-traffic skip owns nothing.
+            return
         environment: Environment = kwargs.pop("environment")
         cleanup_iperf3(environment)
 

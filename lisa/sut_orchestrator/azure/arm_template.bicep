@@ -459,7 +459,7 @@ resource nodes_data_disks_with_vhds 'Microsoft.Compute/disks@2022-03-02' = [
   }
 ]
 
-resource nodes_vms 'Microsoft.Compute/virtualMachines@2024-03-01' = [for i in range(0, node_count): {
+resource nodes_vms 'Microsoft.Compute/virtualMachines@2026-04-01' = [for i in range(0, node_count): {
   name: nodes[i].name
   location: nodes[i].location
   tags: union(combined_vm_tags, nodes[i].vm_tags)
@@ -503,6 +503,9 @@ resource nodes_vms 'Microsoft.Compute/virtualMachines@2024-03-01' = [for i in ra
     additionalCapabilities: {
       ultraSSDEnabled: (nodes[i].data_disk_type == 'UltraSSD_LRS') ? true: false
     }
+    recoveryProfile: nodes[i].enable_windows_recovery && nodes[i].is_linux == false
+      ? { enableWindowsRecovery: true }
+      : null
     securityProfile: getSecurityProfile(nodes[i])
   }
   zones: (use_availability_zones ? availability_zones : null)
