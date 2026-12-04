@@ -3,8 +3,9 @@
 
 import re
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, List
+from typing import Any, Iterator, List
 
 from assertpy import assert_that
 
@@ -251,8 +252,8 @@ class GpuTestSuite(TestSuite):
     @TestCaseMetadata(
         description="""
         This test case will
-        1. Validate disabling GPU devices.
-        2. Validate enable back the disabled GPU devices.
+        1. Stop active NVIDIA services and unload the driver modules.
+        2. Disable and re-enable the PCI devices, then restore stopped services.
         """,
         priority=2,
         requirement=simple_requirement(
@@ -271,16 +272,13 @@ class GpuTestSuite(TestSuite):
         gpu_devices = lspci.get_gpu_devices()
         gpu_devices = gpu.remove_virtual_gpus(gpu_devices)
 
-        # remove nvidia modules to release the GPU devices in used.
-        modprobe = node.tools[Modprobe]
-        modprobe.remove(["nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia"])
-
-        # 1. Disable GPU devices.
-        for device in gpu_devices:
-            lspci.disable_device(device)
-
-        # 2. Enable GPU devices.
-        lspci.enable_devices()
+        with self._gpu_services_stopped(node, log):
+            node.tools[Modprobe].remove(
+                ["nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia"]
+            )
+            for device in gpu_devices:
+                lspci.disable_device(device)
+            lspci.enable_devices()
 
     @TestCaseMetadata(
         description="""
@@ -321,12 +319,11 @@ class GpuTestSuite(TestSuite):
         # A reset can leave the device or the driver in a degraded state.
         node.mark_dirty()
 
-        # Populated as services are stopped so a failure midway still restores
-        # the ones already stopped.
-        stopped_services: List[str] = []
-        restore_failures: List[str] = []
-        try:
-            self._release_gpu_holders(node, log, stopped_services)
+        with self._gpu_services_stopped(node, log):
+            # Idle modules still count as clients for 'nvidia-smi -r'.
+            node.tools[Modprobe].remove(
+                ["nvidia_drm", "nvidia_uvm", "nvidia_modeset"], ignore_error=True
+            )
 
             # Errors already in dmesg, including any logged while unloading the
             # nvidia modules, are not caused by the reset. A Counter keeps
@@ -371,18 +368,6 @@ class GpuTestSuite(TestSuite):
                     f"{iteration}; resetting a GPU must not hang or destabilize the "
                     "guest kernel"
                 ).is_empty()
-        finally:
-            service = node.tools[Service]
-            for name in stopped_services:
-                # Restoring must not mask the reset failure that got us here.
-                # restart_service is used because the SysV backend has no
-                # start_service, and it asserts on the exit code, so a failed
-                # restart surfaces as an AssertionError.
-                try:
-                    service.restart_service(name)
-                except (LisaException, AssertionError) as identifier:
-                    log.info(f"could not restart '{name}' after reset: {identifier}")
-                    restore_failures.append(f"{name}: {identifier}")
 
         actual_count = gpu.get_gpu_count_with_lspci()
         assert_that(actual_count).described_as(
@@ -392,30 +377,30 @@ class GpuTestSuite(TestSuite):
 
         _check_driver_installed(node, log)
 
-        # Only reached when the reset itself passed, so this cannot mask it.
-        if restore_failures:
-            raise LisaException(
-                "GPU reset passed, but failed to restore services: "
-                f"{'; '.join(restore_failures)}"
-            )
-
-    def _release_gpu_holders(
-        self, node: Node, log: Logger, stopped_services: List[str]
-    ) -> None:
+    @contextmanager
+    def _gpu_services_stopped(self, node: Node, log: Logger) -> Iterator[None]:
         service = node.tools[Service]
-        for name in self._gpu_holding_services:
-            if not service.check_service_exists(name):
-                continue
-            if not service.is_service_running(name):
-                continue
-            log.info(f"stopping '{name}' so it does not hold a GPU during reset")
-            service.stop_service(name)
-            stopped_services.append(name)
-
-        # Idle nvidia_uvm/nvidia_drm still count as clients for 'nvidia-smi -r'.
-        node.tools[Modprobe].remove(
-            ["nvidia_drm", "nvidia_uvm", "nvidia_modeset"], ignore_error=True
-        )
+        stopped_services: List[str] = []
+        restore_failures: List[str] = []
+        try:
+            for name in self._gpu_holding_services:
+                if service.check_service_exists(name) and service.is_service_running(
+                    name
+                ):
+                    log.info(f"stopping GPU service '{name}'")
+                    service.stop_service(name)
+                    stopped_services.append(name)
+            yield
+        finally:
+            for name in stopped_services:
+                try:
+                    service.restart_service(name)
+                except (LisaException, AssertionError) as error:
+                    log.warning(f"could not restart GPU service '{name}': {error}")
+                    restore_failures.append(f"{name}: {error}")
+        # Report cleanup errors without masking a module or PCI failure.
+        if restore_failures:
+            raise LisaException(f"Failed to restore GPU services: {restore_failures}")
 
     @TestCaseMetadata(
         description="""
