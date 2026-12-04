@@ -262,21 +262,23 @@ an existing permitted account can be selected with
 ``custom_script_storage_resource_group``. Both options are case-visible in
 ``custom_script.yml`` and accept ordinary command-line overrides. Leaving
 either option empty uses its shared default: the regional storage account
-or ``lisa_shared_resource``, respectively.
+or the configured ``azure.shared_resource_group_name``, respectively. The
+shared resource group defaults to ``lisa_shared_resource``.
 
 The caller needs VM/extension/managed-Run-Command permissions, Storage Blob
 Data Contributor on the fixture container or account, storage-account-scoped
 permission to generate user-delegation keys, identity management rights in
-``lisa_shared_resource``, VM identity assignment permission and role-assignment
-management permission on the container. Account-level Blob Data Contributor
+the configured shared resource group, VM identity assignment permission and
+role-assignment management permission on the container. Account-level Blob Data Contributor
 includes delegation-key generation; a container-scoped assignment needs that
 permission separately, for example through Storage Blob Delegator or existing
 management rights. The suite does not grant data access to the caller.
 
 Two dedicated user-assigned identities, ``lisa-cse-<region>-reader`` and
-``lisa-cse-<region>-denied``, survive runs in ``lisa_shared_resource``. Missing
-identities are created; existing identities and the reader's container-scoped
-Storage Blob Data Reader assignment are reused. The denied identity must not
+``lisa-cse-<region>-denied``, survive runs in the configured shared resource group.
+An explicit storage-group override does not change the identities' resource
+group. Missing identities are created; existing identities and the reader's
+container-scoped Storage Blob Data Reader assignment are reused. The denied identity must not
 have inherited blob-read access. Identity creation uses API ``2024-11-30`` so
 Azure Policy can apply ``isolationScope`` restrictions without changing the
 subscription's policy. These identities, the reader role and the empty

@@ -30,7 +30,6 @@ from lisa.operating_system import BSD, Windows
 from lisa.secret import add_secret
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
-    AZURE_SHARED_RG_NAME,
     generate_user_delegation_sas_token,
     get_compute_client,
     get_managed_service_identity_client,
@@ -41,7 +40,7 @@ from lisa.sut_orchestrator.azure.common import (
     get_storage_client,
 )
 from lisa.sut_orchestrator.azure.features import AzureExtension
-from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
+from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
 from lisa.util import SkippedException
 
 _DATA = "/var/lib/waagent/custom-script"
@@ -94,6 +93,9 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
         platform = kwargs["environment"].platform
         assert isinstance(platform, AzurePlatform)
         self._platform = platform
+        self._shared_resource_group = platform.runbook.get_extended_runbook(
+            AzurePlatformSchema
+        ).shared_resource_group_name
         self._compute = get_compute_client(platform)
         self._context = get_node_context(self._node)
         self._rg = self._context.resource_group_name
@@ -725,7 +727,7 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
         )
         group = str(
             self._variables.get("custom_script_storage_resource_group")
-            or AZURE_SHARED_RG_NAME
+            or self._shared_resource_group
         )
         storage = get_storage_client(
             self._platform.credential,
@@ -798,14 +800,14 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
             name = f"lisa-cse-{self._vm.location}-{suffix}"
             try:
                 identity = identities.user_assigned_identities.get(
-                    AZURE_SHARED_RG_NAME, name
+                    self._shared_resource_group, name
                 )
                 self._log.info(f"Reusing persistent identity {name}")
             except ResourceNotFoundError:
                 self._log.info(f"Creating persistent identity {name}")
                 resource_id = (
                     f"/subscriptions/{self._platform.subscription_id}"
-                    f"/resourceGroups/{AZURE_SHARED_RG_NAME}/providers/"
+                    f"/resourceGroups/{self._shared_resource_group}/providers/"
                     f"Microsoft.ManagedIdentity/userAssignedIdentities/{name}"
                 )
                 # Use a policy-compatible API. MSI creation is synchronous, so its
@@ -817,7 +819,7 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
                     polling=False,
                 ).result()
                 identity = identities.user_assigned_identities.get(
-                    AZURE_SHARED_RG_NAME, name
+                    self._shared_resource_group, name
                 )
             resources.append(identity)
             assigned[identity.id] = UserAssignedIdentitiesValue()
@@ -850,7 +852,7 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
         vm = self._compute.virtual_machines.get(self._rg, self._vm_name)
         group = str(
             self._variables.get("custom_script_storage_resource_group")
-            or AZURE_SHARED_RG_NAME
+            or self._shared_resource_group
         )
         scope = (
             f"/subscriptions/{self._platform.subscription_id}/resourceGroups/{group}"
