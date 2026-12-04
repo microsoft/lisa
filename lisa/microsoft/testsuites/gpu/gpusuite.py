@@ -172,7 +172,7 @@ class GpuTestSuite(TestSuite):
     @TestCaseMetadata(
         description="""
             This test case verifies if gpu drivers are installed using extension.
-            Requires an x64 node. Unsupported OS releases are skipped before installation.
+            Requires x64. Unsupported OS releases are skipped before installation.
 
             Steps:
             1. Install the GPU Driver using Extension.
