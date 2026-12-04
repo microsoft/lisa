@@ -15,6 +15,7 @@ from lisa import (
     TestCaseMetadata,
     TestSuite,
     TestSuiteMetadata,
+    schema,
     simple_requirement,
 )
 from lisa.features import Gpu, GpuEnabled
@@ -28,7 +29,7 @@ from lisa.operating_system import (
     Ubuntu,
     Windows,
 )
-from lisa.sut_orchestrator.azure.features import AzureExtension
+from lisa.sut_orchestrator.azure.features import ArchitectureSettings, AzureExtension
 from lisa.tools import (
     Dmesg,
     Lspci,
@@ -171,7 +172,7 @@ class GpuTestSuite(TestSuite):
     @TestCaseMetadata(
         description="""
             This test case verifies if gpu drivers are installed using extension.
-            Unsupported OS releases are skipped before extension installation.
+            Requires x64. Unsupported OS releases are skipped before installation.
 
             Steps:
             1. Install the GPU Driver using Extension.
@@ -181,7 +182,11 @@ class GpuTestSuite(TestSuite):
         """,
         timeout=TIMEOUT,
         requirement=simple_requirement(
-            supported_features=[GpuEnabled(), AzureExtension],
+            supported_features=[
+                GpuEnabled(),
+                AzureExtension,
+                ArchitectureSettings(arch=schema.ArchitectureType.x64),
+            ],
             unsupported_os=[AlmaLinux, Oracle, Suse],
         ),
         priority=2,
