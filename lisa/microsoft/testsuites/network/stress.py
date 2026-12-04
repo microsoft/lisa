@@ -2,7 +2,8 @@
 # Licensed under the MIT license.
 import re
 import shlex
-from typing import Any, List, Optional, cast
+from functools import partial
+from typing import Any, Callable, List, Optional, TypeVar, cast
 from uuid import uuid4
 
 from assertpy import assert_that
@@ -23,6 +24,7 @@ from lisa import (
     Logger,
     RemoteNode,
     TestCaseMetadata,
+    TestResult,
     TestSuite,
     TestSuiteMetadata,
     features,
@@ -35,7 +37,7 @@ from lisa.nic import NicInfo
 from lisa.operating_system import Posix
 from lisa.search_space import IntRange
 from lisa.sut_orchestrator import AZURE
-from lisa.tools import Iperf3, Lsof, Timeout
+from lisa.tools import Iperf3, Kill, Lsof, Timeout
 from lisa.util import (
     SshSessionNotActiveException,
     SshSpawnTimeoutException,
@@ -44,24 +46,31 @@ from lisa.util import (
 )
 from lisa.util.process import ExecutableResult
 
+T = TypeVar("T")
+
+
+def _is_ssh_connection_error(error: Exception) -> bool:
+    # SSH initialization wraps connection failures in a plain LisaException.
+    return isinstance(
+        error,
+        (
+            SSHException,
+            OSError,
+            EOFError,
+            TcpConnectionException,
+            SshSessionNotActiveException,
+            SshSpawnTimeoutException,
+        ),
+    ) or str(error).startswith("failed to connect SSH port of the VM.")
+
 
 def _try_ssh_command(node: RemoteNode, command: str) -> Optional[ExecutableResult]:
     try:
         result = node.execute_async(command, shell=True, sudo=True).wait_result(
             timeout=30, raise_on_timeout=False
         )
-    except (SSHException, OSError, EOFError) as error:
-        node.log.info(f"SSH interrupted; reconnecting: {error}")
-    except LisaException as error:
-        # SSH initialization wraps connection failures in a plain LisaException.
-        if not isinstance(
-            error,
-            (
-                TcpConnectionException,
-                SshSessionNotActiveException,
-                SshSpawnTimeoutException,
-            ),
-        ) and not str(error).startswith("failed to connect SSH port of the VM."):
+    except (SSHException, OSError, EOFError, LisaException) as error:
+        if not _is_ssh_connection_error(error):
             raise
         node.log.info(f"SSH interrupted; reconnecting: {error}")
     else:
@@ -71,6 +80,37 @@ def _try_ssh_command(node: RemoteNode, command: str) -> Optional[ExecutableResul
         node.log.info("SSH command timed out or lost its channel; reconnecting")
     node.close()
     return None
+
+
+def _retry_ssh_operation(
+    nodes: List[RemoteNode],
+    operation: Callable[[], T],
+    description: str,
+    timeout: int = 600,
+) -> T:
+    results: List[T] = []
+
+    def run() -> bool:
+        try:
+            results.append(operation())
+        except (SSHException, OSError, EOFError, LisaException) as error:
+            if not _is_ssh_connection_error(error):
+                raise
+            for node in nodes:
+                node.log.info(
+                    f"SSH interrupted during {description}; retrying: {error}"
+                )
+                node.close()
+            return False
+        return True
+
+    check_till_timeout(
+        run,
+        timeout_message=f"complete {description} after SSH reconnection",
+        timeout=timeout,
+        interval=10,
+    )
+    return results[0]
 
 
 def _run_ssh_with_retry(
@@ -97,8 +137,11 @@ def _run_ssh_with_retry(
 def _start_iperf_in_tmux(
     node: RemoteNode, session: str, command: str, duration: int
 ) -> str:
-    status = shlex.quote(str(node.working_path / f"{session}.status"))
-    output = shlex.quote(str(node.working_path / f"{session}.log"))
+    working_path = _retry_ssh_operation(
+        [node], lambda: node.working_path, "iperf3 working-directory setup"
+    )
+    status = shlex.quote(str(working_path / f"{session}.status"))
+    output = shlex.quote(str(working_path / f"{session}.log"))
     payload = (
         f"timeout -k 30 {duration + 300} {command} > {output} 2>&1; "
         f"printf '%s\\n' \"$?\" > {status}.tmp; mv {status}.tmp {status}"
@@ -183,11 +226,12 @@ class Stress(TestSuite):
          iperf3 with 8 parallel TCP streams for 2 hours.
 
         Steps,
+        Retry SSH interruptions during guest setup, readiness checks and cleanup.
         1. Start iperf3 in detached tmux sessions on both nodes.
         2. Run 8 parallel TCP streams for 2 hours, reconnecting SSH as needed.
         3. Reconnect and check both nodes' eth.0 devlink health reporters.
            Each reporter's recover count must equal its error count.
-        4. Do VF connection test.
+        4. Do VF connection test, retrying SSH interruptions for up to 10 minutes.
         """,
         priority=4,
         timeout=3 * 60 * 60,
@@ -201,7 +245,11 @@ class Stress(TestSuite):
     def stress_sriov_iperf(self, environment: Environment) -> None:
         server_node = cast(RemoteNode, environment.nodes[0])
         client_node = cast(RemoteNode, environment.nodes[1])
-        vm_nics = initialize_nic_info(environment)
+        vm_nics = _retry_ssh_operation(
+            [server_node, client_node],
+            lambda: initialize_nic_info(environment),
+            "NIC initialization",
+        )
 
         run_time_seconds = 2 * 60 * 60
         client_nic_info_list = [
@@ -233,9 +281,17 @@ class Stress(TestSuite):
         )
         session = f"lisa-iperf3-{uuid4().hex}"
         for node in [server_node, client_node]:
-            cast(Posix, node.os).install_packages("tmux")
-            node.tools.get(Iperf3)
-            node.tools.get(Timeout)
+            _retry_ssh_operation(
+                [node],
+                partial(cast(Posix, node.os).install_packages, "tmux"),
+                "tmux installation",
+            )
+            _retry_ssh_operation(
+                [node], partial(node.tools.get, Iperf3), "iperf3 tool setup"
+            )
+            _retry_ssh_operation(
+                [node], partial(node.tools.get, Timeout), "timeout tool setup"
+            )
         try:
             _start_iperf_in_tmux(
                 server_node,
@@ -243,9 +299,13 @@ class Stress(TestSuite):
                 f"iperf3 -s -1 -B {shlex.quote(matched_server_nic_info.ip_addr)}",
                 run_time_seconds,
             )
-            check_till_timeout(
-                lambda: server_node.tools[Lsof].is_port_opened(port=5201),
-                timeout_message="iperf3 server to listen on port 5201",
+            _retry_ssh_operation(
+                [server_node],
+                lambda: check_till_timeout(
+                    lambda: server_node.tools[Lsof].is_port_opened(port=5201),
+                    timeout_message="iperf3 server to listen on port 5201",
+                ),
+                "iperf3 server readiness",
             )
             status_command = _start_iperf_in_tmux(
                 client_node,
@@ -281,7 +341,11 @@ class Stress(TestSuite):
             if failures:
                 raise LisaException("\n".join(failures))
 
-        sriov_vf_connection_test(environment, vm_nics)
+        _retry_ssh_operation(
+            [server_node, client_node],
+            lambda: sriov_vf_connection_test(environment, vm_nics),
+            "VF connectivity check",
+        )
 
     @TestCaseMetadata(
         description="""
@@ -408,6 +472,27 @@ class Stress(TestSuite):
 
     def after_case(self, log: Logger, **kwargs: Any) -> None:
         environment: Environment = kwargs.pop("environment")
+        result = cast(TestResult, kwargs["result"])
+        if result.runtime_data.name == "stress_sriov_iperf":
+
+            def cleanup_node(node: RemoteNode) -> None:
+                node.tools[Kill].by_name("iperf3")
+
+            failures: List[str] = []
+            for node in environment.nodes.list():
+                try:
+                    _retry_ssh_operation(
+                        [cast(RemoteNode, node)],
+                        partial(cleanup_node, cast(RemoteNode, node)),
+                        "iperf3 process cleanup",
+                        timeout=60,
+                    )
+                except (LisaException, AssertionError) as error:
+                    log.error(f"iperf3 process cleanup failed on {node.name}: {error}")
+                    failures.append(f"{node.name}: {error}")
+            if failures:
+                raise LisaException("\n".join(failures))
+            return
         cleanup_iperf3(environment)
 
 
