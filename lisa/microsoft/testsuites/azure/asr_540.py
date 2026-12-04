@@ -1,0 +1,1074 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+import copy
+import json
+import re
+import shlex
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
+from urllib.parse import urlparse
+
+import requests
+from azure.core.exceptions import HttpResponseError
+from azure.mgmt.compute.models import RunCommandInput
+
+from lisa import (
+    Environment,
+    Logger,
+    Node,
+    TestCaseMetadata,
+    TestSuite,
+    TestSuiteMetadata,
+    schema,
+    simple_requirement,
+)
+from lisa.environment import EnvironmentStatus
+from lisa.operating_system import Ubuntu
+from lisa.sut_orchestrator import AZURE
+from lisa.sut_orchestrator.azure.common import (
+    get_compute_client,
+    get_environment_context,
+    get_node_context,
+    wait_operation,
+)
+from lisa.sut_orchestrator.azure.features import Disk
+from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
+from lisa.util import LisaException, SkippedException
+from lisa.util.parallel import check_cancelled
+
+_ASR_VERSION = "2025-02-01"
+_COMPUTE_VERSION = "2023-09-01"
+_NETWORK_VERSION = "2023-09-01"
+_STORAGE_VERSION = "2023-05-01"
+_RESOURCE_VERSION = "2021-04-01"
+_T = TypeVar("_T")
+
+
+def _wait(
+    description: str,
+    action: Callable[[], _T],
+    timeout: int,
+    interval: int = 15,
+    *,
+    cancellable: bool = True,
+    deadline: Optional[float] = None,
+) -> _T:
+    deadline = min(
+        time.monotonic() + timeout,
+        deadline if deadline is not None else float("inf"),
+    )
+    while True:
+        if cancellable:
+            check_cancelled()
+        if time.monotonic() >= deadline:
+            raise LisaException(f"Timed out waiting for {description}")
+        value = action()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            raise LisaException(f"Timed out waiting for {description}")
+        time.sleep(min(interval, max(0, deadline - time.monotonic())))
+
+
+class _Arm:
+    def __init__(self, platform: AzurePlatform, timeout: int) -> None:
+        self.platform = platform
+        self.timeout = timeout
+        self.endpoint = platform.cloud.endpoints.resource_manager.rstrip("/")
+        self.session = requests.Session()
+        self._cleanup_deadline: Optional[float] = None
+
+    @contextmanager
+    def cleanup_mode(self) -> Iterator[None]:
+        previous = self._cleanup_deadline
+        self._cleanup_deadline = min(
+            time.monotonic() + self.timeout,
+            previous if previous is not None else float("inf"),
+        )
+        try:
+            yield
+        finally:
+            self._cleanup_deadline = previous
+
+    def wait(self, description: str, action: Callable[[], _T]) -> _T:
+        return _wait(
+            description,
+            action,
+            self.timeout,
+            cancellable=self._cleanup_deadline is None,
+            deadline=self._cleanup_deadline,
+        )
+
+    def request(
+        self,
+        method: str,
+        resource: str,
+        body: Optional[Dict[str, Any]] = None,
+        version: str = _ASR_VERSION,
+        allow_missing: bool = False,
+    ) -> requests.Response:
+        url = resource if resource.startswith("https://") else self.endpoint + resource
+        if urlparse(url).netloc != urlparse(self.endpoint).netloc:
+            raise LisaException("Refusing to send Azure credentials outside ARM")
+        if "api-version=" not in url:
+            url += ("&" if "?" in url else "?") + f"api-version={version}"
+        deadline = time.monotonic() + self.timeout
+        if self._cleanup_deadline is not None:
+            deadline = min(deadline, self._cleanup_deadline)
+        transport_failures = 0
+        while True:
+            if self._cleanup_deadline is None:
+                check_cancelled()
+            if time.monotonic() >= deadline:
+                raise LisaException("Timed out waiting for ARM request")
+            token = self.platform.credential.get_token(f"{self.endpoint}/.default")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LisaException("Timed out waiting for ARM request")
+            try:
+                response = self.session.request(
+                    method,
+                    url,
+                    json=body,
+                    headers={"Authorization": f"Bearer {token.token}"},
+                    timeout=min(60, remaining),
+                    allow_redirects=False,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                # A lost mutation response may already have taken effect.
+                if method != "GET" or transport_failures == 3:
+                    raise
+                transport_failures += 1
+                time.sleep(
+                    min(
+                        15 * transport_failures,
+                        30,
+                        max(0, deadline - time.monotonic()),
+                    )
+                )
+                continue
+            retryable = response.status_code == 429 or (
+                method == "GET" and response.status_code in (500, 502, 503, 504)
+            )
+            if not retryable or time.monotonic() >= deadline:
+                break
+            time.sleep(
+                min(
+                    30,
+                    max(1, int(response.headers.get("Retry-After", "15"))),
+                    max(0, deadline - time.monotonic()),
+                )
+            )
+        if allow_missing and response.status_code == 404:
+            return response
+        if not 200 <= response.status_code < 300:
+            raise LisaException(
+                f"ARM {method} {resource.split('?')[0]} failed "
+                f"({response.status_code}): {response.text}"
+            )
+        return response
+
+    def get(
+        self, resource: str, version: str = _ASR_VERSION, allow_missing: bool = False
+    ) -> Dict[str, Any]:
+        response = self.request(
+            "GET", resource, version=version, allow_missing=allow_missing
+        )
+        return (
+            {} if response.status_code == 404 else cast(Dict[str, Any], response.json())
+        )
+
+    def list(self, resource: str) -> List[Dict[str, Any]]:
+        values: List[Dict[str, Any]] = []
+        while resource:
+            page = self.get(resource)
+            values.extend(page.get("value", []))
+            resource = page.get("nextLink", "")
+        return values
+
+    def operation(
+        self,
+        method: str,
+        resource: str,
+        body: Optional[Dict[str, Any]] = None,
+        version: str = _ASR_VERSION,
+    ) -> None:
+        response = self.request(method, resource, body, version)
+        async_operation_url = response.headers.get("Azure-AsyncOperation")
+        polling_url = async_operation_url or response.headers.get("Location")
+        if polling_url:
+
+            def complete() -> bool:
+                response = self.request("GET", polling_url)
+                if response.status_code == 204:
+                    return True
+                if not response.content:
+                    if not async_operation_url and response.status_code in (200, 202):
+                        return bool(response.status_code == 200)
+                    raise LisaException(
+                        "ARM polling returned an empty response "
+                        f"({response.status_code})"
+                    )
+                result = response.json()
+                properties = result.get("properties", {})
+                state = (
+                    result.get("status")
+                    or properties.get("state")
+                    or properties.get("provisioningState")
+                )
+                if state in ("Failed", "Canceled", "Cancelled", "SucceededWithErrors"):
+                    raise LisaException(f"ASR operation failed: {json.dumps(result)}")
+                return state == "Succeeded" or (
+                    not state and response.status_code == 200
+                )
+
+            self.wait(resource, complete)
+        elif response.status_code == 202:
+            raise LisaException(f"ARM accepted {resource} without a polling URL")
+
+
+class _RunCommand:
+    def __init__(self, platform: AzurePlatform, arm: _Arm) -> None:
+        self.arm = arm
+        self.compute = get_compute_client(platform)
+
+    def run(self, vm_id: str, command: str) -> str:
+        deadline = time.monotonic() + 900
+
+        def ready() -> bool:
+            view = self.arm.get(vm_id + "/instanceView", _COMPUTE_VERSION)
+            return any(
+                status.get("code") == "PowerState/running"
+                for status in view.get("statuses", [])
+            ) and any(
+                status.get("code") == "ProvisioningState/succeeded"
+                for status in view.get("vmAgent", {}).get("statuses", [])
+            )
+
+        _wait("the VM and Azure VM Agent", ready, 900, deadline=deadline)
+        marker = f"LISA_RUN_COMMAND_{uuid.uuid4().hex}"
+        script = (
+            "#!/bin/bash\n"
+            f"/bin/bash -e -c {shlex.quote(command)}\n"
+            "result=$?\n"
+            f"printf '\\n{marker}:%s\\n' \"$result\"\n"
+            'exit "$result"\n'
+        )
+        for attempt in range(4):
+            check_cancelled()
+            if time.monotonic() >= deadline:
+                raise LisaException("Timed out submitting Azure Run Command")
+            try:
+                operation = self.compute.virtual_machines.begin_run_command(
+                    resource_group_name=vm_id.split("/")[4],
+                    vm_name=vm_id.rsplit("/", 1)[1],
+                    parameters=RunCommandInput(
+                        command_id="RunShellScript", script=[script]
+                    ),
+                )
+                break
+            except HttpResponseError as error:
+                # Only retry a rejected submission, never replay a script after
+                # an ambiguous timeout or an accepted operation's failure.
+                busy = error.status_code == 409 and re.search(
+                    r"(?i)run command.*(progress|execut)|"
+                    r"(operation|extension).*(progress|conflict)",
+                    str(error),
+                )
+                agent_unavailable = (
+                    getattr(error.error, "code", "")
+                    == "VMAgentStatusCommunicationError"
+                )
+                if attempt == 3 or not (busy or agent_unavailable):
+                    raise
+                time.sleep(min(60, max(0, deadline - time.monotonic())))
+        result = wait_operation(
+            operation,
+            time_out=max(1, int(deadline - time.monotonic())),
+            failure_identity="ASR guest Run Command",
+        )
+        values = (result or {}).get("value", [])
+        diagnostics = (
+            f"VM: {vm_id}; command: {command}; " f"guest result: {json.dumps(values)}"
+        )
+        if any(value.get("code", "").lower().endswith("/failed") for value in values):
+            raise LisaException(
+                f"Azure Run Command reported guest execution failure. {diagnostics}"
+            )
+        messages = [
+            value.get("message", "")
+            for value in values
+            if "/stdout/" in value.get("code", "").lower()
+        ]
+        if not messages:
+            for value in values:
+                if value.get("code", "").lower() == "provisioningstate/succeeded":
+                    combined = re.search(
+                        r"(?:^|\n)\[stdout\]\r?\n(.*)\r?\n\[stderr\](?:\r?\n|$)",
+                        value.get("message", ""),
+                        flags=re.DOTALL,
+                    )
+                    if combined:
+                        messages.append(combined[1])
+        output = "\n".join(messages)
+        match = re.search(rf"(?:^|\n){marker}:(\d+)\s*\Z", output)
+        if not match:
+            raise LisaException(
+                f"Azure Run Command did not report a script exit code. {diagnostics}"
+            )
+        if match[1] != "0":
+            raise LisaException(
+                f"Azure Run Command script exited with {match[1]}. {diagnostics}"
+            )
+        return output[: match.start()].strip()
+
+
+@dataclass
+class _Settings:
+    primary_container_id: str
+    recovery_container_id: str
+    policy_id: str
+    primary_cache_id: str
+    recovery_cache_id: str
+    recovery_network_id: str
+    test_network_id: str
+    recovery_subnet: str
+    test_subnet: str
+    operation_timeout: int = 7200
+
+    @classmethod
+    def from_variables(cls, variables: Dict[str, Any]) -> "_Settings":
+        if str(variables.get("asr_540_enabled", "")).lower() != "true":
+            raise SkippedException(
+                "Set asr_540_enabled=true to opt into destructive ASR"
+            )
+        values: Dict[str, Any] = {}
+        for name in (
+            "primary_container_id",
+            "recovery_container_id",
+            "policy_id",
+            "primary_cache_id",
+            "recovery_cache_id",
+            "recovery_network_id",
+            "test_network_id",
+            "recovery_subnet",
+            "test_subnet",
+        ):
+            value = str(variables.get(f"asr_{name}", "")).strip().rstrip("/")
+            if not value:
+                raise LisaException(f"Missing required variable: asr_{name}")
+            values[name] = value
+        values["operation_timeout"] = int(variables.get("asr_operation_timeout", 7200))
+        if not 60 <= values["operation_timeout"] <= 7200:
+            raise LisaException("asr_operation_timeout must be between 60 and 7200")
+        settings = cls(**values)
+        container_pattern = (
+            r"(/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
+            r"Microsoft\.RecoveryServices/vaults/[^/]+)/replicationFabrics/[^/]+/"
+            r"replicationProtectionContainers/[^/]+"
+        )
+        primary = re.fullmatch(
+            container_pattern, settings.primary_container_id, flags=re.IGNORECASE
+        )
+        recovery = re.fullmatch(
+            container_pattern, settings.recovery_container_id, flags=re.IGNORECASE
+        )
+        if not primary or not recovery or primary[1].lower() != recovery[1].lower():
+            raise LisaException("Both ASR containers must belong to the same vault")
+        if (
+            settings.primary_container_id.lower()
+            == settings.recovery_container_id.lower()
+        ):
+            raise LisaException(
+                "ASR requires different primary and recovery containers"
+            )
+        if not settings.policy_id.lower().startswith(
+            primary[1].lower() + "/replicationpolicies/"
+        ):
+            raise LisaException("ASR policy must belong to the containers' vault")
+        if settings.test_network_id.lower() == settings.recovery_network_id.lower():
+            raise LisaException("Test failover requires a separate isolated network")
+        return settings
+
+
+def _disk_inputs(
+    vm: Dict[str, Any], cache_id: str, target_rg: str
+) -> List[Dict[str, str]]:
+    profile = vm["properties"]["storageProfile"]
+    disks = [profile["osDisk"]] + profile.get("dataDisks", [])
+    result = []
+    for disk in disks:
+        managed = disk.get("managedDisk", {})
+        if not managed.get("id"):
+            raise LisaException("ASR 540 currently supports managed disks only")
+        result.append(
+            {
+                "diskId": managed["id"],
+                "primaryStagingAzureStorageAccountId": cache_id,
+                "recoveryResourceGroupId": target_rg,
+                "recoveryReplicaDiskAccountType": "Standard_LRS",
+                "recoveryTargetDiskAccountType": "Standard_LRS",
+            }
+        )
+    return result
+
+
+class _Scenario:
+    def __init__(
+        self,
+        platform: AzurePlatform,
+        environment: Environment,
+        node: Node,
+        log: Logger,
+        settings: _Settings,
+    ) -> None:
+        self.platform = platform
+        self.environment = environment
+        self.source = node
+        self.log = log
+        self.settings = settings
+        self.arm = _Arm(platform, settings.operation_timeout)
+        self.guest = _RunCommand(platform, self.arm)
+        self.run_id = uuid.uuid4().hex[:12]
+        self.name = f"lisa540-{self.run_id}"
+        context = get_node_context(node)
+        self.source_id = (
+            f"/subscriptions/{platform.subscription_id}/resourceGroups/"
+            f"{context.resource_group_name}/providers/Microsoft.Compute/"
+            f"virtualMachines/{context.vm_name}"
+        )
+        self.source_rg = self.source_id.split("/providers/", maxsplit=1)[0]
+        self.recovery_rg = (
+            f"/subscriptions/{platform.subscription_id}/resourceGroups/{self.name}"
+        )
+        self.item_id = (
+            f"{settings.primary_container_id}/replicationProtectedItems/{self.name}"
+        )
+        self.item_ids = [self.item_id]
+        self.nodes: List[Node] = []
+        self.events: List[Dict[str, Any]] = []
+        self.recovery_rg_created = False
+        self.protection_started = False
+        self.mount = f"/var/tmp/{self.name}"
+        self.checksums: Dict[str, str] = {}
+        self.kernel = ""
+
+    def _phase(self, name: str, action: Callable[[], _T]) -> _T:
+        self.log.info(f"ASR 540: {name}")
+        event = {"phase": name, "started": datetime.now(timezone.utc).isoformat()}
+        self.events.append(event)
+        try:
+            result = action()
+        except Exception as error:
+            event["status"] = "failed"
+            event["error"] = str(error)
+            raise
+        else:
+            event["status"] = "passed"
+            return result
+        finally:
+            event["finished"] = datetime.now(timezone.utc).isoformat()
+            report = {
+                "source_vm_id": self.source_id,
+                "recovery_resource_group_id": self.recovery_rg,
+                "protected_item_ids": self.item_ids,
+                "phases": self.events,
+            }
+            (self.source.local_log_path / "asr_540.json").write_text(
+                json.dumps(report, indent=2), encoding="utf-8"
+            )
+
+    def _vm(self, vm_id: str) -> Dict[str, Any]:
+        return self.arm.get(vm_id, _COMPUTE_VERSION)
+
+    def _item(self) -> Dict[str, Any]:
+        return self.arm.get(self.item_id)
+
+    def _ready(self) -> Dict[str, Any]:
+        def healthy() -> Dict[str, Any]:
+            item = self.arm.get(self.item_id, allow_missing=True)
+            properties = item.get("properties", {})
+            if (
+                properties.get("protectionState") == "Protected"
+                and properties.get("replicationHealth") == "Normal"
+                and "UnplannedFailover" in properties.get("allowedOperations", [])
+            ):
+                return item
+            self.log.debug(
+                f"ASR state: {properties.get('protectionState')}, "
+                f"health: {properties.get('replicationHealth')}"
+            )
+            return {}
+
+        return _wait(
+            "healthy ASR replication", healthy, self.settings.operation_timeout
+        )
+
+    def _preflight(self) -> None:
+        # Azure sets this flag for auto-generated, LISA-owned resource groups.
+        if (
+            not self.platform._azure_runbook.deploy
+            or not get_environment_context(self.environment).resource_group_is_specified
+        ):
+            raise LisaException("ASR 540 requires a newly deployed, disposable LISA VM")
+        subscription = f"/subscriptions/{self.platform.subscription_id}/".lower()
+        for value in vars(self.settings).values():
+            if isinstance(value, str) and value.startswith("/"):
+                if not value.lower().startswith(subscription):
+                    raise LisaException("ASR 540 currently requires one subscription")
+        source_vm = self._vm(self.source_id)
+        identity = self._command(
+            self.source,
+            '. /etc/os-release; printf "%s\\n%s\\n" "$ID" "$VERSION_ID"',
+        )
+        if identity.splitlines() != ["ubuntu", "22.04"]:
+            raise SkippedException("The initial ASR 540 pilot targets Ubuntu 22.04")
+        if (
+            source_vm["properties"]["storageProfile"].get("diskControllerType", "SCSI")
+            != "SCSI"
+        ):
+            raise LisaException("The initial ASR 540 pilot requires SCSI disks")
+        _disk_inputs(source_vm, self.settings.primary_cache_id, self.recovery_rg)
+        self.recovery_network = self.arm.get(
+            self.settings.recovery_network_id, _NETWORK_VERSION
+        )
+        test_network = self.arm.get(self.settings.test_network_id, _NETWORK_VERSION)
+        if source_vm["location"] == self.recovery_network["location"]:
+            raise LisaException("Source and recovery VMs must be in different regions")
+        if test_network["location"] != self.recovery_network["location"]:
+            raise LisaException("Test failover network must be in the recovery region")
+        for network, subnet in (
+            (self.recovery_network, self.settings.recovery_subnet),
+            (test_network, self.settings.test_subnet),
+        ):
+            if subnet not in {
+                value["name"] for value in network["properties"].get("subnets", [])
+            }:
+                raise LisaException(f"Subnet {subnet} is missing from {network['id']}")
+        for container, target in (
+            (self.settings.primary_container_id, self.settings.recovery_container_id),
+            (self.settings.recovery_container_id, self.settings.primary_container_id),
+        ):
+            mappings = self.arm.list(
+                container + "/replicationProtectionContainerMappings"
+            )
+            if not any(
+                mapping["properties"].get("targetProtectionContainerId", "").lower()
+                == target.lower()
+                and mapping["properties"].get("policyId", "").lower()
+                == self.settings.policy_id.lower()
+                and mapping["properties"].get("state") == "Paired"
+                for mapping in mappings
+            ):
+                raise LisaException(
+                    "Preconfigure paired ASR container mappings both ways"
+                )
+        for cache_id, location in (
+            (self.settings.primary_cache_id, source_vm["location"]),
+            (self.settings.recovery_cache_id, self.recovery_network["location"]),
+        ):
+            cache = self.arm.get(cache_id, _STORAGE_VERSION)
+            if cache["location"] != location:
+                raise LisaException("Each cache account must be in its source region")
+        self.kernel = self._command(self.source, "uname -r")
+        self.log.info(f"ASR 540 source kernel: {self.kernel}")
+        self.source_network_id, self.source_subnet = self._network(source_vm)
+
+    def _network(self, vm: Dict[str, Any]) -> Tuple[str, str]:
+        nics = vm["properties"]["networkProfile"]["networkInterfaces"]
+        nic = next(
+            (value for value in nics if value.get("properties", {}).get("primary")),
+            nics[0],
+        )
+        network = self.arm.get(nic["id"], _NETWORK_VERSION)
+        configs = network["properties"]["ipConfigurations"]
+        config = next(
+            (value for value in configs if value["properties"].get("primary")),
+            configs[0],
+        )
+        subnet_id = config["properties"]["subnet"]["id"]
+        network_id, subnet = subnet_id.rsplit("/subnets/", 1)
+        return network_id, subnet
+
+    def _command(self, node: Node, command: str) -> str:
+        context = get_node_context(node)
+        vm_id = (
+            f"/subscriptions/{self.platform.subscription_id}/resourceGroups/"
+            f"{context.resource_group_name}/providers/Microsoft.Compute/"
+            f"virtualMachines/{context.vm_name}"
+        )
+        return self.guest.run(vm_id, command)
+
+    def _prepare_disk(self) -> None:
+        self.source.mark_dirty()
+        vm = self._vm(self.source_id)
+        used = {
+            disk["lun"]
+            for disk in vm["properties"]["storageProfile"].get("dataDisks", [])
+        }
+        lun = next(value for value in range(64) if value not in used)
+        self.source.features[Disk].add_data_disk(
+            count=1, disk_type=schema.DiskType.StandardSSDLRS, size_in_gb=4, lun=lun
+        )
+
+        path = f"/dev/disk/azure/scsi1/lun{lun}"
+        self._command(
+            self.source,
+            f"for attempt in $(seq 1 60); do test -b {path} && break; sleep 5; done\n"
+            f"test -b {path}\n"
+            f"test -z \"$(lsblk -nr -o MOUNTPOINT {path} | tr -d '[:space:]')\" && "
+            f'test "$(blkid -p {path} >/dev/null 2>&1; echo $?)" = 2 && '
+            f"mkfs.ext4 -L {self.run_id} {path} && mkdir -p {self.mount} && "
+            f"mount {path} {self.mount} && "
+            f"printf 'UUID=%s {self.mount} ext4 defaults,nofail 0 2\\n' "
+            f'"$(blkid -s UUID -o value {path})" >> /etc/fstab && sync',
+        )
+        self._write_data(self.source, "source")
+
+    def _write_data(self, node: Node, name: str) -> datetime:
+        self._command(node, f"mountpoint -q {self.mount}")
+        self._command(
+            node,
+            f"dd if=/dev/urandom of={self.mount}/{name}.bin bs=1M count=16 "
+            "conv=fsync status=none && sync",
+        )
+        self.checksums[name] = self._command(
+            node, f"sha256sum {self.mount}/{name}.bin"
+        ).split()[0]
+        return datetime.now(timezone.utc)
+
+    def _validate(self, node: Node) -> None:
+        if self._command(node, "uname -r") != self.kernel:
+            raise LisaException("The candidate image's kernel changed during ASR 540")
+
+        self._command(
+            node,
+            f"for attempt in $(seq 1 60); do "
+            f"mountpoint -q {self.mount} && break; sleep 5; done\n"
+            f"mountpoint -q {self.mount}",
+        )
+        for name, checksum in self.checksums.items():
+            actual = self._command(node, f"sha256sum {self.mount}/{name}.bin").split()[
+                0
+            ]
+            if actual != checksum:
+                raise LisaException(f"ASR data integrity check failed for {name}")
+
+    def _attach(self, vm_id: str) -> Node:
+        vm = self._vm(vm_id)
+        node = Node.create(
+            index=len(self.nodes) + 1,
+            runbook=schema.RemoteNode(
+                name=vm["name"], capability=copy.deepcopy(self.source.capability)
+            ),
+            parent_logger=self.log,
+        )
+        self.nodes.append(node)
+        context = get_node_context(node)
+        context.vm_name = vm["name"]
+        context.resource_group_name = vm_id.split("/")[4]
+        context.subscription_id = self.platform.subscription_id
+        context.location = vm["location"]
+        return node
+
+    def _configure_target(
+        self,
+        vm_name: str,
+        network_id: str,
+        subnet: str,
+        test_failover: bool = False,
+    ) -> None:
+        item = self._item()
+        nics = item["properties"]["providerSpecificDetails"].get("vmNics", [])
+        nic_inputs = []
+        for nic in nics:
+            nic_inputs.append(
+                {
+                    "nicId": nic["nicId"],
+                    "selectionType": "SelectedByUser",
+                    "ipConfigs": [
+                        {
+                            "ipConfigName": config["name"],
+                            "isPrimary": config.get("isPrimary", False),
+                            "isSeletedForFailover": True,
+                            "recoverySubnetName": subnet,
+                            **(
+                                {"tfoSubnetName": self.settings.test_subnet}
+                                if test_failover
+                                else {}
+                            ),
+                        }
+                        for config in nic.get("ipConfigs", [])
+                    ],
+                }
+            )
+        properties: Dict[str, Any] = {
+            "recoveryAzureVMName": vm_name,
+            "selectedRecoveryAzureNetworkId": network_id,
+            "vmNics": nic_inputs,
+            "providerSpecificDetails": {"instanceType": "A2A"},
+        }
+        if test_failover:
+            properties["selectedTfoAzureNetworkId"] = self.settings.test_network_id
+        self.arm.operation("PATCH", self.item_id, {"properties": properties})
+
+    def _enable(self) -> None:
+        if self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True):
+            raise LisaException("Refusing to reuse an existing recovery resource group")
+        self.recovery_rg_created = True
+        self.arm.operation(
+            "PUT",
+            self.recovery_rg,
+            {
+                "location": self.recovery_network["location"],
+                "tags": {"lisa-asr-540-run": self.run_id},
+            },
+            _RESOURCE_VERSION,
+        )
+        self.protection_started = True
+        self.arm.operation(
+            "PUT",
+            self.item_id,
+            {
+                "properties": {
+                    "policyId": self.settings.policy_id,
+                    "providerSpecificDetails": {
+                        "instanceType": "A2A",
+                        "fabricObjectId": self.source_id,
+                        "recoveryContainerId": self.settings.recovery_container_id,
+                        "recoveryResourceGroupId": self.recovery_rg,
+                        "recoveryAzureNetworkId": self.settings.recovery_network_id,
+                        "recoverySubnetName": self.settings.recovery_subnet,
+                        "vmManagedDisks": _disk_inputs(
+                            self._vm(self.source_id),
+                            self.settings.primary_cache_id,
+                            self.recovery_rg,
+                        ),
+                    },
+                }
+            },
+        )
+        self._ready()
+        self._configure_target(
+            self.name,
+            self.settings.recovery_network_id,
+            self.settings.recovery_subnet,
+            test_failover=True,
+        )
+
+    def _recovery_point(self, after: datetime) -> str:
+        def available() -> str:
+            points = self.arm.list(self.item_id + "/recoveryPoints")
+            candidates = [
+                point
+                for point in points
+                if datetime.fromisoformat(
+                    point["properties"]["recoveryPointTime"].replace("Z", "+00:00")
+                )
+                > after
+            ]
+            return (
+                str(
+                    max(
+                        candidates,
+                        key=lambda point: str(point["properties"]["recoveryPointTime"]),
+                    )["id"]
+                )
+                if candidates
+                else ""
+            )
+
+        return _wait(
+            "a fresh recovery point", available, self.settings.operation_timeout
+        )
+
+    def _reboot(self) -> None:
+        self.source.close()
+        self.arm.operation(
+            "POST", self.source_id + "/restart", version=_COMPUTE_VERSION
+        )
+        self._validate(self._attach(self.source_id))
+        self._ready()
+
+    def _recovered_id(self, test: bool = False) -> str:
+        details = self._item()["properties"]["providerSpecificDetails"]
+        key = "testFailoverRecoveryFabricObjectId" if test else "recoveryFabricObjectId"
+        vm_id = details.get(key, "")
+        if not vm_id:
+            raise LisaException(f"ASR did not return {key}; refusing to guess the VM")
+        return cast(str, vm_id)
+
+    def _test_failover(self) -> None:
+        self.arm.operation(
+            "POST",
+            self.item_id + "/testFailover",
+            {
+                "properties": {
+                    "failoverDirection": "PrimaryToRecovery",
+                    "networkType": "VmNetworkAsInput",
+                    "networkId": self.settings.test_network_id,
+                    "providerSpecificDetails": {
+                        "instanceType": "A2A",
+                        "recoveryPointId": self._recovery_point(
+                            datetime.now(timezone.utc)
+                        ),
+                    },
+                }
+            },
+        )
+        self._validate(self._attach(self._recovered_id(test=True)))
+        self._clean_test_failover()
+
+    def _clean_test_failover(self) -> None:
+        self.arm.operation(
+            "POST",
+            self.item_id + "/testFailoverCleanup",
+            {"properties": {"comments": f"LISA ASR 540 {self.run_id}"}},
+        )
+
+    def _failover(self, expected_vm_id: str, point: str) -> Node:
+        self.arm.operation(
+            "POST",
+            self.item_id + "/unplannedFailover",
+            {
+                "properties": {
+                    "failoverDirection": "PrimaryToRecovery",
+                    "sourceSiteOperations": "Required",
+                    "providerSpecificDetails": {
+                        "instanceType": "A2A",
+                        "recoveryPointId": point,
+                    },
+                }
+            },
+        )
+        vm_id = self._recovered_id()
+        if vm_id.lower() != expected_vm_id.lower():
+            raise LisaException(
+                f"ASR recovered the wrong VM: {vm_id}; expected {expected_vm_id}"
+            )
+        node = self._attach(vm_id)
+        self._validate(node)
+        self.arm.operation("POST", self.item_id + "/failoverCommit")
+        return node
+
+    def _switch(
+        self,
+        active_vm_id: str,
+        active_container: str,
+        target_container: str,
+        target_rg: str,
+        cache: str,
+        target_vm_name: str,
+        target_network: str,
+        target_subnet: str,
+    ) -> None:
+        name = self.name
+        next_id = f"{active_container}/replicationProtectedItems/{name}"
+        self.item_ids.append(next_id)
+        self.arm.operation(
+            "POST",
+            self.item_id.rsplit("/replicationProtectedItems/", 1)[0]
+            + "/switchprotection",
+            {
+                "properties": {
+                    "replicationProtectedItemName": name,
+                    "providerSpecificDetails": {
+                        "instanceType": "A2A",
+                        "policyId": self.settings.policy_id,
+                        "recoveryContainerId": target_container,
+                        "recoveryResourceGroupId": target_rg,
+                        "vmManagedDisks": _disk_inputs(
+                            self._vm(active_vm_id), cache, target_rg
+                        ),
+                    },
+                }
+            },
+        )
+        self.item_id = next_id
+        item = self._ready()
+        if (
+            item["properties"]["providerSpecificDetails"]["fabricObjectId"].lower()
+            != active_vm_id.lower()
+        ):
+            raise LisaException("Switch protection did not move to the active VM")
+        self._configure_target(target_vm_name, target_network, target_subnet)
+
+    def _disable(self, item_id: str) -> None:
+        item = self.arm.get(item_id, allow_missing=True)
+        if not item:
+            return
+        self.item_id = item_id
+        if "TestFailoverCleanup" in item["properties"].get("allowedOperations", []):
+            self._clean_test_failover()
+        vm_id = (
+            item["properties"].get("providerSpecificDetails", {}).get("fabricObjectId")
+        )
+        if vm_id:
+            # Extension updates can outlive a failed enable-protection job.
+            self.arm.wait(
+                "stable VM provisioning before disabling replication",
+                lambda: str(
+                    self.arm.get(vm_id, _COMPUTE_VERSION)
+                    .get("properties", {})
+                    .get("provisioningState")
+                ).lower()
+                not in ("creating", "updating", "deleting"),
+            )
+        self.arm.operation(
+            "POST",
+            item_id + "/remove",
+            {"properties": {"disableProtectionReason": "NotSpecified"}},
+        )
+        self.arm.wait(
+            "disable replication",
+            lambda: not self.arm.get(item_id, allow_missing=True),
+        )
+
+    def _cleanup(self) -> None:
+        with self.arm.cleanup_mode():
+            self._cleanup_resources()
+
+    def _cleanup_resources(self) -> None:
+        errors = []
+        for node in self.nodes:
+            try:
+                node.close()
+            except Exception:
+                self.log.exception("Failed to close recovered node; continuing cleanup")
+        if self.protection_started:
+            for item_id in dict.fromkeys(reversed(self.item_ids)):
+                try:
+                    self._disable(item_id)
+                except Exception as error:
+                    errors.append(str(error))
+        if self.recovery_rg_created and not errors:
+            group = self.arm.get(
+                self.recovery_rg, _RESOURCE_VERSION, allow_missing=True
+            )
+            if group:
+                if group.get("tags", {}).get("lisa-asr-540-run") != self.run_id:
+                    raise LisaException("Refusing to delete an unowned recovery group")
+                self.arm.operation(
+                    "DELETE", self.recovery_rg, version=_RESOURCE_VERSION
+                )
+        if errors:
+            raise LisaException(
+                "ASR cleanup incomplete; recovery resources retained: "
+                + "; ".join(errors)
+            )
+
+    def run(self) -> None:
+        succeeded = False
+        try:
+            self._phase("preflight", self._preflight)
+            self._phase("prepare_scratch_data", self._prepare_disk)
+            self._phase("enable_replication", self._enable)
+            self._phase("source_reboot", self._reboot)
+            self._phase("test_failover_and_cleanup", self._test_failover)
+            recovery_id = (
+                self.recovery_rg
+                + "/providers/Microsoft.Compute/virtualMachines/"
+                + self.name
+            )
+            recovery_node = self._phase(
+                "failover_and_commit",
+                lambda: self._failover(
+                    recovery_id, self._recovery_point(datetime.now(timezone.utc))
+                ),
+            )
+            self._phase(
+                "reprotect_to_primary",
+                lambda: self._switch(
+                    recovery_id,
+                    self.settings.recovery_container_id,
+                    self.settings.primary_container_id,
+                    self.source_rg,
+                    self.settings.recovery_cache_id,
+                    get_node_context(self.source).vm_name,
+                    self.source_network_id,
+                    self.source_subnet,
+                ),
+            )
+            written = self._phase(
+                "write_reverse_replication_data",
+                lambda: self._write_data(recovery_node, "recovery"),
+            )
+            self._phase(
+                "failback_to_original_vm_and_commit",
+                lambda: self._failover(self.source_id, self._recovery_point(written)),
+            )
+            self._phase(
+                "reprotect_to_recovery",
+                lambda: self._switch(
+                    self.source_id,
+                    self.settings.primary_container_id,
+                    self.settings.recovery_container_id,
+                    self.recovery_rg,
+                    self.settings.primary_cache_id,
+                    self.name,
+                    self.settings.recovery_network_id,
+                    self.settings.recovery_subnet,
+                ),
+            )
+            succeeded = True
+        finally:
+            try:
+                self._phase("disable_replication_and_cleanup", self._cleanup)
+            except Exception:
+                if succeeded:
+                    raise
+                self.log.exception("ASR cleanup failed after scenario failure")
+            finally:
+                self.arm.session.close()
+
+
+@TestSuiteMetadata(
+    area="azure_site_recovery",
+    category="functional",
+    description=(
+        "Opt-in Azure-to-Azure 540 lifecycle on a disposable candidate-image VM."
+    ),
+)
+class Asr540(TestSuite):
+    @TestCaseMetadata(
+        description="""
+        Validate enable replication, source reboot, test failover and cleanup,
+        failover and commit, switch protection, failback to the original VM,
+        reverse switch protection, and disable replication. Verify the original
+        kernel and SHA-256 data on a newly created managed data disk after each
+        boot. Uses production ASR with preconfigured vault/container mappings,
+        cache accounts, and recovery/test networks with Azure VM Agent outbound
+        access. Guest checks use Run Command without SSH connections.
+        """,
+        priority=5,
+        maturity="preview",
+        tags=["ASR_540"],
+        timeout=86400,
+        use_new_environment=True,
+        requirement=simple_requirement(
+            supported_platform_type=[AZURE],
+            supported_os=[Ubuntu],
+            disk=schema.DiskOptionSettings(
+                data_disk_type=schema.DiskType.StandardSSDLRS,
+                disk_controller_type=schema.DiskControllerType.SCSI,
+            ),
+            environment_status=EnvironmentStatus.Deployed,
+            remote_connection_required=False,
+        ),
+    )
+    def verify_asr_540(
+        self,
+        environment: Environment,
+        node: Node,
+        log: Logger,
+        variables: Dict[str, Any],
+    ) -> None:
+        settings = _Settings.from_variables(variables)
+        _Scenario(
+            cast(AzurePlatform, environment.platform), environment, node, log, settings
+        ).run()
