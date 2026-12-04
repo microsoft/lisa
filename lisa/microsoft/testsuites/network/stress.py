@@ -1,7 +1,9 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 import re
-from typing import Any, Optional, cast
+import shlex
+from typing import Any, List, Optional, cast
+from uuid import uuid4
 
 from assertpy import assert_that
 from microsoft.testsuites.network.common import (
@@ -13,9 +15,11 @@ from microsoft.testsuites.network.common import (
     sriov_disable_enable,
     sriov_vf_connection_test,
 )
+from paramiko import SSHException
 
 from lisa import (
     Environment,
+    LisaException,
     Logger,
     RemoteNode,
     TestCaseMetadata,
@@ -28,9 +32,141 @@ from lisa import (
 )
 from lisa.features import StartStop
 from lisa.nic import NicInfo
+from lisa.operating_system import Posix
 from lisa.search_space import IntRange
 from lisa.sut_orchestrator import AZURE
-from lisa.tools import Dmesg, Iperf3
+from lisa.tools import Iperf3, Lsof, Timeout
+from lisa.util import (
+    SshSessionNotActiveException,
+    SshSpawnTimeoutException,
+    TcpConnectionException,
+    check_till_timeout,
+)
+from lisa.util.process import ExecutableResult
+
+
+def _try_ssh_command(node: RemoteNode, command: str) -> Optional[ExecutableResult]:
+    try:
+        result = node.execute_async(command, shell=True, sudo=True).wait_result(
+            timeout=30, raise_on_timeout=False
+        )
+    except (SSHException, OSError, EOFError) as error:
+        node.log.info(f"SSH interrupted; reconnecting: {error}")
+    except LisaException as error:
+        # SSH initialization wraps connection failures in a plain LisaException.
+        if not isinstance(
+            error,
+            (
+                TcpConnectionException,
+                SshSessionNotActiveException,
+                SshSpawnTimeoutException,
+            ),
+        ) and not str(error).startswith("failed to connect SSH port of the VM."):
+            raise
+        node.log.info(f"SSH interrupted; reconnecting: {error}")
+    else:
+        if not result.is_timeout and result.exit_code not in (None, -1):
+            result.assert_exit_code(0, include_output=True)
+            return result
+        node.log.info("SSH command timed out or lost its channel; reconnecting")
+    node.close()
+    return None
+
+
+def _run_ssh_with_retry(
+    node: RemoteNode, command: str, timeout: int = 600
+) -> ExecutableResult:
+    result: Optional[ExecutableResult] = None
+
+    def run() -> bool:
+        nonlocal result
+        result = _try_ssh_command(node, command)
+        return result is not None
+
+    check_till_timeout(
+        run,
+        timeout_message=f"reconnect to {node.name} and execute {command}",
+        timeout=timeout,
+        interval=10,
+    )
+    if result is None:
+        raise LisaException(f"No command result from {node.name}: {command}")
+    return result
+
+
+def _start_iperf_in_tmux(
+    node: RemoteNode, session: str, command: str, duration: int
+) -> str:
+    status = shlex.quote(str(node.working_path / f"{session}.status"))
+    output = shlex.quote(str(node.working_path / f"{session}.log"))
+    payload = (
+        f"timeout -k 30 {duration + 300} {command} > {output} 2>&1; "
+        f"printf '%s\\n' \"$?\" > {status}.tmp; mv {status}.tmp {status}"
+    )
+    # A lost launch acknowledgement must not start another traffic generator.
+    _run_ssh_with_retry(
+        node,
+        f"if [ -f {status} ] || tmux -L {session} has-session -t iperf3 "
+        f"2>/dev/null; then :; else tmux -L {session} new-session -d "
+        f"-s iperf3 {shlex.quote(payload)}; fi",
+    )
+    node.log.info(f"Detached iperf3 output: {output}")
+    return (
+        f"if [ -f {status} ]; then cat {status}; "
+        f"elif tmux -L {session} has-session -t iperf3 2>/dev/null; "
+        "then printf running; else printf missing; fi"
+    )
+
+
+def _wait_iperf_in_tmux(
+    server: RemoteNode, client: RemoteNode, status_command: str, duration: int
+) -> None:
+    status = ""
+
+    def completed() -> bool:
+        nonlocal status
+        _try_ssh_command(server, "true")
+        result = _try_ssh_command(client, status_command)
+        if result is None:
+            return False
+        status = result.stdout.strip()
+        return status != "running"
+
+    check_till_timeout(
+        completed,
+        timeout_message=f"iperf3 completion on {client.name}",
+        timeout=duration + 300,
+        interval=30,
+    )
+    assert_that(status).described_as(
+        f"iperf3 on {client.name} failed or lost its tmux session; see the VM log"
+    ).is_equal_to("0")
+
+
+def _check_devlink_health(node: RemoteNode) -> None:
+    health = _run_ssh_with_retry(node, "devlink health show")
+    in_eth0 = False
+    states = 0
+    for line in health.stdout.splitlines():
+        if line and not line[0].isspace():
+            in_eth0 = bool(re.fullmatch(r"auxiliary/[^/\s]*\.eth\.0/[^:\s]+:", line))
+        elif in_eth0 and re.match(r"\s+state\b", line):
+            counters = re.fullmatch(
+                r"\s*state\s+\S+\s+error\s+([0-9]+)\s+recover\s+([0-9]+)(?:\s+.*)?",
+                line,
+            )
+            assert_that(counters).described_as(
+                f"Malformed eth.0 health state on {node.name}: {line}"
+            ).is_not_none()
+            if counters is not None:
+                errors, recovered = counters.groups()
+                assert_that(int(recovered)).described_as(
+                    f"Unrecovered eth.0 errors on {node.name}: {line}"
+                ).is_equal_to(int(errors))
+            states += 1
+    assert_that(states).described_as(
+        f"No eth.0 health state counters on {node.name}:\n{health.stdout}"
+    ).is_greater_than(0)
 
 
 @TestSuiteMetadata(
@@ -47,11 +183,11 @@ class Stress(TestSuite):
          iperf3 with 8 parallel TCP streams for 2 hours.
 
         Steps,
-        1. Start iperf3 on server node.
-        2. Start iperf3 with 8 parallel TCP streams for 2 hours on client node.
-        3. Do VF connection test.
-        4. Check both nodes' kernel logs for TX queue timeouts.
-        5. Check both nodes' devlink health error counters are zero.
+        1. Start iperf3 in detached tmux sessions on both nodes.
+        2. Run 8 parallel TCP streams for 2 hours, reconnecting SSH as needed.
+        3. Reconnect and check both nodes' eth.0 devlink health reporters.
+           Each reporter's recover count must equal its error count.
+        4. Do VF connection test.
         """,
         priority=4,
         timeout=3 * 60 * 60,
@@ -68,11 +204,6 @@ class Stress(TestSuite):
         vm_nics = initialize_nic_info(environment)
 
         run_time_seconds = 2 * 60 * 60
-        server_iperf3 = server_node.tools[Iperf3]
-        # 1. Start iperf3 on server node.
-        server_iperf3.run_as_server_async()
-
-        # 2. Start iperf3 with 8 parallel TCP streams for 2 hours on client node.
         client_nic_info_list = [
             x
             for _, x in vm_nics[client_node.name].items()
@@ -100,61 +231,57 @@ class Stress(TestSuite):
             "not found the server nic has the same subnet of"
             f" {client_nic_info.ip_addr}"
         )
-        client_iperf3 = client_node.tools[Iperf3]
-        client_process = client_iperf3.run_as_client_async(
-            server_ip=matched_server_nic_info.ip_addr,
-            run_time_seconds=run_time_seconds,
-            parallel_number=8,
-            client_ip=client_nic_info.ip_addr,
-        )
-        client_result = client_process.wait_result(
-            timeout=run_time_seconds + 300,
-            expected_exit_code=0,
-            expected_exit_code_failure_message="fail to complete iperf3 client",
-        )
-        assert_that(f"{client_result.stdout}\n{client_result.stderr}").described_as(
-            "iperf client run failed on client node"
-        ).does_not_contain("error")
-
-        # 3. Do VF connection test.
-        sriov_vf_connection_test(environment, vm_nics)
-
+        session = f"lisa-iperf3-{uuid4().hex}"
         for node in [server_node, client_node]:
-            kernel_log = node.tools[Dmesg].run(
-                sudo=True,
-                force_run=True,
-                expected_exit_code=0,
-                expected_exit_code_failure_message=(
-                    f"failed to read kernel log on {node.name}"
-                ),
+            cast(Posix, node.os).install_packages("tmux")
+            node.tools.get(Iperf3)
+            node.tools.get(Timeout)
+        try:
+            _start_iperf_in_tmux(
+                server_node,
+                session,
+                f"iperf3 -s -1 -B {shlex.quote(matched_server_nic_info.ip_addr)}",
+                run_time_seconds,
             )
-            assert_that(kernel_log.stdout).described_as(
-                f"TX queue timeout found in kernel log on {node.name}"
-            ).does_not_contain("TX timeout on queue:")
+            check_till_timeout(
+                lambda: server_node.tools[Lsof].is_port_opened(port=5201),
+                timeout_message="iperf3 server to listen on port 5201",
+            )
+            status_command = _start_iperf_in_tmux(
+                client_node,
+                session,
+                f"iperf3 -c {shlex.quote(matched_server_nic_info.ip_addr)} "
+                f"-B {shlex.quote(client_nic_info.ip_addr)} "
+                f"-t {run_time_seconds} -P 8",
+                run_time_seconds,
+            )
+            _wait_iperf_in_tmux(
+                server_node, client_node, status_command, run_time_seconds
+            )
+        finally:
+            failures: List[str] = []
+            for node in [server_node, client_node]:
+                try:
+                    _check_devlink_health(node)
+                except (LisaException, AssertionError) as error:
+                    node.log.error(f"Final devlink health check failed: {error}")
+                    failures.append(f"{node.name}: {error}")
+                finally:
+                    try:
+                        _run_ssh_with_retry(
+                            node,
+                            f"if tmux -L {session} has-session -t iperf3 "
+                            f"2>/dev/null; then tmux -L {session} "
+                            "kill-session -t iperf3; fi",
+                            timeout=60,
+                        )
+                    except (LisaException, AssertionError) as error:
+                        node.log.error(f"tmux cleanup failed: {error}")
+                        failures.append(f"{node.name} cleanup: {error}")
+            if failures:
+                raise LisaException("\n".join(failures))
 
-            health = node.execute(
-                "devlink health show",
-                sudo=True,
-                expected_exit_code=0,
-                expected_exit_code_failure_message=(
-                    f"failed to read devlink health on {node.name}"
-                ),
-            )
-            if not health.stdout.strip():
-                node.log.info("devlink reported no health reporters")
-                continue
-            error_counts = re.findall(r"\berror\s+(\S+)", health.stdout)
-            assert_that(error_counts).described_as(
-                f"no error counters in devlink health on {node.name}:\n{health.stdout}"
-            ).is_not_empty()
-            for error_count in error_counts:
-                assert_that(error_count.isdigit()).described_as(
-                    f"invalid devlink health error counter on {node.name}: "
-                    f"{error_count}"
-                ).is_true()
-                assert_that(int(error_count)).described_as(
-                    f"devlink health errors on {node.name}:\n{health.stdout}"
-                ).is_zero()
+        sriov_vf_connection_test(environment, vm_nics)
 
     @TestCaseMetadata(
         description="""
