@@ -3,7 +3,7 @@
 
 import re
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, List
 
@@ -258,7 +258,8 @@ class GpuTestSuite(TestSuite):
         description="""
         This test case will
         1. Stop active NVIDIA services and unload the driver modules.
-        2. Disable and re-enable the PCI devices, then restore stopped services.
+        2. Remove and rescan the physical GPUs and verify their PCI slots return.
+        3. Restore previously loaded modules before restarting stopped services.
         """,
         priority=2,
         requirement=simple_requirement(
@@ -274,16 +275,38 @@ class GpuTestSuite(TestSuite):
         lspci = node.tools[Lspci]
         gpu = node.features[Gpu]
 
-        gpu_devices = lspci.get_gpu_devices()
-        gpu_devices = gpu.remove_virtual_gpus(gpu_devices)
-
-        with self._gpu_services_stopped(node, log):
-            node.tools[Modprobe].remove(
-                ["nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia"]
+        gpu_devices = gpu.remove_virtual_gpus(lspci.get_gpu_devices(force_run=True))
+        expected_slots = {device.slot for device in gpu_devices}
+        assert_that(
+            expected_slots, "No physical GPUs found before rescind"
+        ).is_not_empty()
+        modprobe = node.tools[Modprobe]
+        # modprobe -r may also remove unused dependencies. Snapshot all loaded
+        # modules first so cleanup can restore them even after a partial unload.
+        modules = (
+            "nvidia_peermem",
+            "gdrdrv",
+            "nvidia_drm",
+            "nvidia_uvm",
+            "nvidia_modeset",
+            "nvidia",
+        )
+        with self._gpu_services_stopped(node, log), ExitStack() as cleanup:
+            loaded = [
+                m for m in modules if modprobe.is_module_loaded(m, force_run=True)
+            ]
+            for module in loaded:
+                cleanup.callback(modprobe.load, module)
+            modprobe.remove(loaded)
+            # Rescan even if a later device fails to detach.
+            with ExitStack() as pci_cleanup:
+                pci_cleanup.callback(lspci.enable_devices)
+                for device in gpu_devices:
+                    lspci.disable_device(device)
+            restored = gpu.remove_virtual_gpus(lspci.get_gpu_devices(force_run=True))
+            assert_that({device.slot for device in restored}).is_equal_to(
+                expected_slots
             )
-            for device in gpu_devices:
-                lspci.disable_device(device)
-            lspci.enable_devices()
 
     @TestCaseMetadata(
         description="""
