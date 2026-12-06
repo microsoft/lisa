@@ -41,7 +41,7 @@ from lisa.tools import (
     Tar,
     Wget,
 )
-from lisa.tools.gpu_drivers import ComputeSDK, GpuDriver
+from lisa.tools.gpu_drivers import ComputeSDK, GpuDriver, NvidiaCudaDriver
 from lisa.tools.python import PythonVenv
 from lisa.util import LisaException, UnsupportedOperationException, get_matched_str
 
@@ -566,6 +566,10 @@ def _install_driver(node: Node, log_path: Path, log: Logger) -> None:
     Secure Boot support depends on the selected driver installer.
     """
     gpu_feature = node.features[Gpu]
+    if NvidiaCudaDriver.requires_standalone_driver(node):
+        if _get_supported_driver(node) == ComputeSDK.CUDA:
+            node.tools.get(GpuDriver, compute_sdk=ComputeSDK.CUDA)
+            return
     if gpu_feature.is_module_loaded():
         return
 

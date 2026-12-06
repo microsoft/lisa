@@ -4,7 +4,7 @@
 import re
 from enum import Enum
 from pathlib import PurePosixPath
-from typing import Any, List, Optional, Type
+from typing import TYPE_CHECKING, Any, List, Optional, Type
 
 from lisa.base_tools import Sed, Uname, Wget
 from lisa.executable import Tool
@@ -31,6 +31,9 @@ from lisa.tools.usermod import Usermod
 from lisa.tools.whoami import Whoami
 from lisa.util import BaseClassMixin, LisaException, SkippedException
 from lisa.util.subclasses import Factory
+
+if TYPE_CHECKING:
+    from lisa.node import Node
 
 
 class ComputeSDK(str, Enum):
@@ -299,6 +302,8 @@ class NvidiaCudaDriver(GpuDriver):
     their final supported driver branch. Newer GPUs use the current driver
     metapackage. Ubuntu Secure Boot installations use hardware-compatible
     signed modules for the running kernel instead.
+    On non-Secure-Boot Ubuntu 24.04 x86_64 T4 guests with Azure 7.0 headers,
+    use NVIDIA's pinned open-module installer to avoid the R615 CXL build failure.
 
     Reference:
     https://learn.microsoft.com/en-us/azure/virtual-machines/linux/n-series-driver-setup#nvidia-cuda-drivers
@@ -306,6 +311,10 @@ class NvidiaCudaDriver(GpuDriver):
 
     DEFAULT_CUDA_VERSION = "10.1.243-1"
     DEFAULT_CUDA_PACKAGE = "cuda-drivers"
+    _T4_DRIVER_VERSION = "620.85.02"
+    _T4_DRIVER_SHA256 = (
+        "7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534"
+    )
     NVIDIA_CUDA_REPO_BASE_URL = (
         "https://developer.download.nvidia.com/compute/cuda/repos"
     )
@@ -338,6 +347,10 @@ class NvidiaCudaDriver(GpuDriver):
         if not super()._check_exists():
             return False
 
+        if self.requires_standalone_driver(self.node):
+            self._verify_t4_driver()
+            return True
+
         # A failed extension installation can leave only the userspace tools.
         result = self.run("-L", sudo=True, force_run=True)
         if result.exit_code == 0 and result.stdout.strip():
@@ -349,6 +362,46 @@ class NvidiaCudaDriver(GpuDriver):
             f"stdout: {result.stdout}, stderr: {result.stderr}"
         )
         return False
+
+    @staticmethod
+    def requires_standalone_driver(node: "Node") -> bool:
+        if not isinstance(node.os, Ubuntu) or node.os.information.release != "24.04":
+            return False
+        kernel = node.tools[Uname].get_linux_information()
+        if kernel.hardware_platform != "x86_64" or not re.fullmatch(
+            r"7\.0\.0-\d+-azure", kernel.kernel_version_raw
+        ):
+            return False
+        devices = [
+            d
+            for d in node.tools[Lspci].get_gpu_devices(force_run=True)
+            if d.vendor != "Microsoft Corporation"
+        ]
+        return (
+            bool(devices)
+            and all(
+                (d.vendor_id.lower(), d.device_id.lower()) == (VENDOR_ID_NVIDIA, "1eb8")
+                for d in devices
+            )
+            and not node.tools[Mokutil].is_secure_boot_enabled()
+        )
+
+    def _verify_t4_driver(self) -> str:
+        result = self.node.execute(
+            "nvidia-smi --query-gpu=driver_version --format=csv,noheader",
+            expected_exit_code=0,
+        )
+        if set(result.stdout.splitlines()) != {self._T4_DRIVER_VERSION}:
+            raise LisaException(
+                f"Expected NVIDIA {self._T4_DRIVER_VERSION}, found {result.stdout!r}. "
+                "Use a clean image rather than mixing NVIDIA driver installations."
+            )
+        return self._T4_DRIVER_VERSION
+
+    def get_version(self) -> str:
+        if self.requires_standalone_driver(self.node):
+            return self._verify_t4_driver()
+        return super().get_version()
 
     @property
     def can_install(self) -> bool:
@@ -494,6 +547,34 @@ class NvidiaCudaDriver(GpuDriver):
         """Install CUDA driver on Ubuntu"""
         if self.node.tools[Mokutil].is_secure_boot_enabled():
             self._install_cuda_ubuntu_signed()
+            return
+
+        if self.requires_standalone_driver(self.node):
+            assert isinstance(self.node.os, Ubuntu)
+            self.node.os.install_packages(["linux-headers-$(uname -r)", "pahole"])
+            version = self._T4_DRIVER_VERSION
+            filename = f"NVIDIA-Linux-x86_64-{version}.run"
+            work = self.node.working_path
+            self.node.tools[Wget].get(
+                f"https://download.nvidia.com/XFree86/Linux-x86_64/"
+                f"{version}/{filename}",
+                str(work),
+                filename,
+            )
+            self.node.execute(
+                f"echo '{self._T4_DRIVER_SHA256}  {filename}' | sha256sum --check -",
+                shell=True,
+                cwd=work,
+                expected_exit_code=0,
+            )
+            self.node.execute(
+                f"sh {filename} --silent --kernel-module-type=open",
+                cwd=work,
+                sudo=True,
+                timeout=900,
+                expected_exit_code=0,
+                expected_exit_code_failure_message="See /var/log/nvidia-installer.log",
+            )
             return
 
         os_info = self.node.os.information
