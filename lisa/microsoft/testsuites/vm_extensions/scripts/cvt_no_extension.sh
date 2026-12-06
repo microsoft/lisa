@@ -188,7 +188,7 @@ download_file()
 is_driver_loaded()
 {
     # Check both lsmod and /proc/modules for robustness
-    if lsmod 2>/dev/null | grep -q "involflt"; then
+    if lsmod 2>/dev/null | grep "involflt" >/dev/null; then
         return 0
     fi
     if grep -q "involflt" /proc/modules 2>/dev/null; then
