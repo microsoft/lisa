@@ -19,6 +19,7 @@ from lisa.base_tools import (
 from .aria import Aria
 from .aznfs import AzNfs
 from .b4 import B4
+from .binutils import Assembler, Linker
 from .blkid import Blkid
 from .bootctl import BootCtl
 from .bzip2 import Bzip2
@@ -162,12 +163,14 @@ from .who import Who
 from .whoami import Whoami
 from .windows_feature import WindowsFeatureManagement
 from .wsl import Wsl
+from .x86_v3 import X86V3
 from .zstd import Zstd
 
 __all__ = [
     "AptAddRepository",
     "Aria",
     "AzNfs",
+    "Assembler",
     "B4",
     "Blkid",
     "BootCtl",
@@ -236,6 +239,7 @@ __all__ = [
     "Ls",
     "LisDriver",
     "Lsblk",
+    "Linker",
     "Lscpu",
     "Lsinitrd",
     "Lsmod",
@@ -341,6 +345,7 @@ __all__ = [
     "Whoami",
     "WindowsFeatureManagement",
     "Wsl",
+    "X86V3",
     "YumConfigManager",
     "Zstd",
     "Conntrack",

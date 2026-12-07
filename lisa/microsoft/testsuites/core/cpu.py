@@ -14,14 +14,16 @@ from lisa import (
     TestCaseMetadata,
     TestSuite,
     TestSuiteMetadata,
+    schema,
     simple_requirement,
 )
 from lisa.environment import Environment
-from lisa.operating_system import BSD, CpuArchitecture, Windows
+from lisa.operating_system import BSD, CpuArchitecture, Linux, Windows
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import AzureNodeSchema
+from lisa.sut_orchestrator.azure.features import ArchitectureSettings
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
-from lisa.tools import Cat, InterruptInspector, Lscpu, TaskSet, Uname
+from lisa.tools import X86V3, Cat, InterruptInspector, Lscpu, TaskSet, Uname
 from lisa.tools.lscpu import UNKNOWN_CACHE_ID
 
 hyperv_interrupt_substr = ["hyperv", "hypervsum", "Hypervisor", "Hyper-V"]
@@ -39,6 +41,45 @@ EPYC_MILAN_NUMA_NODE_SIZE = 8
     """,
 )
 class CPU(TestSuite):
+    @TestCaseMetadata(
+        description="""
+        Verify x86-64-v3 userspace execution on an x64 Linux VM. Arm64 uses a
+        different instruction set. On x64, v3 is unavailable if the processor
+        lacks even one required feature (such as AVX2, FMA or BMI2), or if the
+        hypervisor does not expose that feature to the guest. For the Ubuntu
+        amd64v3 definition, see:
+        https://ubuntu.com/project/docs/how-ubuntu-is-made/concepts/supported-architectures/
+
+        Azure lists processor models for Dsv5, Ddsv6 and Dasv5; these pages
+        do not guarantee the guest-visible v3 feature set:
+        https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dsv5-series
+        https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/ddsv6-series
+        https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dasv5-series
+
+        Upstream Linux 2.6.30 introduced AVX register-state save/restore:
+        https://kernelnewbies.org/Linux_2_6_30
+        Even on capable hardware, AVX is unusable if the guest kernel does
+        not enable XMM/YMM state. The probe also needs glibc hwcaps reporting
+        (2.33+). LISA installs GNU binutils if the assembler or linker is
+        missing. It checks the loader's v3 level and executes AVX2, FMA and
+        BMI2 instructions.
+        """,
+        priority=2,
+        requirement=simple_requirement(
+            supported_os=[Linux],
+            supported_features=[ArchitectureSettings(arch=schema.ArchitectureType.x64)],
+        ),
+    )
+    def verify_x86_64_v3_userspace_execution(self, node: Node, log: Logger) -> None:
+        kernel = node.tools[Uname].get_linux_information()
+        if kernel.hardware_platform != CpuArchitecture.X64:
+            raise SkippedException(f"Not x86-64: {kernel.hardware_platform}")
+        log.info(
+            f"Testing x86-64-v3 on kernel {kernel.kernel_version_raw}, "
+            f"CPU {node.tools[Lscpu].get_cpu_model_name()}"
+        )
+        node.tools[X86V3].verify_userspace_execution()
+
     @TestCaseMetadata(
         description="""
         This test case checks that the L3 cache is correctly mapped to NUMA
