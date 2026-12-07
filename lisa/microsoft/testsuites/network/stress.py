@@ -3,6 +3,7 @@
 import re
 import shlex
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, List, Optional, TypeVar, cast
 from uuid import uuid4
 
@@ -212,6 +213,30 @@ def _check_devlink_health(node: RemoteNode) -> None:
     ).is_greater_than(0)
 
 
+def _collect_iperf_log(node: RemoteNode, session: str, destination: Path) -> None:
+    working_path = _retry_ssh_operation(
+        [node], lambda: node.working_path, "iperf3 diagnostic log location"
+    )
+    output = shlex.quote(str(working_path / f"{session}.log"))
+    node.log.info(f"Collecting last 16 KiB of iperf3 output from {output}")
+    result = _run_ssh_with_retry(node, f"tail -c 16384 -- {output}", timeout=60)
+    result.save_stdout_to_file(destination)
+
+
+def _collect_dmesg_log(node: RemoteNode, session: str, destination: Path) -> None:
+    working_path = _retry_ssh_operation(
+        [node], lambda: node.working_path, "dmesg diagnostic log location"
+    )
+    snapshot = shlex.quote(str(working_path / f"{session}.dmesg"))
+    node.log.info("Collecting last 16 KiB of dmesg output")
+    result = _run_ssh_with_retry(
+        node,
+        f"dmesg > {snapshot} && tail -c 16384 -- {snapshot}",
+        timeout=60,
+    )
+    result.save_stdout_to_file(destination)
+
+
 @TestSuiteMetadata(
     area="sriov",
     category="stress",
@@ -232,6 +257,8 @@ class Stress(TestSuite):
         3. Reconnect and check both nodes' eth.0 devlink health reporters.
            Each reporter's recover count must equal its error count.
         4. Do VF connection test, retrying SSH interruptions for up to 10 minutes.
+        Save the last 16 KiB of iperf3 and dmesg logs from both nodes before tmux
+        cleanup, even on failure.
         """,
         priority=4,
         timeout=3 * 60 * 60,
@@ -242,7 +269,7 @@ class Stress(TestSuite):
             )
         ),
     )
-    def stress_sriov_iperf(self, environment: Environment) -> None:
+    def stress_sriov_iperf(self, environment: Environment, log_path: Path) -> None:
         server_node = cast(RemoteNode, environment.nodes[0])
         client_node = cast(RemoteNode, environment.nodes[1])
         vm_nics = _retry_ssh_operation(
@@ -280,7 +307,7 @@ class Stress(TestSuite):
             f" {client_nic_info.ip_addr}"
         )
         session = f"lisa-iperf3-{uuid4().hex}"
-        for node in [server_node, client_node]:
+        for role, node in [("server", server_node), ("client", client_node)]:
             _retry_ssh_operation(
                 [node],
                 partial(cast(Posix, node.os).install_packages, "tmux"),
@@ -327,6 +354,23 @@ class Stress(TestSuite):
                     node.log.error(f"Final devlink health check failed: {error}")
                     failures.append(f"{node.name}: {error}")
                 finally:
+                    for diagnostic, collect in [
+                        ("iperf3", _collect_iperf_log),
+                        ("dmesg", _collect_dmesg_log),
+                    ]:
+                        try:
+                            collect(
+                                node,
+                                session,
+                                log_path / f"{diagnostic}-{role}-tail.log",
+                            )
+                        except (LisaException, AssertionError, OSError) as error:
+                            node.log.error(
+                                f"{diagnostic} diagnostic collection failed: {error}"
+                            )
+                            failures.append(
+                                f"{node.name} {diagnostic} diagnostics: {error}"
+                            )
                     try:
                         _run_ssh_with_retry(
                             node,
