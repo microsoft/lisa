@@ -163,6 +163,10 @@ def _retry_exhaustion_message(
     return ""
 
 
+def _remaining_timeout(deadline: float, maximum: int) -> int:
+    return min(maximum, max(1, ceil(deadline - monotonic())))
+
+
 def _retry_transient_operation(
     operation: Callable[[], _T],
     label: str,
@@ -237,7 +241,7 @@ def _arm_deploy(
     deadline = monotonic() + timeout
 
     def deploy() -> None:
-        remaining = max(1, ceil(deadline - monotonic()))
+        remaining = _remaining_timeout(deadline, timeout)
         wait_operation(
             client.deployments.begin_create_or_update(group, name, deployment),
             time_out=remaining,
@@ -717,7 +721,7 @@ def _run_guest_powershell(
     deadline = monotonic() + timeout
 
     def run_command() -> Any:
-        remaining = max(1, ceil(deadline - monotonic()))
+        remaining = _remaining_timeout(deadline, timeout)
         return wait_operation(
             compute.begin_run_command(
                 resource_group_name=group,
@@ -908,7 +912,7 @@ def _prepare_bugchecker(
         restart_deadline = monotonic() + 900
 
         def wait_for_restart() -> Any:
-            remaining = max(1, ceil(restart_deadline - monotonic()))
+            remaining = _remaining_timeout(restart_deadline, 900)
             return wait_operation(
                 restart,
                 time_out=remaining,

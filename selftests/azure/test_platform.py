@@ -492,6 +492,12 @@ class WindowsRecoveryRetryTestCase(TestCase):
         operation.assert_called_once_with()
         retry_sleep.assert_not_called()
 
+    def test_remaining_timeout_never_exceeds_configured_maximum(self) -> None:
+        with patch.object(winre, "monotonic", return_value=100.0):
+            remaining = winre._remaining_timeout(1000.0000000000001, 900)
+
+        self.assertEqual(900, remaining)
+
     def test_arm_deployment_reconciles_before_resubmitting(self) -> None:
         client = Mock()
         client.deployments.begin_create_or_update.side_effect = ServiceRequestError(
