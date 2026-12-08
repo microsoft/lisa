@@ -1,29 +1,802 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-from contextlib import ExitStack
+import hashlib
+import json
+from contextlib import ExitStack, nullcontext
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Tuple
+from typing import Optional, Tuple
 from unittest.case import TestCase
 from unittest.mock import Mock, call, patch
 
 from assertpy import assert_that
-from azure.core.exceptions import HttpResponseError, ODataV4Format
+from azure.core.exceptions import (
+    HttpResponseError,
+    ODataV4Format,
+    ServiceRequestError,
+    ServiceResponseError,
+)
+from azure.mgmt.compute.models import (
+    InstanceViewStatus,
+    VirtualMachineAgentInstanceView,
+    VirtualMachineExtensionInstanceView,
+    VirtualMachineInstanceView,
+)
 from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 
 from lisa import schema
 from lisa.environment import Environment
-from lisa.sut_orchestrator.azure import platform_
+from lisa.microsoft.testsuites.azure import winre
+from lisa.sut_orchestrator.azure import common, platform_
 from lisa.sut_orchestrator.azure.common import (
     AzureNodeSchema,
     AzureVmMarketplaceSchema,
     CommunityGalleryImageSchema,
     SharedImageGallerySchema,
 )
-from lisa.util import KernelPanicException, LisaException, RootFsMountFailedException
+from lisa.util import (
+    KernelPanicException,
+    LisaException,
+    LisaTimeoutException,
+    RootFsMountFailedException,
+    SkippedException,
+)
 from lisa.util.logger import get_logger
+
+
+class AzureWindowsRecoveryTestCase(TestCase):
+    def test_windows_recovery_is_serialized_for_windows(self) -> None:
+        runbook = common.AzureNodeSchema(is_linux=False, enable_windows_recovery=True)
+
+        parameters = common.AzureNodeArmParameter.from_node_runbook(runbook)
+
+        self.assertTrue(parameters.enable_windows_recovery)
+
+    def test_windows_recovery_rejects_linux(self) -> None:
+        runbook = common.AzureNodeSchema(is_linux=True, enable_windows_recovery=True)
+
+        with self.assertRaisesRegex(
+            LisaException,
+            "enable_windows_recovery.*is_linux.*false",
+        ):
+            common.AzureNodeArmParameter.from_node_runbook(runbook)
+
+    def test_arm_template_emits_windows_recovery_profile(self) -> None:
+        template_path = Path(common.__file__).parent / "autogen_arm_template.json"
+        template = json.loads(template_path.read_text(encoding="utf-8"))
+
+        vm_resource = template["resources"]["nodes_vms"]
+        recovery_profile = vm_resource["properties"]["recoveryProfile"]
+
+        self.assertEqual("2026-04-01", vm_resource["apiVersion"])
+        self.assertIn("enable_windows_recovery", recovery_profile)
+        self.assertIn("enableWindowsRecovery", recovery_profile)
+
+    def test_windows_recovery_rejects_secure_boot(self) -> None:
+        platform = Mock()
+        resource_client = Mock()
+        resource_client.resources.get_by_id.return_value = SimpleNamespace(
+            properties={
+                "storageProfile": {"osDisk": {"osType": "Windows"}},
+                "recoveryProfile": {"enableWindowsRecovery": True},
+                "securityProfile": {
+                    "securityType": "TrustedLaunch",
+                    "uefiSettings": {"secureBootEnabled": True},
+                },
+            }
+        )
+
+        with patch.object(
+            winre,
+            "get_resource_management_client",
+            return_value=resource_client,
+        ):
+            with self.assertRaisesRegex(SkippedException, "Secure Boot"):
+                winre._verify_recovery_profile(
+                    platform,
+                    "test-rg",
+                    "test-vm",
+                    Mock(),
+                )
+
+
+class WindowsRecoveryArtifactPreparationTestCase(TestCase):
+    def test_prepared_artifacts_cleans_up_on_success_and_checksum_failure(
+        self,
+    ) -> None:
+        payload = b"fixture"
+        pins = {"test/sample": (len(payload), hashlib.sha256(payload).hexdigest())}
+        service = Mock()
+        reader = service.get_blob_client.return_value.download_blob.return_value
+        with TemporaryDirectory() as root, patch.dict(
+            winre._ARTIFACT_BLOBS, pins, clear=True
+        ), patch.object(
+            winre,
+            "TemporaryDirectory",
+            side_effect=partial(TemporaryDirectory, dir=root),
+        ), patch.object(
+            winre, "BlobServiceClient", return_value=nullcontext(service)
+        ):
+            reader.readall.return_value = payload
+            with winre._prepared_artifacts(Mock()) as destination:
+                self.assertEqual(payload, (destination / "sample").read_bytes())
+            self.assertEqual([], list(Path(root).iterdir()))
+
+            reader.readall.return_value = b"changed"
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                with winre._prepared_artifacts(Mock()):
+                    pass
+            self.assertEqual([], list(Path(root).iterdir()))
+
+    def test_suite_bridge_loads_verified_artifacts_and_translates_failures(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in winre._REQUIRED_ARTIFACTS:
+                (root / name).write_bytes(name.encode())
+            with patch.object(
+                winre, "_prepared_artifacts", return_value=nullcontext(root)
+            ):
+                with winre._download_artifacts(Mock(), Mock()) as artifacts:
+                    self.assertEqual(set(winre._REQUIRED_ARTIFACTS), set(artifacts))
+
+        with patch.object(
+            winre, "_prepared_artifacts", side_effect=RuntimeError("denied")
+        ):
+            with self.assertRaisesRegex(
+                SkippedException, "could not download and verify"
+            ):
+                with winre._download_artifacts(Mock(), Mock()):
+                    pass
+
+    def test_artifact_failure_does_not_modify_the_candidate_vm(self) -> None:
+        node = Mock()
+        platform = SimpleNamespace(
+            subscription_id="test-subscription",
+            credential=Mock(),
+            cloud=Mock(),
+        )
+        environment = SimpleNamespace(platform=platform)
+        compute = Mock()
+        compute.get.return_value = SimpleNamespace(
+            id="/subscriptions/test/resourceGroups/test-rg/providers/"
+            "Microsoft.Compute/virtualMachines/test-vm",
+            location="westus3",
+            storage_profile=SimpleNamespace(image_reference=None),
+            hardware_profile=SimpleNamespace(vm_size="Standard_D4s_v5"),
+        )
+        case = winre.WindowsRecovery.__wrapped__.Runtime_WinRE_Support_Validation_Test
+        case = case.__wrapped__
+
+        with ExitStack() as patches:
+            patches.enter_context(
+                patch.object(
+                    winre,
+                    "get_node_context",
+                    return_value=SimpleNamespace(
+                        resource_group_name="test-rg", vm_name="test-vm"
+                    ),
+                )
+            )
+            patches.enter_context(
+                patch.object(
+                    winre,
+                    "get_compute_client",
+                    return_value=SimpleNamespace(virtual_machines=compute),
+                )
+            )
+            patches.enter_context(patch.object(winre, "_verify_recovery_profile"))
+            patches.enter_context(patch.object(winre, "_wait_for_extension_ready"))
+            patches.enter_context(
+                patch.object(
+                    winre,
+                    "_download_artifacts",
+                    side_effect=SkippedException("artifact source unavailable"),
+                )
+            )
+            prepare = patches.enter_context(patch.object(winre, "_prepare_bugchecker"))
+
+            with self.assertRaisesRegex(SkippedException, "artifact source"):
+                case(None, node, environment, Mock())
+
+        node.mark_dirty.assert_not_called()
+        prepare.assert_not_called()
+
+    def test_publishes_verified_blobs_in_the_suite_directory_layout(self) -> None:
+        service = Mock()
+
+        def blob_client(container: str, blob: str) -> Mock:
+            client = Mock()
+            client.download_blob.return_value.readall.return_value = (
+                f"{container}/{blob}".encode()
+            )
+            return client
+
+        service.get_blob_client.side_effect = blob_client
+        references = {
+            path: (len(path), hashlib.sha256(path.encode()).hexdigest())
+            for path in winre._ARTIFACT_BLOBS
+        }
+        with TemporaryDirectory() as tmp, patch.dict(
+            winre._ARTIFACT_BLOBS, references, clear=True
+        ):
+            destination = Path(tmp) / "artifacts"
+            winre._prepare_artifact_files(service, destination)
+            artifacts = winre._load_artifacts(str(destination), Mock())
+            for path in references:
+                self.assertEqual(artifacts[Path(path).name].read_bytes(), path.encode())
+
+            with self.assertRaises(FileExistsError):
+                winre._prepare_artifact_files(service, destination)
+
+    def test_changed_blob_does_not_publish_a_partial_directory(self) -> None:
+        service = Mock()
+        reader = service.get_blob_client.return_value.download_blob.return_value
+        reader.readall.side_effect = [b"good", b"oops"]
+        expected = (4, hashlib.sha256(b"good").hexdigest())
+        with TemporaryDirectory() as tmp, patch.dict(
+            winre._ARTIFACT_BLOBS,
+            {"bugchecker/first": expected, "remediations/second": expected},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "remediations/second"):
+                winre._prepare_artifact_files(service, Path(tmp) / "out")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_denied_blob_names_source_and_leaves_no_files(self) -> None:
+        service = Mock()
+        error = HttpResponseError(message="Denied")
+        error.status_code = 403
+        service.get_blob_client.return_value.download_blob.side_effect = error
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(
+                RuntimeError, r"bugchecker/BugChecker\.cat: 403"
+            ):
+                winre._prepare_artifact_files(service, Path(tmp) / "out")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_artifact_download_retries_transient_failure(self) -> None:
+        payload = b"verified"
+        service = Mock()
+        reader = service.get_blob_client.return_value.download_blob.return_value
+        reader.readall.side_effect = [
+            ServiceRequestError("temporarily unavailable"),
+            payload,
+        ]
+        pins = {
+            "bugchecker/BugChecker.cat": (
+                len(payload),
+                hashlib.sha256(payload).hexdigest(),
+            )
+        }
+
+        with TemporaryDirectory() as tmp, patch.dict(
+            winre._ARTIFACT_BLOBS,
+            pins,
+            clear=True,
+        ), patch.object(winre, "sleep") as retry_sleep:
+            destination = Path(tmp) / "out"
+            winre._prepare_artifact_files(service, destination, Mock())
+
+        self.assertEqual(2, reader.readall.call_count)
+        retry_sleep.assert_called_once_with(60)
+
+
+class WindowsRecoveryEvidenceTestCase(TestCase):
+    def test_non_correcting_remediation_completes_in_winre(self) -> None:
+        plugin_status = {
+            "phases": {
+                "RemediationExecution": {
+                    "status": "Success",
+                    "message": "Attempted custom remediation",
+                }
+            },
+            "remediations": [
+                {
+                    "fileName": "HelloWorldRemediation.exe",
+                    "source": "custom",
+                    "detect": {"exitCode": 0},
+                    "remediate": {"exitCode": 0, "outcome": "succeeded"},
+                }
+            ],
+        }
+        view = SimpleNamespace(
+            os_name="Windows PreInstallation Environment",
+            extensions=[
+                SimpleNamespace(
+                    name="WindowsRecoveryExtensionTest",
+                    statuses=[],
+                    substatuses=[
+                        SimpleNamespace(
+                            code="ComponentStatus/RecoveryPluginStatus/succeeded",
+                            message=json.dumps(plugin_status),
+                            display_status="Succeeded",
+                        )
+                    ],
+                )
+            ],
+        )
+
+        self.assertTrue(
+            winre._non_correcting_remediation_complete(
+                view, "HelloWorldRemediation.exe", Mock()
+            )
+        )
+
+    def _corrective_view(
+        self,
+        handler_name: Optional[str],
+        *,
+        handler_code: str = "ProvisioningState/succeeded",
+        message: str = "Recovery completed using CorrectedRemediation.exe",
+    ) -> VirtualMachineInstanceView:
+        ready = InstanceViewStatus(code="ProvisioningState/succeeded")
+        extensions = [
+            VirtualMachineExtensionInstanceView(
+                name="WindowsRecoveryExtension",
+                statuses=[ready],
+                substatuses=[
+                    InstanceViewStatus(
+                        code="ComponentStatus/WindowsRecoverySummary/succeeded",
+                        message=message,
+                    )
+                ],
+            )
+        ]
+        if handler_name is not None:
+            extensions.append(
+                VirtualMachineExtensionInstanceView(
+                    name=handler_name, statuses=[InstanceViewStatus(code=handler_code)]
+                )
+            )
+        return VirtualMachineInstanceView(
+            os_name="Windows Server 2025 Datacenter Azure Edition",
+            vm_agent=VirtualMachineAgentInstanceView(statuses=[ready]),
+            extensions=extensions,
+        )
+
+    def test_corrective_remediation_completes_after_windows_returns(self) -> None:
+        for handler in ("RunCommandService", "RunCommandWindows"):
+            with self.subTest(handler=handler):
+                view = self._corrective_view(handler)
+                self.assertTrue(
+                    winre._recovery_complete(view, "CorrectedRemediation.exe", Mock())
+                )
+
+    def test_corrective_remediation_requires_ready_run_command(self) -> None:
+        for handler, code in (
+            (None, "ProvisioningState/succeeded"),
+            ("RunCommandWindows", "ProvisioningState/transitioning"),
+            ("RunCommandHandlerLinux", "ProvisioningState/succeeded"),
+        ):
+            with self.subTest(handler=handler, code=code):
+                view = self._corrective_view(handler, handler_code=code)
+                self.assertFalse(
+                    winre._recovery_complete(view, "CorrectedRemediation.exe", Mock())
+                )
+
+    def test_windows_run_command_alone_does_not_prove_named_recovery(self) -> None:
+        for message in (
+            "",
+            "Recovery completed using HelloWorldRemediation.exe",
+            "Downloaded CorrectedRemediation.exe",
+        ):
+            with self.subTest(message=message):
+                view = self._corrective_view("RunCommandWindows", message=message)
+                self.assertFalse(
+                    winre._recovery_complete(view, "CorrectedRemediation.exe", Mock())
+                )
+
+
+class WindowsRecoveryRetryTestCase(TestCase):
+    class _Clock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+    def test_transient_operation_retries_with_one_minute_delay(self) -> None:
+        operation = Mock(
+            side_effect=[
+                ServiceRequestError("request failed"),
+                ServiceResponseError("response failed"),
+                "completed",
+            ]
+        )
+
+        with patch.object(winre, "sleep") as retry_sleep:
+            result = winre._retry_transient_operation(
+                operation,
+                "test operation",
+                Mock(),
+            )
+
+        self.assertEqual("completed", result)
+        self.assertEqual(3, operation.call_count)
+        self.assertEqual([call(60), call(60)], retry_sleep.call_args_list)
+
+    def test_transient_operation_does_not_retry_permanent_http_error(self) -> None:
+        error = HttpResponseError(message="Forbidden")
+        error.status_code = 403
+        operation = Mock(side_effect=error)
+
+        with patch.object(winre, "sleep") as retry_sleep:
+            with self.assertRaises(HttpResponseError):
+                winre._retry_transient_operation(
+                    operation,
+                    "test operation",
+                    Mock(),
+                )
+
+        operation.assert_called_once_with()
+        retry_sleep.assert_not_called()
+
+    def test_long_running_timeout_is_not_retried(self) -> None:
+        operation = Mock(side_effect=LisaTimeoutException("operation timed out"))
+
+        with patch.object(winre, "sleep") as retry_sleep:
+            with self.assertRaises(LisaTimeoutException):
+                winre._retry_transient_operation(
+                    operation,
+                    "long-running operation",
+                    Mock(),
+                )
+
+        operation.assert_called_once_with()
+        retry_sleep.assert_not_called()
+
+    def test_transient_operation_exhaustion_is_inconclusive(self) -> None:
+        operation = Mock(side_effect=ServiceRequestError("unavailable"))
+
+        with patch.object(winre, "sleep") as retry_sleep:
+            with self.assertRaisesRegex(
+                SkippedException,
+                "did not complete after 6 transient attempts",
+            ):
+                winre._retry_transient_operation(
+                    operation,
+                    "test operation",
+                    Mock(),
+                )
+
+        self.assertEqual(6, operation.call_count)
+        self.assertEqual([call(60)] * 5, retry_sleep.call_args_list)
+
+    def test_transient_operation_does_not_extend_shared_deadline(self) -> None:
+        operation = Mock(side_effect=ServiceRequestError("unavailable"))
+        clock = self._Clock()
+
+        with patch.object(
+            winre, "monotonic", side_effect=clock.monotonic
+        ), patch.object(winre, "sleep", side_effect=clock.sleep) as retry_sleep:
+            with self.assertRaisesRegex(
+                SkippedException,
+                "could not retry within its operation timeout",
+            ):
+                winre._retry_transient_operation(
+                    operation,
+                    "test operation",
+                    Mock(),
+                    deadline=30,
+                )
+
+        operation.assert_called_once_with()
+        retry_sleep.assert_not_called()
+
+    def test_arm_deployment_reconciles_before_resubmitting(self) -> None:
+        client = Mock()
+        client.deployments.begin_create_or_update.side_effect = ServiceRequestError(
+            "response unavailable"
+        )
+        client.deployments.get.return_value = SimpleNamespace(
+            properties=SimpleNamespace(provisioning_state="Succeeded")
+        )
+
+        with patch.object(winre, "sleep") as retry_sleep:
+            winre._arm_deploy(
+                client,
+                "test-rg",
+                "test-deployment",
+                {},
+                {},
+                Mock(),
+            )
+
+        client.deployments.begin_create_or_update.assert_called_once()
+        client.deployments.get.assert_called_once_with("test-rg", "test-deployment")
+        retry_sleep.assert_not_called()
+
+    def test_wait_for_transient_read_exhaustion_is_inconclusive(self) -> None:
+        compute = Mock()
+        compute.instance_view.side_effect = ServiceRequestError("unavailable")
+        clock = self._Clock()
+
+        with patch.object(
+            winre, "monotonic", side_effect=clock.monotonic
+        ), patch.object(winre, "sleep", side_effect=clock.sleep):
+            with self.assertRaisesRegex(
+                SkippedException,
+                "6 consecutive transient failures",
+            ):
+                winre._wait_for(
+                    compute,
+                    "test-rg",
+                    "test-vm",
+                    "WinRE entry",
+                    lambda _: False,
+                    1800,
+                    Mock(),
+                    fail_on_timeout=True,
+                )
+
+        self.assertEqual(6, compute.instance_view.call_count)
+        self.assertEqual(300, clock.now)
+
+    def test_wait_for_success_resets_transient_failure_count(self) -> None:
+        compute = Mock()
+        pending = SimpleNamespace(os_name="Windows", vm_agent=None, extensions=[])
+        ready = SimpleNamespace(os_name="WinRE", vm_agent=None, extensions=[])
+        transient = ServiceRequestError("unavailable")
+        compute.instance_view.side_effect = [
+            transient,
+            transient,
+            transient,
+            pending,
+            transient,
+            transient,
+            transient,
+            transient,
+            transient,
+            ready,
+        ]
+        clock = self._Clock()
+
+        with patch.object(
+            winre, "monotonic", side_effect=clock.monotonic
+        ), patch.object(winre, "sleep", side_effect=clock.sleep):
+            result = winre._wait_for(
+                compute,
+                "test-rg",
+                "test-vm",
+                "WinRE entry",
+                lambda view: view is ready,
+                1800,
+                Mock(),
+                fail_on_timeout=True,
+            )
+
+        self.assertIs(ready, result)
+        self.assertEqual(10, compute.instance_view.call_count)
+
+    def test_wait_for_reliable_timeout_is_failure(self) -> None:
+        compute = Mock()
+        compute.instance_view.return_value = SimpleNamespace(
+            os_name="Windows Server 2025",
+            vm_agent=None,
+            extensions=[],
+        )
+        clock = self._Clock()
+
+        with patch.object(
+            winre, "monotonic", side_effect=clock.monotonic
+        ), patch.object(winre, "sleep", side_effect=clock.sleep):
+            with self.assertRaisesRegex(
+                LisaException,
+                "WinRE entry.*6 consecutive successful observations",
+            ):
+                winre._wait_for(
+                    compute,
+                    "test-rg",
+                    "test-vm",
+                    "WinRE entry",
+                    lambda _: False,
+                    90,
+                    Mock(),
+                    fail_on_timeout=True,
+                )
+
+        self.assertEqual(6, compute.instance_view.call_count)
+
+    def test_wait_for_unreliable_final_observations_is_inconclusive(self) -> None:
+        compute = Mock()
+        pending = SimpleNamespace(
+            os_name="Windows Server 2025",
+            vm_agent=None,
+            extensions=[],
+        )
+        compute.instance_view.side_effect = [
+            pending,
+            pending,
+            pending,
+            pending,
+            pending,
+            pending,
+            ServiceRequestError("unavailable"),
+        ]
+        clock = self._Clock()
+
+        with patch.object(
+            winre, "monotonic", side_effect=clock.monotonic
+        ), patch.object(winre, "sleep", side_effect=clock.sleep):
+            with self.assertRaisesRegex(
+                SkippedException,
+                "consecutiveSuccessfulObservations=0",
+            ):
+                winre._wait_for(
+                    compute,
+                    "test-rg",
+                    "test-vm",
+                    "WinRE entry",
+                    lambda _: False,
+                    150,
+                    Mock(),
+                    fail_on_timeout=True,
+                )
+
+
+class WindowsRecoveryPreparationTestCase(TestCase):
+    def test_preparation_receipt_returns_utc_boot_time(self) -> None:
+        output = "\n".join(
+            [
+                "command output",
+                'WINRE_PREPARATION:{"operationId":"operation-1",'
+                '"bootTime":"2026-11-26T08:30:00.000000+00:00",'
+                '"testSigningEnabled":true}',
+            ]
+        )
+
+        boot_time = winre._parse_preparation_receipt(output, "operation-1")
+
+        self.assertEqual(
+            datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc),
+            boot_time,
+        )
+
+    def test_prepare_bugchecker_restarts_before_post_boot_verification(self) -> None:
+        compute = Mock()
+        restart = Mock()
+        compute.begin_restart.return_value = restart
+        log = Mock()
+        previous_boot = datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc)
+        current_boot = previous_boot + timedelta(minutes=2)
+
+        with ExitStack() as patches:
+            run_test_signing = patches.enter_context(
+                patch.object(
+                    winre,
+                    "_run_test_signing_command",
+                    side_effect=[previous_boot, current_boot],
+                )
+            )
+            wait_for_extension = patches.enter_context(
+                patch.object(winre, "_wait_for_extension_ready")
+            )
+            wait_for_restart = patches.enter_context(
+                patch.object(winre, "wait_operation")
+            )
+
+            winre._prepare_bugchecker(compute, "test-rg", "test-vm", log)
+
+        self.assertEqual(
+            [
+                call(compute, "test-rg", "test-vm", True, log),
+                call(compute, "test-rg", "test-vm", False, log),
+            ],
+            run_test_signing.call_args_list,
+        )
+        wait_for_restart.assert_called_once_with(
+            restart,
+            time_out=900,
+            failure_identity="WinRE test-signing restart",
+        )
+        wait_for_extension.assert_called_once_with(compute, "test-rg", "test-vm", log)
+
+    def test_prepare_bugchecker_reconciles_ambiguous_restart_submission(self) -> None:
+        compute = Mock()
+        compute.begin_restart.side_effect = ServiceRequestError("response unavailable")
+        previous_boot = datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc)
+        current_boot = previous_boot + timedelta(minutes=2)
+
+        with ExitStack() as patches:
+            run_test_signing = patches.enter_context(
+                patch.object(
+                    winre,
+                    "_run_test_signing_command",
+                    side_effect=[previous_boot, current_boot],
+                )
+            )
+            wait_for_extension = patches.enter_context(
+                patch.object(winre, "_wait_for_extension_ready")
+            )
+            wait_for_restart = patches.enter_context(
+                patch.object(winre, "wait_operation")
+            )
+
+            winre._prepare_bugchecker(compute, "test-rg", "test-vm", Mock())
+
+        self.assertEqual(2, run_test_signing.call_count)
+        wait_for_extension.assert_called_once()
+        wait_for_restart.assert_not_called()
+
+    def test_submit_restart_does_not_repeat_ambiguous_request(self) -> None:
+        compute = Mock()
+        compute.begin_restart.side_effect = ServiceRequestError("response unavailable")
+
+        restart = winre._submit_restart(compute, "test-rg", "test-vm", Mock())
+
+        self.assertIsNone(restart)
+        compute.begin_restart.assert_called_once_with("test-rg", "test-vm")
+
+    def test_prepare_bugchecker_rejects_stale_boot_time(self) -> None:
+        compute = Mock()
+        boot_time = datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc)
+
+        with ExitStack() as patches:
+            patches.enter_context(
+                patch.object(
+                    winre,
+                    "_run_test_signing_command",
+                    side_effect=[boot_time, boot_time],
+                )
+            )
+            patches.enter_context(patch.object(winre, "_wait_for_extension_ready"))
+            patches.enter_context(patch.object(winre, "wait_operation"))
+
+            with self.assertRaisesRegex(SkippedException, "newer Windows boot time"):
+                winre._prepare_bugchecker(compute, "test-rg", "test-vm", Mock())
+
+    def test_guest_command_surfaces_reported_failure(self) -> None:
+        compute = Mock()
+        result = {
+            "value": [
+                {
+                    "code": "ComponentStatus/StdErr/failed",
+                    "level": "Error",
+                    "message": "test-signing command failed",
+                }
+            ]
+        }
+
+        with patch.object(winre, "wait_operation", return_value=result):
+            with self.assertRaisesRegex(LisaException, "test-signing command failed"):
+                winre._run_guest_powershell(
+                    compute,
+                    "test-rg",
+                    "test-vm",
+                    "Write-Output test",
+                    "prepare",
+                    Mock(),
+                )
+
+    def test_nested_azure_error_summary_includes_extension_failure(self) -> None:
+        error = HttpResponseError(message="DeploymentFailed")
+        error.error = ODataV4Format(
+            {
+                "code": "DeploymentFailed",
+                "message": "At least one resource failed.",
+                "details": [
+                    {
+                        "code": "VMExtensionProvisioningError",
+                        "message": "BugChecker driver installation failed.",
+                    }
+                ],
+            }
+        )
+
+        summary = winre._azure_error_summary(error)
+
+        self.assertIn("DeploymentFailed", summary)
+        self.assertIn("VMExtensionProvisioningError", summary)
+        self.assertIn("BugChecker driver installation failed", summary)
 
 
 class AzureSerialConsoleTestCase(TestCase):
