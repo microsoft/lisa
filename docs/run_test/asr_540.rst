@@ -134,6 +134,19 @@ timestamps, the original VM ID, and protected-item IDs. API failures, unhealthy
 replication, stale recovery points, changed kernels, incorrect failback identity,
 and mismatched hashes fail the testcase rather than being reported as success.
 
+The LISA log includes structured ``ASR HTTP:`` records for custom ARM requests
+and Azure SDK Run Command HTTP requests, including polling. Each record identifies
+the method, resource path, client request ID, and request or response event.
+Response records include HTTP status, elapsed milliseconds, and returned
+``x-ms-request-id``, ``x-ms-correlation-request-id``,
+``x-ms-client-request-id``, and ``x-ms-routing-request-id`` headers when present.
+Custom ARM retries retain their logical request's client ID and log each attempt;
+transport failures log the exception type without replaying ambiguous mutations.
+The SDK policy logs the actual client ID on each request. Request bodies,
+authorization headers, scripts, and URL query strings are excluded from these
+correlation records. These records are diagnostic logs, not exported monitoring metrics,
+and cannot retroactively recover IDs from earlier runs.
+
 Cleanup attempts normal test-failover cleanup and **graceful disable replication**,
 not force purge. It deletes only the unique per-run recovery resource group
 after protection has been removed. Shared vaults, mappings, networks, and cache

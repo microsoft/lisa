@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 
 import requests
 from azure.core.exceptions import HttpResponseError
+from azure.core.pipeline.policies import SansIOHTTPPolicy
+from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.compute.models import RunCommandInput
 
 from lisa import (
@@ -31,7 +33,6 @@ from lisa.environment import EnvironmentStatus
 from lisa.operating_system import Ubuntu
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
-    get_compute_client,
     get_environment_context,
     get_node_context,
     wait_operation,
@@ -76,12 +77,44 @@ def _wait(
 
 
 class _Arm:
-    def __init__(self, platform: AzurePlatform, timeout: int) -> None:
+    def __init__(
+        self, platform: AzurePlatform, timeout: int, log: Optional[Logger] = None
+    ) -> None:
         self.platform = platform
         self.timeout = timeout
+        self.log = log
         self.endpoint = platform.cloud.endpoints.resource_manager.rstrip("/")
         self.session = requests.Session()
         self._cleanup_deadline: Optional[float] = None
+
+    def _log_http(
+        self,
+        event: str,
+        method: str,
+        url: str,
+        client_request_id: str,
+        headers: Optional[Dict[str, str]] = None,
+        **details: Any,
+    ) -> None:
+        if self.log is None:
+            return
+        record = {
+            "event": event,
+            "method": method,
+            "resource": urlparse(url).path,
+            "client_request_id": client_request_id,
+            **details,
+        }
+        returned = {key.lower(): value for key, value in (headers or {}).items()}
+        for header in (
+            "x-ms-request-id",
+            "x-ms-correlation-request-id",
+            "x-ms-client-request-id",
+            "x-ms-routing-request-id",
+        ):
+            if header in returned:
+                record[header] = returned[header]
+        self.log.info(f"ASR HTTP: {json.dumps(record)}")
 
     @contextmanager
     def cleanup_mode(self) -> Iterator[None]:
@@ -121,6 +154,8 @@ class _Arm:
         if self._cleanup_deadline is not None:
             deadline = min(deadline, self._cleanup_deadline)
         transport_failures = 0
+        client_request_id = str(uuid.uuid4())
+        attempt = 0
         while True:
             if self._cleanup_deadline is None:
                 check_cancelled()
@@ -130,16 +165,32 @@ class _Arm:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LisaException("Timed out waiting for ARM request")
+            attempt += 1
+            started = time.monotonic()
+            self._log_http("request", method, url, client_request_id, attempt=attempt)
             try:
                 response = self.session.request(
                     method,
                     url,
                     json=body,
-                    headers={"Authorization": f"Bearer {token.token}"},
+                    headers={
+                        "Authorization": f"Bearer {token.token}",
+                        "x-ms-client-request-id": client_request_id,
+                        "x-ms-return-client-request-id": "true",
+                    },
                     timeout=min(60, remaining),
                     allow_redirects=False,
                 )
-            except (requests.Timeout, requests.ConnectionError):
+            except (requests.Timeout, requests.ConnectionError) as error:
+                self._log_http(
+                    "transport_error",
+                    method,
+                    url,
+                    client_request_id,
+                    attempt=attempt,
+                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                    error_type=type(error).__name__,
+                )
                 # A lost mutation response may already have taken effect.
                 if method != "GET" or transport_failures == 3:
                     raise
@@ -152,6 +203,16 @@ class _Arm:
                     )
                 )
                 continue
+            self._log_http(
+                "response",
+                method,
+                url,
+                client_request_id,
+                response.headers,
+                attempt=attempt,
+                status_code=response.status_code,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+            )
             retryable = response.status_code == 429 or (
                 method == "GET" and response.status_code in (500, 502, 503, 504)
             )
@@ -232,10 +293,52 @@ class _Arm:
             raise LisaException(f"ARM accepted {resource} without a polling URL")
 
 
+class _RequestLoggingPolicy(SansIOHTTPPolicy):  # type: ignore[misc]
+    def __init__(self, arm: _Arm) -> None:
+        self.arm = arm
+
+    def on_request(self, request: Any) -> None:
+        request.context["asr_http_started"] = time.monotonic()
+        http = request.http_request
+        self.arm._log_http(
+            "request", http.method, http.url, http.headers["x-ms-client-request-id"]
+        )
+
+    def on_response(self, request: Any, response: Any) -> None:
+        http = response.http_response
+        self.arm._log_http(
+            "response",
+            request.http_request.method,
+            request.http_request.url,
+            request.http_request.headers["x-ms-client-request-id"],
+            http.headers,
+            status_code=http.status_code,
+            elapsed_ms=round(
+                (time.monotonic() - request.context["asr_http_started"]) * 1000
+            ),
+        )
+
+    def on_exception(self, request: Any) -> None:
+        http = request.http_request
+        self.arm._log_http(
+            "transport_error",
+            http.method,
+            http.url,
+            http.headers["x-ms-client-request-id"],
+        )
+
+
 class _RunCommand:
     def __init__(self, platform: AzurePlatform, arm: _Arm) -> None:
         self.arm = arm
-        self.compute = get_compute_client(platform)
+        self.compute = ComputeManagementClient(
+            credential=platform.credential,
+            subscription_id=platform.subscription_id,
+            api_version=None,
+            base_url=platform.cloud.endpoints.resource_manager,
+            credential_scopes=[platform.cloud.endpoints.resource_manager + "/.default"],
+            per_retry_policies=[_RequestLoggingPolicy(arm)],
+        )
 
     def run(self, vm_id: str, command: str) -> str:
         deadline = time.monotonic() + 900
@@ -263,6 +366,7 @@ class _RunCommand:
             check_cancelled()
             if time.monotonic() >= deadline:
                 raise LisaException("Timed out submitting Azure Run Command")
+            client_request_id = str(uuid.uuid4())
             try:
                 operation = self.compute.virtual_machines.begin_run_command(
                     resource_group_name=vm_id.split("/")[4],
@@ -270,6 +374,10 @@ class _RunCommand:
                     parameters=RunCommandInput(
                         command_id="RunShellScript", script=[script]
                     ),
+                    headers={
+                        "x-ms-client-request-id": client_request_id,
+                        "x-ms-return-client-request-id": "true",
+                    },
                 )
                 break
             except HttpResponseError as error:
@@ -432,7 +540,7 @@ class _Scenario:
         self.source = node
         self.log = log
         self.settings = settings
-        self.arm = _Arm(platform, settings.operation_timeout)
+        self.arm = _Arm(platform, settings.operation_timeout, log)
         self.guest = _RunCommand(platform, self.arm)
         self.run_id = uuid.uuid4().hex[:12]
         self.name = f"lisa540-{self.run_id}"

@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import json
+import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +13,9 @@ from unittest.mock import Mock, patch
 import requests
 import yaml
 from azure.core.exceptions import HttpResponseError
+from azure.core.pipeline.policies import SansIOHTTPPolicy
+from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
+from azure.mgmt.compute import ComputeManagementClient
 
 from lisa import schema
 from lisa.environment import EnvironmentStatus
@@ -18,6 +23,7 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     Asr540,
     _Arm,
     _disk_inputs,
+    _RequestLoggingPolicy,
     _RunCommand,
     _Scenario,
     _Settings,
@@ -193,6 +199,55 @@ class Asr540ArmTestCase(TestCase):
         platform.credential.get_token.return_value.token = "not-a-real-token"
         self.arm = _Arm(platform, 60)
         self.arm.session = Mock()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_request_ids_correlate_retries_without_logging_secrets(
+        self, sleep: Mock
+    ) -> None:
+        self.arm.log = Mock()
+        self.arm.session.request.side_effect = [
+            requests.ReadTimeout("secret transport diagnostic"),
+            _response(
+                200,
+                {"secret": "response body"},
+                {
+                    "X-MS-REQUEST-ID": "service-request",
+                    "x-ms-correlation-request-id": "correlation",
+                    "Authorization": "secret response header",
+                },
+            ),
+        ]
+        self.arm.get("/operation?api-version=test&sig=secret-signature")
+        calls = self.arm.session.request.call_args_list
+        client_id = calls[0].kwargs["headers"]["x-ms-client-request-id"]
+        uuid.UUID(client_id)
+        self.assertEqual(
+            client_id, calls[1].kwargs["headers"]["x-ms-client-request-id"]
+        )
+        events = [
+            json.loads(call.args[0].split("ASR HTTP: ", 1)[1])
+            for call in self.arm.log.info.call_args_list
+        ]
+        self.assertEqual(
+            ["request", "transport_error", "request", "response"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual("service-request", events[-1]["x-ms-request-id"])
+        self.assertEqual("correlation", events[-1]["x-ms-correlation-request-id"])
+        self.assertEqual(2, events[-1]["attempt"])
+        self.assertEqual(200, events[-1]["status_code"])
+        self.assertIn("elapsed_ms", events[-1])
+        self.assertNotIn("secret", json.dumps(events))
+        self.assertNotIn("not-a-real-token", json.dumps(events))
+
+    def test_rejected_mutation_logs_response_ids_before_raising(self) -> None:
+        self.arm.log = Mock()
+        self.arm.session.request.return_value = _response(
+            400, {}, {"x-ms-request-id": "failed-service-request"}
+        )
+        with self.assertRaises(LisaException):
+            self.arm.operation("POST", "/test")
+        self.assertIn("failed-service-request", self.arm.log.info.call_args.args[0])
 
     def test_rejects_polling_url_outside_arm(self) -> None:
         with self.assertRaisesRegex(LisaException, "outside ARM"):
@@ -442,6 +497,64 @@ class Asr540RunCommandTestCase(TestCase):
                 {"code": "ComponentStatus/StdErr/succeeded", "message": ""},
             ]
         }
+
+    def test_real_sdk_propagates_logging_hooks_to_polling(self) -> None:
+        log = Mock()
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com"
+        self.guest.arm._log_http.side_effect = _Arm(platform, 60, log)._log_http
+        client = ComputeManagementClient(
+            Mock(),
+            "sub",
+            polling_interval=0,
+            authentication_policy=SansIOHTTPPolicy(),
+            per_retry_policies=[_RequestLoggingPolicy(self.guest.arm)],
+        )
+        self.addCleanup(client.close)
+        self.guest.compute = client
+
+        def send(request: Any, **kwargs: Any) -> RequestsTransportResponse:
+            response = requests.Response()
+            response.status_code = 202 if request.method == "POST" else 200
+            response.headers["Content-Type"] = "application/json"
+            response.headers["x-ms-request-id"] = "service-" + request.method
+            if request.method == "POST":
+                response.headers["Azure-AsyncOperation"] = (
+                    "https://management.azure.com/operations/test"
+                    "?api-version=test&sig=secret"
+                )
+            result = self._result("kernel\nLISA_RUN_COMMAND_test:0\n")
+            result["status"] = "Succeeded"
+            response._content = json.dumps(
+                {} if request.method == "POST" else result
+            ).encode()
+            return RequestsTransportResponse(request, response)
+
+        with patch.object(
+            client._client._pipeline._transport, "send", side_effect=send
+        ):
+            self.assertEqual("kernel", self.guest.run(self.vm_id, "uname -r"))
+        events = [
+            json.loads(call.args[0].split("ASR HTTP: ", 1)[1])
+            for call in log.info.call_args_list
+        ]
+        responses = [event for event in events if event["event"] == "response"]
+        self.assertEqual("service-POST", responses[0]["x-ms-request-id"])
+        self.assertTrue(
+            any(event["resource"] == "/operations/test" for event in responses)
+        )
+        self.assertTrue(all(event["client_request_id"] for event in responses))
+        self.assertNotIn("secret", json.dumps(events))
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.ComputeManagementClient")
+    def test_run_command_installs_request_logging_policy(self, client: Mock) -> None:
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com"
+        _RunCommand(platform, self.guest.arm)
+        policies = client.call_args.kwargs["per_retry_policies"]
+        self.assertEqual(1, len(policies))
+        self.assertIsInstance(policies[0], _RequestLoggingPolicy)
+        self.assertIs(self.guest.arm, policies[0].arm)
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
     def test_checks_script_exit_code_not_just_successful_azure_operation(
