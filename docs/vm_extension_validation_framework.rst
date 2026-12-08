@@ -249,9 +249,13 @@ failed/canceled resource states do not end polling before the expected handler
 diagnostic or fresh successful marker appears. Positive checks still
 reject terminal ARM failures and failed handler statuses.
 Negative checks require handler errors, not unrelated ARM/authentication
-failures. Managed Run Command is used only for independent setup, loopback
+failures. Action Run Command (RCV1) is used only for independent setup, loopback
 fixtures, identity readiness, policy placement and checks that cannot be
-performed by the execution being tested. Its resource is also updated in place.
+performed by the execution being tested. It invokes ``RunShellScript`` without
+creating a Managed Run Command (RCV2) resource or requiring the agent's
+multiconfig support. Each helper enforces its guest Python execution timeout
+and requires a fresh completion marker; a successful Azure action alone is
+not proof that the guest script succeeded.
 Temporary fixture files, processes and blobs are removed after each case.
 
 The suite reuses LISA's shared regional storage account and creates a private
@@ -265,7 +269,7 @@ either option empty uses its shared default: the regional storage account
 or the configured ``azure.shared_resource_group_name``, respectively. The
 shared resource group defaults to ``lisa_shared_resource``.
 
-The caller needs VM/extension/managed-Run-Command permissions, Storage Blob
+The caller needs VM/extension/Action Run Command permissions, Storage Blob
 Data Contributor on the fixture container or account, storage-account-scoped
 permission to generate user-delegation keys, identity management rights in
 the configured shared resource group, VM identity assignment permission and

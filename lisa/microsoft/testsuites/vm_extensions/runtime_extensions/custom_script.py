@@ -14,11 +14,10 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
 from azure.core.serialization import NULL
 from azure.mgmt.compute.models import (
+    RunCommandInput,
     UserAssignedIdentitiesValue,
     VirtualMachineExtension,
     VirtualMachineIdentity,
-    VirtualMachineRunCommand,
-    VirtualMachineRunCommandScriptSource,
     VirtualMachineUpdate,
 )
 from azure.mgmt.resource.resources.models import GenericResource
@@ -38,6 +37,7 @@ from lisa.sut_orchestrator.azure.common import (
     get_resource_management_client,
     get_storage_account_name,
     get_storage_client,
+    wait_operation,
 )
 from lisa.sut_orchestrator.azure.features import AzureExtension
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
@@ -183,36 +183,31 @@ class CustomScriptTests(VmExtensionTestBase):  # type: ignore[misc]
         marker = f"LISA-RC-{uuid.uuid4().hex}:"
         script = (
             "set -eu\npython3 - <<'LISA_PY'\n"
-            "import json\nresult = {}\n"
+            "import json\nimport signal\n"
+            f"signal.alarm({timeout})\nresult = {{}}\n"
             f"{code}\nprint({marker!r} + json.dumps(result))\nLISA_PY\n"
         )
-        commands = self._compute.virtual_machine_run_commands
-        commands.begin_create_or_update(
-            self._rg,
-            self._vm_name,
-            "lisa-cse-setup",
-            VirtualMachineRunCommand(
-                location=self._vm.location,
-                source=VirtualMachineRunCommandScriptSource(script=script),
-                timeout_in_seconds=timeout,
-                treat_failure_as_deployment_failure=True,
-            ),
-        ).result()
-        view = commands.get_by_virtual_machine(
+        operation = self._compute.virtual_machines.begin_run_command(
             resource_group_name=self._rg,
             vm_name=self._vm_name,
-            run_command_name="lisa-cse-setup",
-            expand="instanceView",
-        ).instance_view
-        assert view is not None, "Managed Run Command returned no instance view"
-        assert (
-            str(view.execution_state).lower() == "succeeded"
-        ), f"Managed Run Command failed: {view.execution_state}: {view.error}"
-        assert view.exit_code == 0, f"Managed Run Command failed: {view.error}"
-        lines = [
-            line for line in (view.output or "").splitlines() if line.startswith(marker)
-        ]
-        assert len(lines) == 1, f"Missing fresh Run Command result: {view.output}"
+            parameters=RunCommandInput(
+                command_id="RunShellScript",
+                script=[script],
+            ),
+        )
+        response = wait_operation(operation, failure_identity="Action Run Command")
+        assert response and response.get(
+            "value"
+        ), "Action Run Command returned no status"
+        statuses = response["value"]
+        output = "\n".join(status.get("message") or "" for status in statuses)
+        assert not any(
+            (status.get("code") or "").lower().endswith("/failed")
+            or (status.get("level") or "").lower() == "error"
+            for status in statuses
+        ), f"Action Run Command failed: {output}"
+        lines = [line for line in output.splitlines() if line.startswith(marker)]
+        assert len(lines) == 1, f"Missing fresh Run Command result: {output}"
         result = json.loads(lines[0][len(marker) :])
         assert isinstance(result, dict), "Run Command result must be an object"
         return result
