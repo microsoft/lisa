@@ -2444,6 +2444,24 @@ class Resize(AzureFeatureMixin, features.Resize):
 
         self._node.close()
         new_capability = copy.deepcopy(new_vm_size_info.capability)
+        assert new_capability.features, (
+            f"Resize target VM size '{new_vm_size_info.vm_size}' in "
+            f"'{new_vm_size_info.location}' has no capability features."
+        )
+        new_capability.features = search_space.SetSpace(
+            items=[
+                HyperVGenerationSettings(gen=self._get_actual_hyperv_generation())
+                if feature.type == HyperVGenerationSettings.type
+                else feature
+                for feature in new_capability.features
+            ]
+        )
+        node_runbook = copy.deepcopy(
+            self._node.capability.get_extended_runbook(AzureNodeSchema)
+        )
+        node_runbook.vm_size = new_vm_size_info.vm_size
+        node_runbook.location = new_vm_size_info.location
+        new_capability.set_extended_runbook(node_runbook)
         self._node.capability = cast(schema.Capability, new_capability)
         return new_capability, origin_vm_size, new_vm_size_info.vm_size
 
@@ -2502,23 +2520,21 @@ class Resize(AzureFeatureMixin, features.Resize):
             return current_arch.arch == candidate_arch.arch
         return False
 
-    def _compare_size_generation(
-        self,
-        candidate_size: AzureCapability,
-        current_vm_size: AzureCapability,
-    ) -> bool:
-        assert candidate_size.capability
-        assert current_vm_size.capability
-        assert current_vm_size.capability.features
-        assert candidate_size.capability.features
-        current_gen = next(
-            (
-                feature
-                for feature in current_vm_size.capability.features
-                if feature.type == HyperVGenerationSettings.type
-            ),
-            None,
+    def _get_actual_hyperv_generation(self) -> int:
+        generation = self._node.capability._find_feature_by_type(
+            HyperVGenerationSettings.type, self._node.capability.features
         )
+        assert isinstance(
+            generation, HyperVGenerationSettings
+        ), "Deployed VM must have Hyper-V Generation defined."
+        assert isinstance(
+            generation.gen, int
+        ), "Deployed VM must have a concrete Hyper-V Generation."
+        return generation.gen
+
+    def _compare_size_generation(self, candidate_size: AzureCapability) -> bool:
+        assert candidate_size.capability
+        assert candidate_size.capability.features
         candidate_gen = next(
             (
                 feature
@@ -2528,12 +2544,29 @@ class Resize(AzureFeatureMixin, features.Resize):
             None,
         )
 
-        if isinstance(current_gen, HyperVGenerationSettings) and isinstance(
-            candidate_gen, HyperVGenerationSettings
-        ):
-            result = search_space.check_setspace(current_gen.gen, candidate_gen.gen)
+        if isinstance(candidate_gen, HyperVGenerationSettings):
+            result = search_space.check_setspace(
+                self._get_actual_hyperv_generation(), candidate_gen.gen
+            )
             return result.result
         return False
+
+    def _compare_premium_io(
+        self,
+        candidate_size: AzureCapability,
+        current_vm_size: AzureCapability,
+    ) -> bool:
+        def supports_premium_io(size: AzureCapability) -> bool:
+            return any(
+                cap["name"] == "PremiumIO" and cap["value"] == "True"
+                for cap in size.resource_sku["capabilities"]
+            )
+
+        # Fast disk attach/detach mode disallows a running Premium-to-non-Premium
+        # transition even if the attached disks are Standard.
+        return not supports_premium_io(current_vm_size) or supports_premium_io(
+            candidate_size
+        )
 
     def _compare_network_interface(
         self, candidate_size: AzureCapability, current_vm_size: AzureCapability
@@ -2712,7 +2745,8 @@ class Resize(AzureFeatureMixin, features.Resize):
                 candidate_size, actual_disk_controller_type
             )
             and self._compare_security_profile(candidate_size, actual_security_profile)
-            and self._compare_size_generation(candidate_size, current_vm_size)
+            and self._compare_size_generation(candidate_size)
+            and self._compare_premium_io(candidate_size, current_vm_size)
             and self._compare_network_interface(candidate_size, current_vm_size)
             and self._compare_core_count(candidate_size, current_vm_size, resize_action)
         )
@@ -2801,9 +2835,6 @@ class Resize(AzureFeatureMixin, features.Resize):
         index = randint(0, len(avail_eligible_intersect) - 1)
         resize_vm_size_info = avail_eligible_intersect[index]
         origin_vm_size = node_runbook.vm_size
-        node_runbook.vm_size = resize_vm_size_info.vm_size
-        node_runbook.location = resize_vm_size_info.location
-        resize_vm_size_info.capability.set_extended_runbook(node_runbook)
         self._log.info(f"New vm size: {resize_vm_size_info.vm_size}")
         return origin_vm_size, resize_vm_size_info
 
