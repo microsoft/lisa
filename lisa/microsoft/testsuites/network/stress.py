@@ -307,7 +307,7 @@ class Stress(TestSuite):
             f" {client_nic_info.ip_addr}"
         )
         session = f"lisa-iperf3-{uuid4().hex}"
-        for role, node in [("server", server_node), ("client", client_node)]:
+        for node in [server_node, client_node]:
             _retry_ssh_operation(
                 [node],
                 partial(cast(Posix, node.os).install_packages, "tmux"),
@@ -347,7 +347,7 @@ class Stress(TestSuite):
             )
         finally:
             failures: List[str] = []
-            for node in [server_node, client_node]:
+            for role, node in [("server", server_node), ("client", client_node)]:
                 try:
                     _check_devlink_health(node)
                 except (LisaException, AssertionError) as error:
