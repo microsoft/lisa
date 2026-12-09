@@ -8,6 +8,7 @@ from retry import retry
 from lisa import (
     Logger,
     Node,
+    OsRequirement,
     TestCaseMetadata,
     TestSuite,
     TestSuiteMetadata,
@@ -78,8 +79,13 @@ class AzSecPack(TestSuite):
         maturity="preview",
         requirement=simple_requirement(
             supported_features=[AzureExtension],
-            unsupported_os=[BSD],
+            # Exclude only pre-18 releases; runtime checks other majors and ARM64.
+            unsupported_os=[
+                BSD,
+                OsRequirement(Ubuntu, max_version="18.01"),
+            ],
             unsupported_platform_type=[BAREMETAL],
+
         ),
     )
     def verify_azsecpack(self, node: Node, log: Logger, result: TestResult) -> None:

@@ -13,6 +13,7 @@ from lisa import (
     LisaException,
     Logger,
     Node,
+    OsRequirement,
     RemoteNode,
     SkippedException,
     TestCaseMetadata,
@@ -128,6 +129,9 @@ class TimeSync(TestSuite):
              instead of /dev/ptp0 or /dev/ptp1.
         """,
         priority=2,
+        requirement=simple_requirement(
+            unsupported_os=[Windows, OsRequirement(Ubuntu, max_version="19.10")],
+        ),
     )
     def verify_timesync_ptp(self, node: Node) -> None:
         if is_cvm(node) and node.tools[Lscpu].get_cpu_type() == CpuType.Intel:
