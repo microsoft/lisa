@@ -873,7 +873,7 @@ class _Scenario:
                         "recoveryPointHistory": 1440,
                         "crashConsistentFrequencyInMinutes": 5,
                         "appConsistentFrequencyInMinutes": 0,
-                        "multiVmSyncStatus": "Disabled",
+                        "multiVmSyncStatus": "Disable",
                     }
                 }
             },

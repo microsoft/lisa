@@ -753,6 +753,15 @@ class Asr540ScenarioTestCase(TestCase):
             call.args[2] for call in calls if call.args[1] == self.scenario.vault_id
         )
         self.assertEqual("Enabled", vault["properties"]["publicNetworkAccess"])
+        policy = next(
+            call.args[2]
+            for call in calls
+            if call.args[1] == self.scenario.settings.policy_id
+        )
+        self.assertEqual(
+            "Disable",
+            policy["properties"]["providerSpecificInput"]["multiVmSyncStatus"],
+        )
         self.assertEqual(3, sum("/natGateways/" in value for value in resources))
         self.assertEqual(2, sum("/storageAccounts/" in value for value in resources))
         self.assertEqual(
