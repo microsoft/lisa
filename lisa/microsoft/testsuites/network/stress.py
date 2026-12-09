@@ -4,7 +4,7 @@ import re
 import shlex
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, List, Optional, TypeVar, cast
+from typing import Any, Callable, Dict, List, Optional, TypeVar, cast
 from uuid import uuid4
 
 from assertpy import assert_that
@@ -259,12 +259,18 @@ class Stress(TestSuite):
     @TestCaseMetadata(
         description="""
         This case is to check whether the network connectivity is lost after running
-         iperf3 with 8 parallel TCP streams for 2 hours.
+         iperf3 with 8 parallel TCP streams for a configurable duration.
+
+        Set the case-visible variable iperf3_duration_seconds to a positive integer
+        number of seconds (default: 7200). Declare it with is_case_visible: true
+        in the runbook to override it with -v iperf3_duration_seconds:86400.
+        For longer runs, also increase the runbook testcase timeout to cover
+        traffic, setup, reconnection and diagnostics (e.g. 90000 for 24 hours).
 
         Steps,
         Retry SSH interruptions during guest setup, readiness checks and cleanup.
         1. Start iperf3 in detached tmux sessions on both nodes.
-        2. Run 8 parallel TCP streams for 2 hours, reconnecting SSH as needed.
+        2. Run 8 parallel TCP streams for the duration, reconnecting SSH as needed.
         3. Reconnect and check both nodes' eth.0 devlink health reporters.
            Each reporter's recover count must equal its error count.
         4. Do VF connection test, retrying SSH interruptions for up to 10 minutes.
@@ -280,16 +286,27 @@ class Stress(TestSuite):
             )
         ),
     )
-    def stress_sriov_iperf(self, environment: Environment, log_path: Path) -> None:
+    def stress_sriov_iperf(
+        self, environment: Environment, log_path: Path, variables: Dict[str, Any]
+    ) -> None:
+        duration = str(variables.get("iperf3_duration_seconds", 2 * 60 * 60))
+        if not re.fullmatch(r"[0-9]+", duration):
+            raise LisaException(
+                "iperf3_duration_seconds must be a positive integer in seconds"
+            )
+        run_time_seconds = int(duration)
+        assert_that(run_time_seconds).described_as(
+            "iperf3_duration_seconds must be positive"
+        ).is_greater_than(0)
         server_node = cast(RemoteNode, environment.nodes[0])
         client_node = cast(RemoteNode, environment.nodes[1])
+        server_node.log.info(f"Running iperf3 for {run_time_seconds} seconds")
         vm_nics = _retry_ssh_operation(
             [server_node, client_node],
             lambda: initialize_nic_info(environment),
             "NIC initialization",
         )
 
-        run_time_seconds = 2 * 60 * 60
         client_nic_info_list = [
             x
             for _, x in vm_nics[client_node.name].items()
