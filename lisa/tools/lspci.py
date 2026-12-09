@@ -157,6 +157,11 @@ class PciDevice:
     def __init__(self, pci_device_raw: str) -> None:
         self.parse(pci_device_raw)
 
+    @property
+    def is_mana(self) -> bool:
+        pci_id = f"{self.vendor_id}:{self.device_id}"
+        return ACCELERATED_NETWORKING_DEVICE_MODULES.get(pci_id) == "mana"
+
     def __str__(self) -> str:
         return (
             f"PCI device: {self.slot}, "
