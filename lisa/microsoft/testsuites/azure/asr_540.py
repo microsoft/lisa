@@ -855,7 +855,7 @@ class _Scenario:
             {
                 "location": self.settings.recovery_location,
                 "sku": {"name": "Standard"},
-                "properties": {},
+                "properties": {"publicNetworkAccess": "Enabled"},
             },
             _VAULT_VERSION,
         )

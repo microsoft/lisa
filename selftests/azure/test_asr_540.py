@@ -749,6 +749,10 @@ class Asr540ScenarioTestCase(TestCase):
         calls = self.scenario.arm.operation.call_args_list
         resources = [call.args[1] for call in calls]
         self.assertIn(self.scenario.vault_id, resources)
+        vault = next(
+            call.args[2] for call in calls if call.args[1] == self.scenario.vault_id
+        )
+        self.assertEqual("Enabled", vault["properties"]["publicNetworkAccess"])
         self.assertEqual(3, sum("/natGateways/" in value for value in resources))
         self.assertEqual(2, sum("/storageAccounts/" in value for value in resources))
         self.assertEqual(
