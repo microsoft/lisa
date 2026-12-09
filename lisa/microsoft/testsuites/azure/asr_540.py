@@ -47,6 +47,7 @@ _COMPUTE_VERSION = "2023-09-01"
 _NETWORK_VERSION = "2023-09-01"
 _STORAGE_VERSION = "2023-05-01"
 _RESOURCE_VERSION = "2021-04-01"
+_VAULT_VERSION = "2025-02-01"
 _T = TypeVar("_T")
 
 
@@ -438,15 +439,16 @@ class _RunCommand:
 
 @dataclass
 class _Settings:
-    primary_container_id: str
-    recovery_container_id: str
-    policy_id: str
-    primary_cache_id: str
-    recovery_cache_id: str
-    recovery_network_id: str
-    test_network_id: str
-    recovery_subnet: str
-    test_subnet: str
+    primary_container_id: str = ""
+    recovery_container_id: str = ""
+    policy_id: str = ""
+    primary_cache_id: str = ""
+    recovery_cache_id: str = ""
+    recovery_network_id: str = ""
+    test_network_id: str = ""
+    recovery_subnet: str = "default"
+    test_subnet: str = "default"
+    recovery_location: str = "westus2"
     operation_timeout: int = 7200
 
     @classmethod
@@ -455,7 +457,9 @@ class _Settings:
             raise SkippedException(
                 "Set asr_540_enabled=true to opt into destructive ASR"
             )
-        values: Dict[str, Any] = {}
+        location = str(variables.get("asr_recovery_location", "westus2")).strip()
+        if not re.fullmatch(r"[a-z][a-z0-9]+", location):
+            raise LisaException("asr_recovery_location must be an Azure region name")
         for name in (
             "primary_container_id",
             "recovery_container_id",
@@ -468,40 +472,15 @@ class _Settings:
             "test_subnet",
         ):
             value = str(variables.get(f"asr_{name}", "")).strip().rstrip("/")
-            if not value:
-                raise LisaException(f"Missing required variable: asr_{name}")
-            values[name] = value
-        values["operation_timeout"] = int(variables.get("asr_operation_timeout", 7200))
-        if not 60 <= values["operation_timeout"] <= 7200:
+            if value:
+                raise LisaException(
+                    f"asr_{name} is no longer accepted; "
+                    "resources are created at runtime"
+                )
+        timeout = int(variables.get("asr_operation_timeout", 7200))
+        if not 60 <= timeout <= 7200:
             raise LisaException("asr_operation_timeout must be between 60 and 7200")
-        settings = cls(**values)
-        container_pattern = (
-            r"(/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
-            r"Microsoft\.RecoveryServices/vaults/[^/]+)/replicationFabrics/[^/]+/"
-            r"replicationProtectionContainers/[^/]+"
-        )
-        primary = re.fullmatch(
-            container_pattern, settings.primary_container_id, flags=re.IGNORECASE
-        )
-        recovery = re.fullmatch(
-            container_pattern, settings.recovery_container_id, flags=re.IGNORECASE
-        )
-        if not primary or not recovery or primary[1].lower() != recovery[1].lower():
-            raise LisaException("Both ASR containers must belong to the same vault")
-        if (
-            settings.primary_container_id.lower()
-            == settings.recovery_container_id.lower()
-        ):
-            raise LisaException(
-                "ASR requires different primary and recovery containers"
-            )
-        if not settings.policy_id.lower().startswith(
-            primary[1].lower() + "/replicationpolicies/"
-        ):
-            raise LisaException("ASR policy must belong to the containers' vault")
-        if settings.test_network_id.lower() == settings.recovery_network_id.lower():
-            raise LisaException("Test failover requires a separate isolated network")
-        return settings
+        return cls(recovery_location=location, operation_timeout=timeout)
 
 
 def _disk_inputs(
@@ -554,10 +533,22 @@ class _Scenario:
         self.recovery_rg = (
             f"/subscriptions/{platform.subscription_id}/resourceGroups/{self.name}"
         )
-        self.item_id = (
-            f"{settings.primary_container_id}/replicationProtectedItems/{self.name}"
+        self.item_id = ""
+        self.item_ids: List[str] = []
+        self.vault_id = (
+            self.recovery_rg
+            + "/providers/Microsoft.RecoveryServices/vaults/"
+            + self.name
         )
-        self.item_ids = [self.item_id]
+        runbook = platform._azure_runbook
+        self.bootstrap_rg = (
+            f"/subscriptions/{platform.subscription_id}/resourceGroups/"
+            + runbook.shared_resource_group_name
+        )
+        self.bootstrap_tag = (runbook.resource_group_tags or {}).get(
+            "lisa-isolated-run", ""
+        )
+        self.infrastructure: List[Tuple[str, str, str]] = []
         self.nodes: List[Node] = []
         self.events: List[Dict[str, Any]] = []
         self.recovery_rg_created = False
@@ -585,6 +576,11 @@ class _Scenario:
                 "source_vm_id": self.source_id,
                 "recovery_resource_group_id": self.recovery_rg,
                 "protected_item_ids": self.item_ids,
+                "vault_id": self.vault_id,
+                "bootstrap_resource_group_id": self.bootstrap_rg,
+                "runtime_resource_ids": [
+                    resource for resource, _, _ in self.infrastructure
+                ],
                 "phases": self.events,
             }
             (self.source.local_log_path / "asr_540.json").write_text(
@@ -686,6 +682,290 @@ class _Scenario:
         self.kernel = self._command(self.source, "uname -r")
         self.log.info(f"ASR 540 source kernel: {self.kernel}")
         self.source_network_id, self.source_subnet = self._network(source_vm)
+
+    def _create(
+        self,
+        resource: str,
+        body: Dict[str, Any],
+        version: str,
+        remove_method: str = "DELETE",
+        remove_suffix: str = "",
+    ) -> None:
+        if self.arm.get(resource, version, allow_missing=True):
+            raise LisaException(f"Refusing to reuse an existing resource: {resource}")
+        self.infrastructure.append((resource, remove_method, remove_suffix))
+        self.arm.operation("PUT", resource, body, version)
+
+    def _runtime_network(
+        self,
+        group: str,
+        location: str,
+        name: str,
+        prefix: str,
+        network_id: str = "",
+        subnet: str = "default",
+    ) -> str:
+        root = group + "/providers/Microsoft.Network/"
+        public_ip = root + "publicIPAddresses/" + name
+        nat = root + "natGateways/" + name
+        self._create(
+            public_ip,
+            {
+                "location": location,
+                "sku": {"name": "Standard"},
+                "properties": {"publicIPAllocationMethod": "Static"},
+            },
+            _NETWORK_VERSION,
+        )
+        self._create(
+            nat,
+            {
+                "location": location,
+                "sku": {"name": "Standard"},
+                "properties": {
+                    "publicIpAddresses": [{"id": public_ip}],
+                    "idleTimeoutInMinutes": 10,
+                },
+            },
+            _NETWORK_VERSION,
+        )
+        if network_id:
+            subnet_id = network_id + "/subnets/" + subnet
+            properties = self.arm.get(subnet_id, _NETWORK_VERSION)["properties"]
+            if properties.get("natGateway"):
+                raise LisaException(
+                    "Refusing to replace an existing source NAT gateway"
+                )
+            properties = {
+                key: value
+                for key, value in properties.items()
+                if key not in ("provisioningState", "ipConfigurations")
+            }
+            properties.update(
+                {"natGateway": {"id": nat}, "defaultOutboundAccess": False}
+            )
+            self.arm.operation(
+                "PUT", subnet_id, {"properties": properties}, _NETWORK_VERSION
+            )
+            return network_id
+        network_id = root + "virtualNetworks/" + name
+        self._create(
+            network_id,
+            {
+                "location": location,
+                "properties": {
+                    "addressSpace": {"addressPrefixes": [prefix + ".0.0/16"]},
+                    "subnets": [
+                        {
+                            "name": "default",
+                            "properties": {
+                                "addressPrefix": prefix + ".0.0/24",
+                                "defaultOutboundAccess": False,
+                                "natGateway": {"id": nat},
+                            },
+                        }
+                    ],
+                },
+            },
+            _NETWORK_VERSION,
+        )
+        return network_id
+
+    def _provision(self) -> None:
+        runbook = self.platform._azure_runbook
+        if (
+            not runbook.deploy
+            or not get_environment_context(self.environment).resource_group_is_specified
+            or not runbook.isolated_shared_resources
+            or self.platform.runbook.keep_environment != "failed"
+        ):
+            raise LisaException(
+                "Runtime ASR requires a disposable LISA VM, "
+                "isolated_shared_resources=true and keep_environment=failed"
+            )
+        source_vm = self._vm(self.source_id)
+        location = source_vm["location"]
+        if location == self.settings.recovery_location:
+            raise LisaException("Source and recovery regions must differ")
+        self.source_network_id, self.source_subnet = self._network(source_vm)
+        if not self.source_network_id.lower().startswith(
+            self.source_rg.lower() + "/providers/"
+        ):
+            raise LisaException("Runtime ASR requires a LISA-owned source network")
+        self._check_bootstrap_ownership()
+        if self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True):
+            raise LisaException("Refusing to reuse an existing recovery resource group")
+        self.recovery_rg_created = True
+        self.arm.operation(
+            "PUT",
+            self.recovery_rg,
+            {
+                "location": self.settings.recovery_location,
+                "tags": {"lisa-asr-540-run": self.run_id},
+            },
+            _RESOURCE_VERSION,
+        )
+        self._runtime_network(
+            self.source_rg,
+            location,
+            self.name,
+            "",
+            self.source_network_id,
+            self.source_subnet,
+        )
+        self.settings.recovery_network_id = self._runtime_network(
+            self.recovery_rg, self.settings.recovery_location, "recovery", "10.214"
+        )
+        self.settings.test_network_id = self._runtime_network(
+            self.recovery_rg, self.settings.recovery_location, "test-failover", "10.215"
+        )
+        for field, group, region, suffix in (
+            ("primary_cache_id", self.source_rg, location, "p"),
+            (
+                "recovery_cache_id",
+                self.recovery_rg,
+                self.settings.recovery_location,
+                "r",
+            ),
+        ):
+            account = (
+                group
+                + "/providers/Microsoft.Storage/storageAccounts/asr"
+                + self.run_id
+                + suffix
+            )
+            self._create(
+                account,
+                {
+                    "location": region,
+                    "sku": {"name": "Standard_LRS"},
+                    "kind": "StorageV2",
+                    "properties": {
+                        "minimumTlsVersion": "TLS1_2",
+                        "supportsHttpsTrafficOnly": True,
+                        "allowBlobPublicAccess": False,
+                        "allowSharedKeyAccess": True,
+                    },
+                },
+                _STORAGE_VERSION,
+            )
+            setattr(self.settings, field, account)
+        self._create(
+            self.vault_id,
+            {
+                "location": self.settings.recovery_location,
+                "sku": {"name": "Standard"},
+                "properties": {},
+            },
+            _VAULT_VERSION,
+        )
+        self._provision_asr(location)
+
+    def _provision_asr(self, location: str) -> None:
+        settings = self.settings
+        settings.policy_id = self.vault_id + "/replicationPolicies/policy"
+        self._create(
+            settings.policy_id,
+            {
+                "properties": {
+                    "providerSpecificInput": {
+                        "instanceType": "A2A",
+                        "recoveryPointHistory": 1440,
+                        "crashConsistentFrequencyInMinutes": 5,
+                        "appConsistentFrequencyInMinutes": 0,
+                        "multiVmSyncStatus": "Disabled",
+                    }
+                }
+            },
+            _ASR_VERSION,
+        )
+        for name, region, field in (
+            ("primary", location, "primary_container_id"),
+            ("recovery", settings.recovery_location, "recovery_container_id"),
+        ):
+            fabric = self.vault_id + "/replicationFabrics/" + name
+            self._create(
+                fabric,
+                {
+                    "properties": {
+                        "customDetails": {"instanceType": "Azure", "location": region}
+                    }
+                },
+                _ASR_VERSION,
+                "POST",
+                "/remove",
+            )
+            container = fabric + "/replicationProtectionContainers/" + name
+            self._create(
+                container,
+                {"properties": {"providerSpecificInput": [{"instanceType": "A2A"}]}},
+                _ASR_VERSION,
+                "POST",
+                "/remove",
+            )
+            setattr(settings, field, container)
+        for container, target, network, target_network, name in (
+            (
+                settings.primary_container_id,
+                settings.recovery_container_id,
+                self.source_network_id,
+                settings.recovery_network_id,
+                "forward",
+            ),
+            (
+                settings.recovery_container_id,
+                settings.primary_container_id,
+                settings.recovery_network_id,
+                self.source_network_id,
+                "reverse",
+            ),
+        ):
+            self._create(
+                container + "/replicationProtectionContainerMappings/" + name,
+                {
+                    "properties": {
+                        "targetProtectionContainerId": target,
+                        "policyId": settings.policy_id,
+                        "providerSpecificInput": {
+                            "instanceType": "A2A",
+                            "agentAutoUpdateStatus": "Disabled",
+                        },
+                    }
+                },
+                _ASR_VERSION,
+                "POST",
+                "/remove",
+            )
+            fabric = container.split("/replicationProtectionContainers/")[0]
+            target_fabric = target.split("/replicationProtectionContainers/")[0]
+            self._create(
+                fabric
+                + "/replicationNetworks/azureNetwork/replicationNetworkMappings/"
+                + name,
+                {
+                    "properties": {
+                        "recoveryFabricName": target_fabric.rsplit("/", 1)[1],
+                        "recoveryNetworkId": target_network,
+                        "fabricSpecificDetails": {
+                            "instanceType": "AzureToAzure",
+                            "primaryNetworkId": network,
+                        },
+                    }
+                },
+                _ASR_VERSION,
+            )
+        self.item_id = (
+            settings.primary_container_id + "/replicationProtectedItems/" + self.name
+        )
+        self.item_ids = [self.item_id]
+
+    def _check_bootstrap_ownership(self) -> None:
+        group = self.arm.get(self.bootstrap_rg, _RESOURCE_VERSION)
+        if (
+            not self.bootstrap_tag
+            or group.get("tags", {}).get("lisa-isolated-run") != self.bootstrap_tag
+        ):
+            raise LisaException("Refusing to use or delete an unowned bootstrap group")
 
     def _network(self, vm: Dict[str, Any]) -> Tuple[str, str]:
         nics = vm["properties"]["networkProfile"]["networkInterfaces"]
@@ -826,18 +1106,6 @@ class _Scenario:
         self.arm.operation("PATCH", self.item_id, {"properties": properties})
 
     def _enable(self) -> None:
-        if self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True):
-            raise LisaException("Refusing to reuse an existing recovery resource group")
-        self.recovery_rg_created = True
-        self.arm.operation(
-            "PUT",
-            self.recovery_rg,
-            {
-                "location": self.recovery_network["location"],
-                "tags": {"lisa-asr-540-run": self.run_id},
-            },
-            _RESOURCE_VERSION,
-        )
         self.protection_started = True
         self.arm.operation(
             "PUT",
@@ -1041,6 +1309,17 @@ class _Scenario:
         with self.arm.cleanup_mode():
             self._cleanup_resources()
 
+    def _delete_vault(self) -> None:
+        for resource, method, suffix in reversed(self.infrastructure):
+            if resource.startswith(self.vault_id + "/"):
+                if self.arm.get(resource, allow_missing=True):
+                    self.arm.operation(method, resource + suffix)
+        self.arm.operation("DELETE", self.vault_id, version=_VAULT_VERSION)
+
+    def _delete_bootstrap(self) -> None:
+        self._check_bootstrap_ownership()
+        self.arm.operation("DELETE", self.bootstrap_rg, version=_RESOURCE_VERSION)
+
     def _cleanup_resources(self) -> None:
         errors = []
         for node in self.nodes:
@@ -1061,6 +1340,7 @@ class _Scenario:
             if group:
                 if group.get("tags", {}).get("lisa-asr-540-run") != self.run_id:
                     raise LisaException("Refusing to delete an unowned recovery group")
+                self._delete_vault()
                 self.arm.operation(
                     "DELETE", self.recovery_rg, version=_RESOURCE_VERSION
                 )
@@ -1069,10 +1349,11 @@ class _Scenario:
                 "ASR cleanup incomplete; recovery resources retained: "
                 + "; ".join(errors)
             )
+        self._delete_bootstrap()
 
     def run(self) -> None:
-        succeeded = False
         try:
+            self._phase("provision_runtime_infrastructure", self._provision)
             self._phase("preflight", self._preflight)
             self._phase("prepare_scratch_data", self._prepare_disk)
             self._phase("enable_replication", self._enable)
@@ -1123,16 +1404,15 @@ class _Scenario:
                     self.settings.recovery_subnet,
                 ),
             )
-            succeeded = True
+            self._phase("disable_replication_and_cleanup", self._cleanup)
+        except Exception:
+            self.log.exception(
+                "ASR run failed; run-owned source, vault and infrastructure retained "
+                "for investigation. Use asr_540.json and request IDs for cleanup."
+            )
+            raise
         finally:
-            try:
-                self._phase("disable_replication_and_cleanup", self._cleanup)
-            except Exception:
-                if succeeded:
-                    raise
-                self.log.exception("ASR cleanup failed after scenario failure")
-            finally:
-                self.arm.session.close()
+            self.arm.session.close()
 
 
 @TestSuiteMetadata(
@@ -1149,9 +1429,9 @@ class Asr540(TestSuite):
         failover and commit, switch protection, failback to the original VM,
         reverse switch protection, and disable replication. Verify the original
         kernel and SHA-256 data on a newly created managed data disk after each
-        boot. Uses production ASR with preconfigured vault/container mappings,
-        cache accounts, and recovery/test networks with Azure VM Agent outbound
-        access. Guest checks use Run Command without SSH connections.
+        boot. Creates the vault, mappings, caches and networks at runtime.
+        Guest checks use Run Command without SSH. Successful runs delete owned
+        infrastructure; failures preserve it for investigation.
         """,
         priority=5,
         maturity="preview",

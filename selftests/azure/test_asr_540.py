@@ -28,6 +28,8 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     _Scenario,
     _Settings,
 )
+from lisa.sut_orchestrator.azure.common import get_storage_account_name
+from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
 from lisa.testselector import select_testcases
 from lisa.testsuite import get_cases_metadata
 from lisa.util import LisaException, SkippedException
@@ -46,6 +48,10 @@ _RECOVERY = (
 
 
 def _variables() -> Dict[str, Any]:
+    return {"asr_540_enabled": True, "asr_recovery_location": "westus2"}
+
+
+def _settings() -> _Settings:
     storage = (
         "/subscriptions/sub/resourceGroups/cache/providers/"
         "Microsoft.Storage/storageAccounts/"
@@ -54,18 +60,15 @@ def _variables() -> Dict[str, Any]:
         "/subscriptions/sub/resourceGroups/net/providers/"
         "Microsoft.Network/virtualNetworks/"
     )
-    return {
-        "asr_540_enabled": True,
-        "asr_primary_container_id": _PRIMARY,
-        "asr_recovery_container_id": _RECOVERY,
-        "asr_policy_id": _VAULT + "/replicationPolicies/policy",
-        "asr_primary_cache_id": storage + "primary",
-        "asr_recovery_cache_id": storage + "recovery",
-        "asr_recovery_network_id": network + "recovery",
-        "asr_test_network_id": network + "test",
-        "asr_recovery_subnet": "default",
-        "asr_test_subnet": "default",
-    }
+    return _Settings(
+        primary_container_id=_PRIMARY,
+        recovery_container_id=_RECOVERY,
+        policy_id=_VAULT + "/replicationPolicies/policy",
+        primary_cache_id=storage + "primary",
+        recovery_cache_id=storage + "recovery",
+        recovery_network_id=network + "recovery",
+        test_network_id=network + "test",
+    )
 
 
 def _response(
@@ -149,22 +152,21 @@ class Asr540SettingsTestCase(TestCase):
         with self.assertRaises(SkippedException):
             _Settings.from_variables({})
 
-    def test_enabled_run_rejects_missing_settings(self) -> None:
+    def test_runtime_settings_need_no_existing_resources(self) -> None:
+        settings = _Settings.from_variables(_variables())
+        self.assertEqual("westus2", settings.recovery_location)
+        self.assertEqual("", settings.primary_cache_id)
+
+    def test_rejects_static_resource_overrides(self) -> None:
         variables = _variables()
-        del variables["asr_primary_cache_id"]
-        with self.assertRaisesRegex(LisaException, "asr_primary_cache_id"):
+        variables["asr_recovery_container_id"] = _RECOVERY
+        with self.assertRaisesRegex(LisaException, "created at runtime"):
             _Settings.from_variables(variables)
 
-    def test_rejects_cross_vault_containers(self) -> None:
+    def test_rejects_invalid_recovery_region(self) -> None:
         variables = _variables()
-        variables["asr_recovery_container_id"] = _RECOVERY.replace("/vault/", "/other/")
-        with self.assertRaisesRegex(LisaException, "same vault"):
-            _Settings.from_variables(variables)
-
-    def test_rejects_shared_test_failover_network(self) -> None:
-        variables = _variables()
-        variables["asr_test_network_id"] = variables["asr_recovery_network_id"]
-        with self.assertRaisesRegex(LisaException, "isolated network"):
+        variables["asr_recovery_location"] = "/subscriptions/other"
+        with self.assertRaisesRegex(LisaException, "region name"):
             _Settings.from_variables(variables)
 
     def test_managed_disk_inputs_include_os_and_data_disks(self) -> None:
@@ -695,12 +697,118 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.arm = Mock()
         self.scenario.arm.cleanup_mode.return_value = nullcontext()
         self.scenario.arm.wait.side_effect = lambda description, action: action()
-        self.scenario.settings = _Settings.from_variables(_variables())
+        self.scenario.settings = _settings()
+        self.scenario._delete_vault = Mock()
+        self.scenario._delete_bootstrap = Mock()
         self.scenario.log = Mock()
         self.scenario.item_id = _PRIMARY + "/replicationProtectedItems/test"
         self.scenario.item_ids = [self.scenario.item_id]
         self.scenario.run_id = "run"
         self.scenario.name = "test"
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
+    def test_provisions_all_asr_dependencies_with_owned_networks(
+        self, context: Mock
+    ) -> None:
+        context.return_value.resource_group_is_specified = True
+        self.scenario.platform = Mock(subscription_id="sub")
+        self.scenario.platform.runbook.keep_environment = "failed"
+        self.scenario.platform._azure_runbook.deploy = True
+        self.scenario.platform._azure_runbook.isolated_shared_resources = True
+        self.scenario.environment = Mock()
+        self.scenario.source_id = (
+            "/subscriptions/sub/resourceGroups/source/providers/"
+            "Microsoft.Compute/virtualMachines/vm"
+        )
+        self.scenario.source_rg = "/subscriptions/sub/resourceGroups/source"
+        self.scenario.recovery_rg = "/subscriptions/sub/resourceGroups/recovery"
+        self.scenario.vault_id = (
+            self.scenario.recovery_rg
+            + "/providers/Microsoft.RecoveryServices/vaults/test"
+        )
+        self.scenario.infrastructure = []
+        self.scenario.settings = _Settings()
+        self.scenario._vm = Mock(return_value={"location": "centralus"})
+        network = (
+            self.scenario.source_rg
+            + "/providers/Microsoft.Network/virtualNetworks/source"
+        )
+        self.scenario._network = Mock(return_value=(network, "default"))
+        self.scenario._check_bootstrap_ownership = Mock()
+        self.scenario._network.return_value = ("/shared-network", "default")
+        with self.assertRaisesRegex(LisaException, "LISA-owned source network"):
+            self.scenario._provision()
+        self.scenario.arm.operation.assert_not_called()
+        self.scenario._network.return_value = (network, "default")
+        self.scenario.arm.get.side_effect = lambda resource, *args, **kwargs: (
+            {"properties": {"addressPrefix": "10.0.0.0/24"}}
+            if resource.endswith("/subnets/default")
+            else {}
+        )
+        self.scenario._provision()
+        calls = self.scenario.arm.operation.call_args_list
+        resources = [call.args[1] for call in calls]
+        self.assertIn(self.scenario.vault_id, resources)
+        self.assertEqual(3, sum("/natGateways/" in value for value in resources))
+        self.assertEqual(2, sum("/storageAccounts/" in value for value in resources))
+        self.assertEqual(
+            2, sum("/replicationNetworkMappings/" in value for value in resources)
+        )
+        self.assertEqual(
+            2,
+            sum(
+                "/replicationProtectionContainerMappings/" in value
+                for value in resources
+            ),
+        )
+        self.assertNotEqual(
+            self.scenario.settings.recovery_network_id,
+            self.scenario.settings.test_network_id,
+        )
+        self.assertTrue(self.scenario.item_id.startswith(self.scenario.vault_id))
+        self.assertEqual([self.scenario.item_id], self.scenario.item_ids)
+
+    def test_runtime_creation_rejects_existing_resource(self) -> None:
+        self.scenario.infrastructure = []
+        self.scenario.arm.get.return_value = {"id": "/existing"}
+        with self.assertRaisesRegex(LisaException, "Refusing to reuse"):
+            self.scenario._create("/existing", {}, "test")
+        self.scenario.arm.operation.assert_not_called()
+        self.assertEqual([], self.scenario.infrastructure)
+
+    def test_runtime_cleanup_removes_asr_dependencies_in_reverse_order(self) -> None:
+        self.scenario.vault_id = _VAULT
+        policy = _VAULT + "/replicationPolicies/policy"
+        fabric = _VAULT + "/replicationFabrics/primary"
+        mapping = _PRIMARY + "/replicationProtectionContainerMappings/forward"
+        self.scenario.infrastructure = [
+            ("/source-cache", "DELETE", ""),
+            (policy, "DELETE", ""),
+            (fabric, "POST", "/remove"),
+            (mapping, "POST", "/remove"),
+        ]
+        self.scenario.arm.get.return_value = {"id": "exists"}
+        _Scenario._delete_vault(self.scenario)
+        mutations = [
+            call.args[:2] for call in self.scenario.arm.operation.call_args_list
+        ]
+        self.assertEqual(
+            [
+                ("POST", mapping + "/remove"),
+                ("POST", fabric + "/remove"),
+                ("DELETE", policy),
+                ("DELETE", _VAULT),
+            ],
+            mutations,
+        )
+
+    def test_bootstrap_cleanup_rejects_unowned_group(self) -> None:
+        self.scenario.bootstrap_rg = "/bootstrap"
+        self.scenario.bootstrap_tag = "run"
+        self.scenario.arm.get.return_value = {"tags": {"lisa-isolated-run": "other"}}
+        with self.assertRaisesRegex(LisaException, "unowned bootstrap"):
+            _Scenario._delete_bootstrap(self.scenario)
+        self.scenario.arm.operation.assert_not_called()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
     def test_preflight_rejects_reused_or_user_supplied_environment(
@@ -948,7 +1056,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual(original_item, self.scenario.item_ids[0])
         self.assertTrue(self.scenario.item_id.startswith(_RECOVERY))
 
-    def test_cleanup_never_purges_or_deletes_shared_infrastructure(self) -> None:
+    def test_cleanup_disables_before_deleting_runtime_infrastructure(self) -> None:
         self.scenario.nodes = []
         self.scenario.protection_started = True
         self.scenario.recovery_rg_created = True
@@ -1123,18 +1231,19 @@ class Asr540ScenarioTestCase(TestCase):
             self.scenario.arm.operation.call_args.args[1],
         )
 
-    def test_full_flow_always_runs_cleanup(self) -> None:
+    def test_failed_flow_preserves_runtime_resources(self) -> None:
         self.scenario.source_id = "/source"
         self.scenario.source_rg = "/source-rg"
         self.scenario.recovery_rg = "/recovery-rg"
         self.scenario._phase = Mock(side_effect=lambda name, action: action())
         self.scenario._preflight = Mock()
+        self.scenario._provision = Mock()
         self.scenario._prepare_disk = Mock()
         self.scenario._enable = Mock(side_effect=LisaException("enable failed"))
         self.scenario._cleanup = Mock()
         with self.assertRaisesRegex(LisaException, "enable failed"):
             self.scenario.run()
-        self.scenario._cleanup.assert_called_once()
+        self.scenario._cleanup.assert_not_called()
         self.scenario.arm.session.close.assert_called_once()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
@@ -1150,6 +1259,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.recovery_rg = "/recovery-rg"
         self.scenario._phase = Mock(side_effect=lambda name, action: action())
         for name in (
+            "_provision",
             "_preflight",
             "_prepare_disk",
             "_enable",
@@ -1172,3 +1282,38 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual("/source-rg", self.scenario._switch.call_args_list[0].args[3])
         self.assertEqual("/source-vm", self.scenario._switch.call_args_list[1].args[0])
         self.scenario._cleanup.assert_called_once()
+
+
+class Asr540IsolatedPlatformTestCase(TestCase):
+    def test_storage_names_isolate_runs_without_changing_shared_defaults(self) -> None:
+        self.assertEqual(
+            "lisascentralus12345678",
+            get_storage_account_name("sub12345678", "centralus"),
+        )
+        first = get_storage_account_name("sub", "centralus", namespace="run-one")
+        self.assertEqual(
+            first, get_storage_account_name("sub", "centralus", namespace="run-one")
+        )
+        self.assertNotEqual(
+            first, get_storage_account_name("sub", "centralus", namespace="run-two")
+        )
+        self.assertLessEqual(len(first), 24)
+
+    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
+    def test_isolated_platform_creates_unique_bootstrap_group(
+        self, create: Mock, client: Mock
+    ) -> None:
+        platform = object.__new__(AzurePlatform)
+        runbook = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        platform.runbook = Mock()
+        platform.runbook.get_extended_runbook.return_value = runbook
+        platform.credential = Mock()
+        platform._log = Mock()
+        platform._initialize_credential = Mock()
+        platform._initialize()
+        self.assertTrue(runbook.shared_resource_group_name.startswith("lisa-isolated-"))
+        self.assertIn("lisa-isolated-run", runbook.resource_group_tags)
+        self.assertEqual(runbook.shared_resource_group_name, create.call_args.args[3])
