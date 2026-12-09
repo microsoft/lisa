@@ -802,6 +802,11 @@ class Asr540ScenarioTestCase(TestCase):
         ]
         self.scenario.arm.get.return_value = {"id": "exists"}
         _Scenario._delete_vault(self.scenario)
+        self.scenario.arm.operation.assert_any_call(
+            "POST",
+            mapping + "/remove",
+            {"properties": {"providerSpecificInput": {}}},
+        )
         mutations = [
             call.args[:2] for call in self.scenario.arm.operation.call_args_list
         ]

@@ -1313,7 +1313,12 @@ class _Scenario:
         for resource, method, suffix in reversed(self.infrastructure):
             if resource.startswith(self.vault_id + "/"):
                 if self.arm.get(resource, allow_missing=True):
-                    self.arm.operation(method, resource + suffix)
+                    body: Optional[Dict[str, Any]] = (
+                        {"properties": {"providerSpecificInput": {}}}
+                        if "/replicationProtectionContainerMappings/" in resource
+                        else None
+                    )
+                    self.arm.operation(method, resource + suffix, body)
         self.arm.operation("DELETE", self.vault_id, version=_VAULT_VERSION)
 
     def _delete_bootstrap(self) -> None:
