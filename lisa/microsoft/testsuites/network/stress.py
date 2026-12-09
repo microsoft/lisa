@@ -218,9 +218,20 @@ def _collect_iperf_log(node: RemoteNode, session: str, destination: Path) -> Non
         [node], lambda: node.working_path, "iperf3 diagnostic log location"
     )
     output = shlex.quote(str(working_path / f"{session}.log"))
-    node.log.info(f"Collecting last 16 KiB of iperf3 output from {output}")
-    result = _run_ssh_with_retry(node, f"tail -c 16384 -- {output}", timeout=60)
-    result.save_stdout_to_file(destination)
+    snapshot_path = working_path / f"{session}.log.snapshot"
+    snapshot = shlex.quote(str(snapshot_path))
+    node.log.info(f"Collecting complete iperf3 output from {output}")
+    # Copy a stable, readable snapshot without streaming the log over a command channel.
+    _run_ssh_with_retry(
+        node,
+        f"cp -- {output} {snapshot} && chmod a+r -- {snapshot}",
+        timeout=60,
+    )
+    _retry_ssh_operation(
+        [node],
+        lambda: node.shell.copy_back(snapshot_path, destination),
+        "complete iperf3 log download",
+    )
 
 
 def _collect_dmesg_log(node: RemoteNode, session: str, destination: Path) -> None:
@@ -257,8 +268,8 @@ class Stress(TestSuite):
         3. Reconnect and check both nodes' eth.0 devlink health reporters.
            Each reporter's recover count must equal its error count.
         4. Do VF connection test, retrying SSH interruptions for up to 10 minutes.
-        Save the last 16 KiB of iperf3 and dmesg logs from both nodes before tmux
-        cleanup, even on failure.
+        Save complete iperf3 logs and the last 16 KiB of dmesg logs from both
+        nodes before tmux cleanup, even on failure.
         """,
         priority=4,
         timeout=3 * 60 * 60,
@@ -354,15 +365,15 @@ class Stress(TestSuite):
                     node.log.error(f"Final devlink health check failed: {error}")
                     failures.append(f"{node.name}: {error}")
                 finally:
-                    for diagnostic, collect in [
-                        ("iperf3", _collect_iperf_log),
-                        ("dmesg", _collect_dmesg_log),
+                    for diagnostic, collect, filename in [
+                        ("iperf3", _collect_iperf_log, f"iperf3-{role}.log"),
+                        ("dmesg", _collect_dmesg_log, f"dmesg-{role}-tail.log"),
                     ]:
                         try:
                             collect(
                                 node,
                                 session,
-                                log_path / f"{diagnostic}-{role}-tail.log",
+                                log_path / filename,
                             )
                         except (LisaException, AssertionError, OSError) as error:
                             node.log.error(
