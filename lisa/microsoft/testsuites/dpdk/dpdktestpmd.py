@@ -475,6 +475,17 @@ class DpdkTestpmd(Tool):
         # black doesn't like to direct return VersionInfo comparison
         return bool(self.get_dpdk_version() >= "19.11.0")
 
+    def has_per_port_tx_ip_flag(self) -> bool:
+        if not self.has_dpdk_version():
+            fail(
+                self._error_message(
+                    "Test suite bug: dpdk version was not set prior "
+                    "to querying the version information."
+                )
+            )
+        # --tx-ip=[port:]src,dst was added in DPDK 26.11
+        return bool(self.get_dpdk_version() >= "26.11.0-rc0")
+
     def use_package_manager_install(self) -> bool:
         assert_that(hasattr(self, "_dpdk_source")).described_as(
             self._error_message(
@@ -1012,17 +1023,19 @@ cores=1-4
         self.tx_pps_data = self.get_data_from_testpmd_output(
             self._tx_pps_key, self._last_run_output
         )
+        # The last counter match is the final shutdown total: the only port's
+        # statistics, or the accumulated statistics for multiple ports.
         self.tx_packet_drops = self.get_data_from_testpmd_output(
-            self._tx_drop_key, self._last_run_output
+            self._tx_drop_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.rx_packet_drops = self.get_data_from_testpmd_output(
-            self._rx_drop_key, self._last_run_output
+            self._rx_drop_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.tx_total_packets = self.get_data_from_testpmd_output(
-            self._tx_total_key, self._last_run_output
+            self._tx_total_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.rx_total_packets = self.get_data_from_testpmd_output(
-            self._rx_total_key, self._last_run_output
+            self._rx_total_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         if self.has_dpdk_version() and self.get_dpdk_version() > "21.11.0":
             self.tx_bps_data = self.get_data_from_testpmd_output(

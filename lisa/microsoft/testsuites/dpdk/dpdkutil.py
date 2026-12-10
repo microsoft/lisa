@@ -681,6 +681,13 @@ def generate_max_port_run_info(
     sender: DpdkTestResources,
     receiver: DpdkTestResources,
 ) -> Tuple[Dict[DpdkTestResources, str], Dict[DpdkTestResources, List[int]]]:
+    if len(sender.test_nics) > 1 and not sender.testpmd.has_per_port_tx_ip_flag():
+        raise UnsupportedPackageVersionException(
+            sender.node.os,
+            "dpdk",
+            sender.testpmd.get_dpdk_version(),
+            "per-port --tx-ip=[port:]src,dst for multi-port txonly",
+        )
     commands: Dict[DpdkTestResources, str] = {}
     port_ids: Dict[DpdkTestResources, List[int]] = {}
     for kit, mode in [(sender, "txonly"), (receiver, "rxonly")]:

@@ -1151,6 +1151,9 @@ class Dpdk(TestSuite):
         variables: Dict[str, Any],
         result: TestResult,
     ) -> None:
+        # multi-port txonly needs per-port --tx-ip, added in DPDK 26.11
+        variables = {**variables}
+        variables.setdefault("dpdk_branch", "v26.11")
         try:
             verify_dpdk_send_receive(
                 environment,
