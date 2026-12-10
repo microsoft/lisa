@@ -97,11 +97,15 @@ class CpuOversubscription(TestSuite):
     # allows for normal run-to-run variation between baseline and test runs.
     STANDARD_PERFORMANCE_FLOOR = 0.9
     # Normal throughput (p50 bogo ops/s, 60s windows) measured on an unpacked
-    # AMD Gen 10 TIP node, Ubuntu 24.04, pipeline run 164823640. Keys are
+    # AMD Gen 10 TIP node, Ubuntu 24.04, pipeline runs 164823640 (DT2as,
+    # DT32ads) and 166768813 (DT4ads, DT8ads, DT8as). Keys are
     # lowercase sizes without the "Standard_" prefix. Sizes not listed only
     # collect data. Re-measure if the image, stress-ng version or window changes.
     BASELINE_OPS_PER_SEC: Dict[str, float] = {
         "dt2as_v7": 3288.0,
+        "dt4ads_v7": 7130.0,
+        "dt8ads_v7": 14048.0,
+        "dt8as_v7": 14128.0,
         "dt32ads_v7": 51853.0,
     }
     # e.g. Standard_DT4s_v7, DT8ads_v7
