@@ -96,6 +96,15 @@ class CpuOversubscription(TestSuite):
     # Standard sizes should see no degradation; this provisional tolerance
     # allows for normal run-to-run variation between baseline and test runs.
     STANDARD_PERFORMANCE_FLOOR = 0.9
+    # A full node slows every VM down. On an AMD Gen 10 TIP node packed to the
+    # DT team's table, with 3x D16as_v7 in place of the oversubscribed VMs, the
+    # standard VMs' median fell to 84% when those 3 went busy (runs 166849601
+    # and 166863616). Standard VMs at or above this ratio are slowed no more by
+    # oversubscribed neighbors than by standard ones. Re-measure for other node
+    # types or packing tables.
+    STANDARD_FULL_NODE_RATIO = 0.84
+    # Run-to-run variation allowed when comparing with STANDARD_FULL_NODE_RATIO.
+    STANDARD_FULL_NODE_TOLERANCE = 0.03
     # Normal throughput (p50 bogo ops/s, 60s windows) measured on an unpacked
     # AMD Gen 10 TIP node, Ubuntu 24.04, pipeline runs 164823640 (DT2as,
     # DT32ads), 166768813 (DT4ads, DT8ads, DT8as) and 166847237 (DT4as,
@@ -371,11 +380,13 @@ class CpuOversubscription(TestSuite):
         2. Scenario 2 (packed but quiet): oversubscribed VMs busy, standard VMs
            idle. For sizes with a measured baseline, the slowest window must
            reach at least 90% of it (full speed).
-        3. Scenario 1 (everyone busy): all VMs busy. Each standard VM's slowest
-           window must reach at least 90% of its phase 1 median (no
-           degradation). Each oversubscribed VM's slowest window must reach its
-           family's floor (50% for DT, 75% for Asv3) of its baseline, or of its
-           phase 2 median for sizes without a baseline.
+        3. Scenario 1 (everyone busy): all VMs busy. Oversubscribed VMs must
+           not slow standard VMs down more than standard neighbors do: each
+           standard VM's median must reach STANDARD_FULL_NODE_RATIO (84%,
+           measured on a full node of standard VMs only) of its phase 1
+           median, less a 3-point tolerance. Each oversubscribed VM's slowest
+           window must reach its family's floor (50% for DT, 75% for Asv3) of
+           its baseline, or of its phase 2 median for sizes without a baseline.
         Also fails if any VM logs new soft lockups, RCU stalls or call traces.
         """,
         priority=3,
@@ -447,20 +458,28 @@ class CpuOversubscription(TestSuite):
                     f"{self._get_vm_size(node)} reached {busy_ratio:.1%} of its "
                     f"{reference_name}, floor {floor:.0%}"
                 )
+        full_node_limit = (
+            self.STANDARD_FULL_NODE_RATIO - self.STANDARD_FULL_NODE_TOLERANCE
+        )
         for node in standard:
-            busy_ratio = (
-                all_busy[node.name].min_ops_per_sec
-                / standard_alone[node.name].p50_ops_per_sec
-            )
+            alone = standard_alone[node.name].p50_ops_per_sec
             self._report_ratio(
-                node, result, test_case_name, "scenario1_min_vs_alone", busy_ratio
+                node,
+                result,
+                test_case_name,
+                "scenario1_min_vs_alone",
+                all_busy[node.name].min_ops_per_sec / alone,
             )
-            if busy_ratio < self.STANDARD_PERFORMANCE_FLOOR:
+            median_ratio = all_busy[node.name].p50_ops_per_sec / alone
+            self._report_ratio(
+                node, result, test_case_name, "scenario1_p50_vs_alone", median_ratio
+            )
+            if median_ratio < full_node_limit:
                 failures[f"{node.name} scenario 1"] = (
-                    f"{self._get_vm_size(node)} reached {busy_ratio:.1%} of its "
-                    f"phase 1 speed (oversubscribed VMs idle) with all VMs busy, "
-                    f"expected no degradation "
-                    f"(>= {self.STANDARD_PERFORMANCE_FLOOR:.0%})"
+                    f"{self._get_vm_size(node)} median fell to {median_ratio:.1%} "
+                    f"of its phase 1 speed with all VMs busy; with only standard "
+                    f"neighbors it falls to {self.STANDARD_FULL_NODE_RATIO:.0%} "
+                    f"(limit {full_node_limit:.0%})"
                 )
 
         self._assert_no_new_kernel_errors(nodes, errors_before)
