@@ -1174,6 +1174,18 @@ class VmSpec(TestSuite):
 
         thread_count = node.tools[Lscpu].get_thread_count()
         try:
+            # Materialize all extents so random reads exercise the resource disk.
+            node.tools[Fio].launch(
+                name="resource_disk_prepare",
+                filename=fio_filename,
+                mode="write",
+                iodepth=64,
+                numjob=1,
+                block_size="1024K",
+                size_gb=size_mib,
+                time=0,
+                overwrite=True,
+            )
             measured_iops = _run_fio_iops(
                 node,
                 log,
