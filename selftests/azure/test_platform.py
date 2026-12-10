@@ -304,7 +304,7 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
             ):
                 scenario.prepare_artifacts()
 
-    def test_bugchecker_cse_failure_is_inconclusive(self) -> None:
+    def test_bugchecker_cse_timeout_is_propagated(self) -> None:
         scenario = self._create_scenario()
         scenario.urls = scenario.artifact_configuration.get_urls()
 
@@ -313,9 +313,7 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
             "_install_bugchecker",
             side_effect=LisaTimeoutException("extension timed out"),
         ):
-            with self.assertRaisesRegex(
-                SkippedException, "BugChecker could not be installed"
-            ):
+            with self.assertRaisesRegex(LisaTimeoutException, "extension timed out"):
                 scenario.install_bugchecker()
 
 

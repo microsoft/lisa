@@ -220,23 +220,15 @@ class WinREScenario:
         self.log.info(
             "WinRE artifact URLs are ready; beginning BugChecker installation."
         )
-        try:
-            _install_bugchecker(
-                self.arm,
-                self.group,
-                self.vm_name,
-                self.machine.location,
-                self.urls,
-                self.artifact_configuration.managed_identity_client_id,
-                self.log,
-            )
-        except SkippedException:
-            raise
-        except (AzureError, LisaException, OSError, RuntimeError, ValueError) as error:
-            raise SkippedException(
-                "Inconclusive: BugChecker could not be installed by the Custom "
-                "Script Extension."
-            ) from error
+        _install_bugchecker(
+            self.arm,
+            self.group,
+            self.vm_name,
+            self.machine.location,
+            self.urls,
+            self.artifact_configuration.managed_identity_client_id,
+            self.log,
+        )
         log_event(
             self.log,
             "bugchecker_installed",
