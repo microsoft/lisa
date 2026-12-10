@@ -71,13 +71,15 @@ VENDOR_ID_MICROSOFT = "1414"  # Microsoft Corporation
 VENDOR_ID_NVIDIA = "10de"  # NVIDIA Corporation
 VENDOR_ID_SAMSUNG = "144d"  # Samsung Electronics Co., Ltd
 
+DEVICE_ID_MANA = "00ba"  # Microsoft Azure Network Adapter VF
+
 DEVICE_ID_DICT: Dict[str, List[str]] = {
     constants.DEVICE_TYPE_SRIOV: [
         "1004",  # Mellanox Technologies MT27500/MT27520 Family [ConnectX-3/ConnectX-3 Pro Virtual Function] # noqa: E501
         "1016",  # Mellanox Technologies MT27710 Family [ConnectX-4 Lx Virtual Function]
         "1018",  # Mellanox Technologies MT27800 Family [ConnectX-5 Virtual Function]
         "101a",  # Mellanox Technologies MT28800 Family [ConnectX-5 Ex Virtual Function]
-        "00ba",  # Microsft Azure Network Adapter VF (MANA VF)
+        DEVICE_ID_MANA,
     ],
     constants.DEVICE_TYPE_INFINIBAND: [
         "1018",  # Mellanox Technologies MT27800 Family [ConnectX-5 Virtual Function]
@@ -116,7 +118,7 @@ VENDOR_ID_DICT: Dict[str, List[str]] = {
 }
 
 ACCELERATED_NETWORKING_DEVICE_MODULES: Dict[str, str] = {
-    f"{VENDOR_ID_MICROSOFT}:00ba": "mana",
+    f"{VENDOR_ID_MICROSOFT}:{DEVICE_ID_MANA}": "mana",
     f"{VENDOR_ID_MELLANOX}:1004": "mlx4_core",
     f"{VENDOR_ID_MELLANOX}:1016": "mlx5_core",
     f"{VENDOR_ID_MELLANOX}:1018": "mlx5_core",
@@ -420,16 +422,33 @@ class Lspci(Tool):
         ]
         return gpu_device_list
 
+    def get_devices_by_vendor_id(
+        self, vendor_id: str, force_run: bool = False
+    ) -> List[PciDevice]:
+        """Return all PCI devices matching the vendor ID, regardless of device ID."""
+        return [
+            device
+            for device in self.get_devices(force_run=force_run)
+            if device.vendor_id == vendor_id
+        ]
+
+    def is_mana_device_present(self) -> bool:
+        return bool(
+            self.get_devices_by_vendor_device_id(
+                VENDOR_ID_MICROSOFT, DEVICE_ID_MANA, force_run=True
+            )
+        )
+
     def get_devices_by_vendor_device_id(
         self,
         vendor_id: str,
         device_id: str,
         force_run: bool = False,
     ) -> List[PciDevice]:
-        full_list = self.get_devices(force_run=force_run)
+        full_list = self.get_devices_by_vendor_id(vendor_id, force_run=force_run)
         devices_list = []
         for device in full_list:
-            if device.device_id == device_id and device.vendor_id == vendor_id:
+            if device.device_id == device_id:
                 devices_list.append(device)
         return devices_list
 
