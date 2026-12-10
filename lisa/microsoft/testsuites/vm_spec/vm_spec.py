@@ -892,10 +892,10 @@ class VmSpec(TestSuite):
 
         # Discover all raw data disks attached by the platform
         data_disks = node.features[Disk].get_raw_data_disks()
-        if not data_disks:
-            raise SkippedException(
-                "No data disks found after provisioning - skipping IOPS check."
-            )
+        assert_that(data_disks).described_as(
+            f"VM size {vm_size}: provisioned data disks must be visible "
+            "for IOPS validation; inspect Azure disk attachments and guest discovery"
+        ).is_not_empty()
 
         log.info(
             f"VM size: {vm_size} - discovered {len(data_disks)} data disk(s): "
