@@ -292,6 +292,8 @@ class GpuTestSuite(TestSuite):
             "nvidia_modeset",
             "nvidia",
         )
+        # Failed GPU teardown or restoration can leave the node degraded.
+        node.mark_dirty()
         with self._gpu_services_stopped(node, log), ExitStack() as cleanup:
             loaded = [
                 m for m in modules if modprobe.is_module_loaded(m, force_run=True)
