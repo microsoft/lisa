@@ -34,7 +34,7 @@ from lisa.features.security_profile import (
 from lisa.node import Node
 from lisa.operating_system import BSD, Debian, Fedora, Posix, Windows
 from lisa.schema import DiskControllerType, DiskOptionSettings, DiskType
-from lisa.sut_orchestrator import AZURE, HYPERV
+from lisa.sut_orchestrator import AZURE, BAREMETAL, HYPERV
 from lisa.sut_orchestrator.azure.features import (
     AzureDiskOptionSettings,
     AzureFileShare,
@@ -438,7 +438,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskStandardHDDLRS()),
+        requirement=simple_requirement(
+            disk=DiskStandardHDDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_serial(self, log: Logger, node: Node) -> None:
         self._hot_add_disk_serial(
@@ -453,7 +456,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskStandardSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskStandardSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_serial_standard_ssd(self, log: Logger, node: Node) -> None:
         self._hot_add_disk_serial(
@@ -468,7 +474,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskPremiumSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskPremiumSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_serial_premium_ssd(self, log: Logger, node: Node) -> None:
         self._hot_add_disk_serial(
@@ -489,7 +498,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskStandardHDDLRS()),
+        requirement=simple_requirement(
+            disk=DiskStandardHDDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_parallel(self, log: Logger, node: Node) -> None:
         self._hot_add_disk_parallel(
@@ -504,7 +516,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskStandardSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskStandardSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_parallel_standard_ssd(
         self, log: Logger, node: Node
@@ -529,7 +544,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskStandardSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskStandardSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_serial_random_lun_standard_ssd(
         self, log: Logger, node: Node
@@ -558,7 +576,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskPremiumSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskPremiumSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_serial_random_lun_premium_ssd(
         self, log: Logger, node: Node
@@ -579,7 +600,10 @@ class Storage(TestSuite):
         """,
         priority=2,
         timeout=TIME_OUT,
-        requirement=simple_requirement(disk=DiskPremiumSSDLRS()),
+        requirement=simple_requirement(
+            disk=DiskPremiumSSDLRS(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_hot_add_disk_parallel_premium_ssd(self, log: Logger, node: Node) -> None:
         self._hot_add_disk_parallel(

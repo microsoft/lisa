@@ -10,6 +10,7 @@ from lisa import (
 )
 from lisa.features import NetworkInterface, StartStop
 from lisa.search_space import IntRange
+from lisa.sut_orchestrator import BAREMETAL
 
 from .common import (
     initialize_nic_info,
@@ -42,7 +43,8 @@ class Synthetic(TestSuite):
             network_interface=schema.NetworkInterfaceOptionSettings(
                 data_path=schema.NetworkDataPath.Synthetic,
                 nic_count=IntRange(min=2, choose_max_value=True),
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_provision_with_max_nics(
@@ -69,7 +71,8 @@ class Synthetic(TestSuite):
             network_interface=schema.NetworkInterfaceOptionSettings(
                 data_path=schema.NetworkDataPath.Synthetic,
                 nic_count=IntRange(min=2, choose_max_value=True),
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_provision_with_max_nics_reboot(
@@ -99,7 +102,8 @@ class Synthetic(TestSuite):
             network_interface=schema.NetworkInterfaceOptionSettings(
                 data_path=schema.NetworkDataPath.Synthetic,
                 nic_count=IntRange(min=2, choose_max_value=True),
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_provision_with_max_nics_reboot_from_platform(
@@ -130,7 +134,8 @@ class Synthetic(TestSuite):
             network_interface=schema.NetworkInterfaceOptionSettings(
                 data_path=schema.NetworkDataPath.Synthetic,
                 nic_count=IntRange(min=2, choose_max_value=True),
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_provision_with_max_nics_stop_start_from_platform(
@@ -164,6 +169,7 @@ class Synthetic(TestSuite):
                 data_path=schema.NetworkDataPath.Synthetic,
                 max_nic_count=IntRange(min=8),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_add_max_nics_one_time_after_provision(
@@ -201,6 +207,7 @@ class Synthetic(TestSuite):
                 data_path=schema.NetworkDataPath.Synthetic,
                 max_nic_count=IntRange(min=8),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_synthetic_add_max_nics_one_by_one_after_provision(

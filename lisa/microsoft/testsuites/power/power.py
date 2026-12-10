@@ -29,6 +29,7 @@ from lisa.features.availability import AvailabilityTypeNoRedundancy
 from lisa.node import Node
 from lisa.operating_system import Linux
 from lisa.search_space import IntRange
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.sut_orchestrator.azure.features import AzureExtension
 from lisa.testsuite import simple_requirement
 from lisa.tools import Date, Hwclock, StressNg
@@ -299,6 +300,7 @@ class Power(TestSuite):
                 AvailabilityTypeNoRedundancy(),
                 AzureExtension,
             ],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_hibernation_with_vm_extension(self, node: Node, log: Logger) -> None:

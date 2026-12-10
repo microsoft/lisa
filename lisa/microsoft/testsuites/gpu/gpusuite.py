@@ -29,6 +29,7 @@ from lisa.operating_system import (
     Ubuntu,
     Windows,
 )
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.sut_orchestrator.azure.features import ArchitectureSettings, AzureExtension
 from lisa.tools import (
     Dmesg,
@@ -188,6 +189,7 @@ class GpuTestSuite(TestSuite):
                 ArchitectureSettings(arch=schema.ArchitectureType.x64),
             ],
             unsupported_os=[AlmaLinux, Oracle, Suse],
+            unsupported_platform_type=[BAREMETAL],
         ),
         priority=2,
     )
@@ -223,6 +225,7 @@ class GpuTestSuite(TestSuite):
         requirement=simple_requirement(
             supported_features=[GpuEnabled()],
             unsupported_os=[AlmaLinux, Oracle, Suse],
+            unsupported_platform_type=[BAREMETAL],
         ),
         priority=2,
     )
@@ -262,6 +265,7 @@ class GpuTestSuite(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[GpuEnabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_gpu_rescind_validation(

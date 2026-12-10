@@ -284,6 +284,7 @@ class Sriov(TestSuite):
             min_count=2,
             min_core_count=64,
             network_interface=features.Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_single_vf_connection_max_cpu(
@@ -316,6 +317,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_max_vf_connection(self, environment: Environment) -> None:
@@ -347,6 +349,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_max_vf_connection_max_cpu(self, environment: Environment) -> None:
@@ -1049,6 +1052,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             network_interface=features.Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_disable_enable_pci(self, environment: Environment) -> None:
@@ -1075,6 +1079,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             network_interface=features.Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_disable_enable_on_guest(self, environment: Environment) -> None:
@@ -1107,6 +1112,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -1317,6 +1323,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -1426,6 +1433,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -1585,6 +1593,7 @@ class Sriov(TestSuite):
             min_nic_count=2,
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -1851,6 +1860,7 @@ class Sriov(TestSuite):
         requirement=simple_requirement(
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -2038,6 +2048,7 @@ class Sriov(TestSuite):
             min_count=2,
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -2175,6 +2186,7 @@ class Sriov(TestSuite):
             min_count=2,
             network_interface=features.Sriov(),
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -2407,6 +2419,7 @@ class Sriov(TestSuite):
             # debugfs is a Linux kernel filesystem, so there is nothing for
             # this case to inspect on any other OS.
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -2734,6 +2747,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 max_nic_count=search_space.IntRange(min=8),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_add_max_nics(
@@ -2781,6 +2795,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_provision_with_max_nics(self, environment: Environment) -> None:
@@ -2803,6 +2818,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_provision_with_max_nics_reboot(
@@ -2831,6 +2847,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_provision_with_max_nics_reboot_from_platform(
@@ -2860,6 +2877,7 @@ class Sriov(TestSuite):
                 data_path=schema.NetworkDataPath.Sriov,
                 nic_count=search_space.IntRange(min=2, choose_max_value=True),
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_provision_with_max_nics_stop_start_from_platform(
@@ -2944,6 +2962,7 @@ class Sriov(TestSuite):
             ),
             # BSD is unsupported since this is testing to patches to the linux kernel
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_ethtool_offload_setting(self, environment: Environment) -> None:
@@ -3102,6 +3121,7 @@ class Sriov(TestSuite):
             min_count=2,
             min_core_count=4,
             network_interface=features.Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_irqbalance(self, environment: Environment, log: Logger) -> None:
@@ -3213,7 +3233,8 @@ class Sriov(TestSuite):
                 node_count=2,
                 core_count=search_space.IntRange(min=8, max=16),
                 network_interface=features.Sriov(),
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_sriov_interrupts_change(self, environment: Environment) -> None:

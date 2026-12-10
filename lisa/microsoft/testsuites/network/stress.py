@@ -28,7 +28,7 @@ from lisa import (
 from lisa.features import StartStop
 from lisa.nic import NicInfo
 from lisa.search_space import IntRange
-from lisa.sut_orchestrator import AZURE
+from lisa.sut_orchestrator import AZURE, BAREMETAL
 from lisa.tools import Cat, Ip, Iperf3
 
 
@@ -176,6 +176,7 @@ class Stress(TestSuite):
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Sriov,
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_sriov_with_max_nics_reboot(self, environment: Environment) -> None:
@@ -204,6 +205,7 @@ class Stress(TestSuite):
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Sriov,
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_sriov_with_max_nics_reboot_from_platform(
@@ -234,7 +236,8 @@ class Stress(TestSuite):
             network_interface=schema.NetworkInterfaceOptionSettings(
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Sriov,
-            )
+            ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_sriov_with_max_nics_stop_start_from_platform(
@@ -283,6 +286,7 @@ class StressSynthetic(TestSuite):
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Synthetic,
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_synthetic_provision_with_max_nics_reboot(
@@ -318,6 +322,7 @@ class StressSynthetic(TestSuite):
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Synthetic,
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_synthetic_with_max_nics_reboot_from_platform(
@@ -354,6 +359,7 @@ class StressSynthetic(TestSuite):
                 nic_count=IntRange(min=2, choose_max_value=True),
                 data_path=schema.NetworkDataPath.Synthetic,
             ),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def stress_synthetic_with_max_nics_stop_start_from_platform(
