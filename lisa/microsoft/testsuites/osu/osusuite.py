@@ -15,6 +15,7 @@ from lisa import (
 )
 from lisa.features import Gpu, GpuEnabled, SerialConsole
 from lisa.operating_system import Debian, Posix, RPMDistro
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.tools import Chmod, Ls, Lscpu, Make, Tar, Wget
 from lisa.util import SkippedException, UnsupportedDistroException
 
@@ -54,6 +55,7 @@ class OSUTestSuite(TestSuite):
         maturity="preview",
         requirement=simple_requirement(
             supported_features=[GpuEnabled(), SerialConsole],
+            unsupported_platform_type=[BAREMETAL],
         ),
         priority=2,
     )

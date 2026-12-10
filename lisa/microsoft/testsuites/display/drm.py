@@ -17,7 +17,7 @@ from lisa import (
 from lisa.base_tools import Cat
 from lisa.features.security_profile import CvmDisabled
 from lisa.operating_system import BSD, Fedora, Suse, Ubuntu, Windows
-from lisa.sut_orchestrator import AZURE, READY
+from lisa.sut_orchestrator import AZURE, BAREMETAL, READY
 from lisa.tools import Dmesg, Echo, FileSystem, KernelConfig, Lsmod, Mount, Reboot, Sed
 from lisa.util import SkippedException, get_matched_str
 
@@ -47,6 +47,7 @@ class Drm(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[CvmDisabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_drm_driver(self, node: Node, log: Logger) -> None:
@@ -75,6 +76,7 @@ class Drm(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[CvmDisabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dri_node(self, node: Node, log: Logger) -> None:
@@ -98,6 +100,7 @@ class Drm(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[CvmDisabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_no_error_output(self, node: Node, log: Logger) -> None:
@@ -117,6 +120,7 @@ class Drm(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[CvmDisabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_connection_status(self, node: Node, log: Logger) -> None:
