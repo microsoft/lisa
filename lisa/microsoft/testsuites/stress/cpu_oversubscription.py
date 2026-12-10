@@ -107,21 +107,20 @@ class CpuOversubscription(TestSuite):
     STANDARD_FULL_NODE_TOLERANCE = 0.03
     # Normal throughput (p50 bogo ops/s, 60s windows) measured on an unpacked
     # AMD Gen 10 TIP node, Ubuntu 24.04, pipeline runs 164823640 (DT2as,
-    # DT32ads), 166768813 (DT4ads, DT8ads, DT8as) and 166847237 (DT4as,
-    # DT16as). Keys are
-    # lowercase sizes without the "Standard_" prefix. Sizes not listed only
-    # collect data. Re-measure if the image, stress-ng version or window changes.
+    # DT32ads), 166768813 (DT4ads, DT8as) and 166878424 (DT4as, DT8ads,
+    # DT16as). Keys are lowercase sizes without the "Standard_" prefix. Sizes
+    # not listed only collect data. Re-measure if the image, stress-ng version
+    # or window changes.
     BASELINE_OPS_PER_SEC: Dict[str, float] = {
         "dt2as_v7": 3288.0,
-        "dt4as_v7": 7142.0,
+        "dt4as_v7": 7046.0,
         "dt4ads_v7": 7130.0,
-        "dt8ads_v7": 14048.0,
+        "dt8ads_v7": 13957.0,
         "dt8as_v7": 14128.0,
-        "dt16as_v7": 25827.0,
+        "dt16as_v7": 26080.0,
         "dt32ads_v7": 51853.0,
     }
     # e.g. Standard_DT4s_v7, DT8ads_v7
-    _dt_size_pattern = re.compile(r"^(Standard_)?DT\d+[a-z]*_v7$", re.IGNORECASE)
     _dt_size_pattern = re.compile(r"^(Standard_)?DT\d+[a-z]*_v7$", re.IGNORECASE)
     # e.g. Standard_A4s_v3, A8ds_v3 (not legacy Av2 sizes)
     _a_series_size_pattern = re.compile(r"^(Standard_)?A\d+[a-z]*_v3$", re.IGNORECASE)
