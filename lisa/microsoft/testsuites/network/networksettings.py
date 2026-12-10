@@ -28,6 +28,7 @@ from lisa import (
 )
 from lisa.base_tools import Uname
 from lisa.operating_system import BSD, Debian, Redhat, Suse, Ubuntu, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.tools import Ethtool, Iperf3, KernelConfig, Ls, Modinfo, Nm, Zstd
 from lisa.util import parse_version
 
@@ -401,7 +402,10 @@ class NetworkSettings(TestSuite):
         """,
         priority=2,
         # BSD unsupported since hash is read only at run time.
-        requirement=simple_requirement(unsupported_os=[BSD, Windows]),
+        requirement=simple_requirement(
+            unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_device_rss_hash_key_change(self, node: Node, log: Logger) -> None:
         skip_if_no_synthetic_nics(node)
@@ -469,6 +473,7 @@ class NetworkSettings(TestSuite):
             4. Revert back the settings to original values.
         """,
         priority=2,
+        requirement=simple_requirement(unsupported_platform_type=[BAREMETAL]),
     )
     def verify_device_rx_hash_level_change(self, node: Node, log: Logger) -> None:
         skip_if_no_synthetic_nics(node)
@@ -529,6 +534,7 @@ class NetworkSettings(TestSuite):
         priority=2,
         requirement=simple_requirement(
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_device_msg_level_change(self, node: Node, log: Logger) -> None:
@@ -640,6 +646,7 @@ class NetworkSettings(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             min_core_count=4,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_device_statistics(self, environment: Environment, log: Logger) -> None:

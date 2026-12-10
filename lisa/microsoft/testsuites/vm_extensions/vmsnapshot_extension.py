@@ -124,6 +124,7 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
         requirement=simple_requirement(
             supported_features=[AzureExtension, CvmDisabled()],
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_exclude_disk_support_restore_point(

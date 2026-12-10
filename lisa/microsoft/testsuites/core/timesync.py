@@ -128,6 +128,7 @@ class TimeSync(TestSuite):
              instead of /dev/ptp0 or /dev/ptp1.
         """,
         priority=2,
+        requirement=simple_requirement(unsupported_platform_type=[BAREMETAL]),
     )
     def verify_timesync_ptp(self, node: Node) -> None:
         if is_cvm(node) and node.tools[Lscpu].get_cpu_type() == CpuType.Intel:

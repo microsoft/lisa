@@ -25,6 +25,7 @@ from lisa import (
 from lisa.environment import Environment, Node
 from lisa.features import Sriov, Synthetic
 from lisa.operating_system import BSD, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.testsuite import TestResult
 from lisa.tools import Sysctl
 from lisa.tools.iperf3 import (
@@ -56,6 +57,7 @@ class NetworkPerformace(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             network_interface=Synthetic(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def perf_tcp_latency_synthetic(self, result: TestResult) -> None:
@@ -69,6 +71,7 @@ class NetworkPerformace(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             network_interface=Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def perf_tcp_latency_sriov(self, result: TestResult) -> None:
@@ -144,6 +147,7 @@ class NetworkPerformace(TestSuite):
         requirement=simple_requirement(
             min_count=2,
             network_interface=Synthetic(),
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def perf_tcp_ntttcp_128_connections_synthetic(
