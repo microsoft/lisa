@@ -1,8 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-from contextlib import ExitStack
-from pathlib import Path
 from typing import Any, Dict, Optional, cast
 
 from azure.core.exceptions import AzureError
@@ -12,13 +10,14 @@ from azure.mgmt.resource.resources import ResourceManagementClient
 from lisa import Environment, Logger, Node
 from lisa.microsoft.testsuites.azure.winre_artifacts import (
     CORRECTED_REMEDIATION,
+    DEFAULT_ARTIFACT_CONFIGURATION,
     NON_CORRECTING_REMEDIATION,
-    download_artifacts,
-    stage_artifacts,
+    WinREArtifactConfiguration,
 )
 from lisa.microsoft.testsuites.azure.winre_context import log_event
 from lisa.microsoft.testsuites.azure.winre_scripts import remediation_script
 from lisa.microsoft.testsuites.azure.winre_vm import (
+    _attach_artifact_managed_identity,
     _in_recovery,
     _install_bugchecker,
     _prepare_bugchecker,
@@ -48,9 +47,13 @@ class WinREScenario:
         node: Node,
         environment: Environment,
         log: Logger,
+        artifact_configuration: WinREArtifactConfiguration = (
+            DEFAULT_ARTIFACT_CONFIGURATION
+        ),
     ) -> None:
         self.node = node
         self.log = log
+        self.artifact_configuration = artifact_configuration
         self.platform = cast(AzurePlatform, environment.platform)
         context = get_node_context(node)
         self.group = context.resource_group_name
@@ -61,15 +64,13 @@ class WinREScenario:
         self.compute = get_compute_client(self.platform).virtual_machines
         self.machine: Optional[VirtualMachine] = None
         self.arm: Optional[ResourceManagementClient] = None
-        self.artifacts: Dict[str, Path] = {}
         self.urls: Dict[str, str] = {}
-        self._stack = ExitStack()
 
     def __enter__(self) -> "WinREScenario":
         return self
 
     def __exit__(self, *args: Any) -> None:
-        self._stack.close()
+        pass
 
     def resolve_and_validate_target(self) -> None:
         log_event(
@@ -162,20 +163,34 @@ class WinREScenario:
         )
 
     def prepare_artifacts(self) -> None:
-        self.artifacts = self._stack.enter_context(
-            download_artifacts(self.platform.credential, self.log)
-        )
-        log_event(
-            self.log,
-            "artifacts_ready",
-            artifact_count=len(self.artifacts),
-        )
         self.node.mark_dirty()
         log_event(
             self.log,
             "environment_marked_dirty",
             resource_group=self.group,
             vm=self.vm_name,
+        )
+        try:
+            _attach_artifact_managed_identity(
+                self.compute,
+                self.group,
+                self.vm_name,
+                self.artifact_configuration.managed_identity_resource_id,
+                self.log,
+            )
+        except (AzureError, LisaException, ValueError) as error:
+            raise SkippedException(
+                "Inconclusive: the WinRE artifact managed identity could not be "
+                "attached to the VM."
+            ) from error
+        self.urls = self.artifact_configuration.get_urls()
+        log_event(
+            self.log,
+            "artifact_managed_identity_ready",
+            artifact_count=len(self.urls),
+            managed_identity_client_id=(
+                self.artifact_configuration.managed_identity_client_id
+            ),
         )
         self.arm = get_resource_management_client(
             self.platform.credential,
@@ -197,28 +212,14 @@ class WinREScenario:
             resource_group=self.group,
             vm=self.vm_name,
         )
-        try:
-            self.urls = self._stack.enter_context(
-                stage_artifacts(
-                    self.platform,
-                    self.group,
-                    self.machine.location,
-                    self.artifacts,
-                    self.log,
-                )
-            )
-        except SkippedException:
-            raise
-        except (AzureError, LisaException, OSError, RuntimeError, ValueError) as error:
-            raise SkippedException(
-                "Inconclusive: the WinRE artifacts could not be staged for the VM."
-            ) from error
         log_event(
             self.log,
-            "staged_artifact_urls_ready",
+            "artifact_urls_ready",
             artifact_count=len(self.urls),
         )
-        self.log.info("WinRE artifacts are staged; beginning BugChecker installation.")
+        self.log.info(
+            "WinRE artifact URLs are ready; beginning BugChecker installation."
+        )
         try:
             _install_bugchecker(
                 self.arm,
@@ -226,6 +227,7 @@ class WinREScenario:
                 self.vm_name,
                 self.machine.location,
                 self.urls,
+                self.artifact_configuration.managed_identity_client_id,
                 self.log,
             )
         except SkippedException:
@@ -282,6 +284,7 @@ class WinREScenario:
             remediation_script(
                 self.urls[NON_CORRECTING_REMEDIATION],
                 NON_CORRECTING_REMEDIATION,
+                self.artifact_configuration.managed_identity_client_id,
             ),
             NON_CORRECTING_REMEDIATION,
             self.log,
@@ -314,6 +317,7 @@ class WinREScenario:
             remediation_script(
                 self.urls[CORRECTED_REMEDIATION],
                 CORRECTED_REMEDIATION,
+                self.artifact_configuration.managed_identity_client_id,
             ),
             CORRECTED_REMEDIATION,
             self.log,

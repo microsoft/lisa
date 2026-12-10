@@ -163,16 +163,34 @@ def is_winre_location(location: str) -> bool:
     )
 
 
-def remediation_script(url: str, file_name: str) -> str:
+def remediation_script(
+    url: str,
+    file_name: str,
+    managed_identity_client_id: str,
+) -> str:
     encoded_url = base64.b64encode(url.encode("utf-8")).decode("ascii")
+    encoded_client_id = base64.b64encode(
+        managed_identity_client_id.encode("utf-8")
+    ).decode("ascii")
     destination = f"{_CUSTOM_REMEDIATION_PATH}\\{file_name}"
     return (
         f"$uri = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
         f"'{encoded_url}')); "
+        f"$clientId = [Text.Encoding]::UTF8.GetString("
+        f"[Convert]::FromBase64String('{encoded_client_id}')); "
+        "$resource = [uri]::EscapeDataString('https://storage.azure.com/'); "
+        "$encodedClientId = [uri]::EscapeDataString($clientId); "
+        "$tokenUri = 'http://169.254.169.254/metadata/identity/oauth2/token' + "
+        "'?api-version=2018-02-01&resource=' + $resource + "
+        "'&client_id=' + $encodedClientId; "
+        "$token = (Invoke-RestMethod -UseBasicParsing -Method GET "
+        "-Uri $tokenUri -Headers @{Metadata='true'} -ErrorAction Stop).access_token; "
+        "$headers = @{Authorization=('Bearer ' + $token); "
+        "'x-ms-version'='2023-11-03'}; "
         f"$directory = '{_CUSTOM_REMEDIATION_PATH}'; "
         "if (-not (Test-Path $directory)) { "
         "New-Item -ItemType Directory -Path $directory | Out-Null }; "
-        f"Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile '{destination}' "
-        "-ErrorAction Stop; "
+        f"Invoke-WebRequest -UseBasicParsing -Uri $uri -Headers $headers "
+        f"-OutFile '{destination}' -ErrorAction Stop; "
         f"Write-Output 'Downloaded {file_name}'"
     )

@@ -2,9 +2,8 @@
 # Licensed under the MIT license.
 
 import json
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,6 +20,7 @@ from azure.core.exceptions import (
 )
 from azure.mgmt.compute.models import (
     InstanceViewStatus,
+    ResourceIdentityType,
     VirtualMachineAgentInstanceView,
     VirtualMachineExtensionInstanceView,
     VirtualMachineInstanceView,
@@ -30,7 +30,6 @@ from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 from lisa import schema
 from lisa.environment import Environment
 from lisa.microsoft.testsuites.azure import (
-    winre,
     winre_artifacts,
     winre_context,
     winre_retry,
@@ -157,314 +156,159 @@ class AzureWindowsRecoveryTestCase(TestCase):
                 )
 
 
-class WindowsRecoveryArtifactPreparationTestCase(TestCase):
-    def test_prepared_artifacts_accepts_updated_content_and_cleans_up(self) -> None:
-        payload = b"fixture"
-        service = Mock()
-        reader = service.get_blob_client.return_value.download_blob.return_value
-        with TemporaryDirectory() as root, patch.object(
-            winre_artifacts, "ARTIFACT_BLOBS", ("test/sample",)
-        ), patch.object(
-            winre_artifacts,
-            "TemporaryDirectory",
-            side_effect=partial(TemporaryDirectory, dir=root),
-        ), patch.object(
-            winre_artifacts, "BlobServiceClient", return_value=nullcontext(service)
-        ):
-            reader.readall.return_value = payload
-            with winre_artifacts.prepared_artifacts(Mock()) as destination:
-                self.assertEqual(payload, (destination / "sample").read_bytes())
-            self.assertEqual([], list(Path(root).iterdir()))
-
-            reader.readall.return_value = b"changed"
-            with winre_artifacts.prepared_artifacts(Mock()) as destination:
-                self.assertEqual(b"changed", (destination / "sample").read_bytes())
-            self.assertEqual([], list(Path(root).iterdir()))
-
-    def test_suite_bridge_loads_downloaded_artifacts_and_translates_failures(
-        self,
-    ) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for name in winre_artifacts.REQUIRED_ARTIFACTS:
-                (root / name).write_bytes(name.encode())
-            with patch.object(
-                winre_artifacts, "prepared_artifacts", return_value=nullcontext(root)
-            ):
-                with winre_artifacts.download_artifacts(Mock(), Mock()) as artifacts:
-                    self.assertEqual(
-                        set(winre_artifacts.REQUIRED_ARTIFACTS), set(artifacts)
-                    )
-
-        with patch.object(
-            winre_artifacts, "prepared_artifacts", side_effect=RuntimeError("denied")
-        ):
-            with self.assertRaisesRegex(
-                SkippedException, "could not download the WinRE artifacts"
-            ):
-                with winre_artifacts.download_artifacts(Mock(), Mock()):
-                    pass
-
-    def test_artifact_failure_does_not_modify_the_candidate_vm(self) -> None:
-        node = Mock()
-        platform = SimpleNamespace(
-            subscription_id="test-subscription",
-            credential=Mock(),
-            cloud=Mock(),
-        )
-        environment = SimpleNamespace(platform=platform)
-        compute = Mock()
-        compute.get.return_value = SimpleNamespace(
-            id="/subscriptions/test/resourceGroups/test-rg/providers/"
-            "Microsoft.Compute/virtualMachines/test-vm",
-            location="westus3",
-            storage_profile=SimpleNamespace(image_reference=None),
-            hardware_profile=SimpleNamespace(vm_size="Standard_D4s_v5"),
-        )
-        case = winre.WindowsRecovery.__wrapped__.Runtime_WinRE_Support_Validation_Test
-        case = case.__wrapped__
-
-        with ExitStack() as patches:
-            patches.enter_context(
-                patch.object(
-                    winre_scenario,
-                    "get_node_context",
-                    return_value=SimpleNamespace(
-                        resource_group_name="test-rg", vm_name="test-vm"
-                    ),
-                )
-            )
-            patches.enter_context(
-                patch.object(
-                    winre_scenario,
-                    "get_compute_client",
-                    return_value=SimpleNamespace(virtual_machines=compute),
-                )
-            )
-            patches.enter_context(
-                patch.object(winre.WinREScenario, "resolve_and_validate_target")
-            )
-            patches.enter_context(
-                patch.object(winre.WinREScenario, "validate_winre_configuration")
-            )
-            patches.enter_context(
-                patch.object(
-                    winre.WinREScenario,
-                    "prepare_artifacts",
-                    side_effect=SkippedException("artifact source unavailable"),
-                )
-            )
-            prepare = patches.enter_context(
-                patch.object(winre.WinREScenario, "install_bugchecker")
-            )
-
-            with self.assertRaisesRegex(SkippedException, "artifact source"):
-                case(None, node, environment, Mock())
-
-        node.mark_dirty.assert_not_called()
-        prepare.assert_not_called()
-
-    def test_publishes_downloaded_blobs_in_the_suite_directory_layout(self) -> None:
-        service = Mock()
-
-        def blob_client(container: str, blob: str) -> Mock:
-            client = Mock()
-            client.download_blob.return_value.readall.return_value = (
-                f"{container}/{blob}".encode()
-            )
-            return client
-
-        service.get_blob_client.side_effect = blob_client
-        references = tuple(winre_artifacts.ARTIFACT_BLOBS)
-        with TemporaryDirectory() as tmp, patch.object(
-            winre_artifacts, "ARTIFACT_BLOBS", references
-        ):
-            destination = Path(tmp) / "artifacts"
-            winre_artifacts.prepare_artifact_files(service, destination)
-            artifacts = winre_artifacts.load_artifacts(str(destination), Mock())
-            for path in references:
-                self.assertEqual(artifacts[Path(path).name].read_bytes(), path.encode())
-
-            with self.assertRaises(FileExistsError):
-                winre_artifacts.prepare_artifact_files(service, destination)
-
-    def test_download_failure_does_not_publish_a_partial_directory(self) -> None:
-        service = Mock()
-        reader = service.get_blob_client.return_value.download_blob.return_value
-        reader.readall.side_effect = [b"good", OSError("download failed")]
-        with TemporaryDirectory() as tmp, patch.object(
-            winre_artifacts,
-            "ARTIFACT_BLOBS",
-            ("bugchecker/first", "remediations/second"),
-        ):
-            with self.assertRaisesRegex(OSError, "download failed"):
-                winre_artifacts.prepare_artifact_files(service, Path(tmp) / "out")
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-
-    def test_denied_blob_names_source_and_leaves_no_files(self) -> None:
-        service = Mock()
-        error = HttpResponseError(message="Denied")
-        error.status_code = 403
-        service.get_blob_client.return_value.download_blob.side_effect = error
-        with TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(
-                SkippedException,
-                r"bugchecker/BugChecker\.cat.*status=403",
-            ):
-                winre_artifacts.prepare_artifact_files(service, Path(tmp) / "out")
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-
-    def test_artifact_download_retries_transient_failure(self) -> None:
-        payload = b"verified"
-        service = Mock()
-        reader = service.get_blob_client.return_value.download_blob.return_value
-        reader.readall.side_effect = [
-            ServiceRequestError("temporarily unavailable"),
-            payload,
+class WindowsRecoveryManagedIdentityHelperTestCase(TestCase):
+    def test_attach_identity_preserves_existing_identities(self) -> None:
+        existing_identity_id = "/subscriptions/test/userAssignedIdentities/existing"
+        requested_identity_id = "/subscriptions/test/userAssignedIdentities/requested"
+        cases = [
+            (
+                "no existing identity",
+                None,
+                "UserAssigned",
+                {requested_identity_id},
+            ),
+            (
+                "system assigned identity",
+                SimpleNamespace(
+                    type=ResourceIdentityType.SYSTEM_ASSIGNED,
+                    user_assigned_identities=None,
+                ),
+                "SystemAssigned, UserAssigned",
+                {requested_identity_id},
+            ),
+            (
+                "user assigned identity",
+                SimpleNamespace(
+                    type=ResourceIdentityType.USER_ASSIGNED,
+                    user_assigned_identities={existing_identity_id: Mock()},
+                ),
+                "UserAssigned",
+                {existing_identity_id, requested_identity_id},
+            ),
+            (
+                "system and user assigned identities",
+                SimpleNamespace(
+                    type=ResourceIdentityType.SYSTEM_ASSIGNED_USER_ASSIGNED,
+                    user_assigned_identities={existing_identity_id: Mock()},
+                ),
+                "SystemAssigned, UserAssigned",
+                {existing_identity_id, requested_identity_id},
+            ),
         ]
-        with TemporaryDirectory() as tmp, patch.object(
-            winre_artifacts,
-            "ARTIFACT_BLOBS",
-            ("bugchecker/BugChecker.cat",),
-        ), patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
-            destination = Path(tmp) / "out"
-            winre_artifacts.prepare_artifact_files(service, destination, Mock())
 
-        self.assertEqual(2, reader.readall.call_count)
-        retry_sleep.assert_called_once_with(60)
-
-    def test_artifact_directory_publish_retries_windows_file_lock(self) -> None:
-        source = Mock(spec=Path)
-        destination = Path("artifacts")
-        source.rename.side_effect = [PermissionError("locked"), None]
-
-        with patch.object(winre_artifacts, "sleep_with_cancellation") as retry_sleep:
-            winre_artifacts.publish_artifact_directory(source, destination, Mock())
-
-        self.assertEqual(
-            [call(destination), call(destination)],
-            source.rename.call_args_list,
-        )
-        retry_sleep.assert_called_once_with(5)
-
-
-class WindowsRecoveryArtifactStagingTestCase(TestCase):
-    def _stage_artifacts(self, upload_error: Optional[Exception] = None) -> None:
-        platform = SimpleNamespace(
-            credential=Mock(),
-            subscription_id="test-subscription",
-            cloud=SimpleNamespace(
-                suffixes=SimpleNamespace(storage_endpoint="core.windows.net")
-            ),
-        )
-        service = Mock()
-        container = service.get_container_client.return_value
-        blob = container.get_blob_client.return_value
-        if upload_error:
-            blob.upload_blob.side_effect = upload_error
-
-        with TemporaryDirectory() as tmp:
-            artifact = Path(tmp) / "artifact.bin"
-            artifact.write_bytes(b"artifact")
-            with ExitStack() as patches:
-                patches.enter_context(
-                    patch.object(winre_artifacts, "check_or_create_storage_account")
+        for name, existing_identity, expected_type, expected_ids in cases:
+            with self.subTest(name=name):
+                compute = Mock()
+                compute.virtual_machines.get.return_value = SimpleNamespace(
+                    identity=existing_identity,
+                    etag="test-etag",
                 )
-                patches.enter_context(
-                    patch.object(
-                        winre_artifacts,
-                        "get_storage_credential",
-                        return_value={"account_key": "account-key"},
+                operation = compute.virtual_machines.begin_update.return_value
+
+                with patch.object(winre_vm, "wait_operation") as wait:
+                    winre_vm._attach_artifact_managed_identity(
+                        compute.virtual_machines,
+                        "test-rg",
+                        "test-vm",
+                        requested_identity_id,
+                        Mock(),
+                    )
+
+                update = compute.virtual_machines.begin_update.call_args.args[2]
+                identity = update["identity"]
+                self.assertEqual(expected_type, identity["type"])
+                self.assertEqual(
+                    expected_ids,
+                    set(identity["userAssignedIdentities"]),
+                )
+                self.assertTrue(
+                    all(
+                        value == {}
+                        for value in identity["userAssignedIdentities"].values()
                     )
                 )
-                patches.enter_context(
-                    patch.object(
-                        winre_artifacts, "BlobServiceClient", return_value=service
-                    )
+                self.assertEqual(
+                    {"if_match": "test-etag"},
+                    compute.virtual_machines.begin_update.call_args.kwargs,
                 )
-                patches.enter_context(
-                    patch.object(
-                        winre_artifacts, "generate_blob_sas", return_value="sas"
-                    )
-                )
-                delete_storage = patches.enter_context(
-                    patch.object(winre_artifacts, "delete_storage_account")
-                )
-
-                context = winre_artifacts.stage_artifacts(
-                    platform,
-                    "test-rg",
-                    "westus3",
-                    {"artifact.bin": artifact},
-                    Mock(),
-                )
-                if upload_error:
-                    with self.assertRaisesRegex(type(upload_error), str(upload_error)):
-                        with context:
-                            pass
-                else:
-                    with context as urls:
-                        self.assertIn("artifact.bin", urls)
-
-        service.close.assert_called_once_with()
-        delete_storage.assert_called_once()
-        self.assertEqual(
-            "test-rg", delete_storage.call_args.kwargs["resource_group_name"]
-        )
-
-    def test_staged_storage_is_deleted_after_success(self) -> None:
-        self._stage_artifacts()
-
-    def test_staged_storage_is_deleted_after_failure(self) -> None:
-        self._stage_artifacts(ValueError("upload failed"))
-
-    def test_staged_storage_cleanup_runs_when_account_setup_fails(self) -> None:
-        platform = SimpleNamespace(
-            credential=Mock(),
-            subscription_id="test-subscription",
-            cloud=SimpleNamespace(
-                suffixes=SimpleNamespace(storage_endpoint="core.windows.net")
-            ),
-        )
-
-        with patch.object(
-            winre_artifacts,
-            "check_or_create_storage_account",
-            side_effect=ValueError("create failed"),
-        ), patch.object(winre_artifacts, "delete_storage_account") as delete_storage:
-            context = winre_artifacts.stage_artifacts(
-                platform,
-                "test-rg",
-                "westus3",
-                {},
-                Mock(),
-            )
-            with self.assertRaisesRegex(ValueError, "create failed"):
-                with context:
-                    pass
-
-        delete_storage.assert_called_once()
+                wait.assert_called_once_with(operation)
 
 
-class WindowsRecoveryScenarioVerdictTestCase(TestCase):
-    def test_bugchecker_cse_failure_is_inconclusive(self) -> None:
+class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
+    def _create_scenario(self) -> winre_scenario.WinREScenario:
         scenario = object.__new__(winre_scenario.WinREScenario)
+        scenario.node = Mock()
+        scenario.log = Mock()
+        scenario.platform = Mock()
+        scenario.group = "test-rg"
+        scenario.vm_name = "test-vm"
         scenario.machine = SimpleNamespace(location="westus3")
         scenario.arm = Mock()
         scenario.compute = Mock()
-        scenario.group = "test-rg"
-        scenario.vm_name = "test-vm"
-        scenario.log = Mock()
-        scenario.platform = Mock()
-        scenario.artifacts = {}
         scenario.urls = {}
-        scenario._stack = ExitStack()
+        scenario.artifact_configuration = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION
+        return scenario
+
+    def test_configuration_builds_exact_clean_blob_urls(self) -> None:
+        configuration = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION
+
+        urls = configuration.get_urls()
+
+        self.assertEqual(set(winre_artifacts.REQUIRED_ARTIFACTS), set(urls))
+        self.assertEqual(
+            "https://runtimewinreartifacts.blob.core.windows.net/"
+            "bugchecker/BugChecker.ps1",
+            urls["BugChecker.ps1"],
+        )
+        self.assertEqual(
+            "https://runtimewinreartifacts.blob.core.windows.net/"
+            "remediations/CorrectedRemediation.exe",
+            urls["CorrectedRemediation.exe"],
+        )
+        self.assertTrue(all("?" not in url for url in urls.values()))
+
+    def test_prepare_artifacts_attaches_identity_to_vm(self) -> None:
+        scenario = self._create_scenario()
+        arm = Mock()
+
+        with patch.object(
+            winre_scenario, "_attach_artifact_managed_identity"
+        ) as attach_identity, patch.object(
+            winre_scenario,
+            "get_resource_management_client",
+            return_value=arm,
+        ):
+            scenario.prepare_artifacts()
+
+        scenario.node.mark_dirty.assert_called_once_with()
+        attach_identity.assert_called_once_with(
+            scenario.compute,
+            "test-rg",
+            "test-vm",
+            winre_artifacts.MANAGED_IDENTITY_RESOURCE_ID,
+            scenario.log,
+        )
+        self.assertIs(arm, scenario.arm)
+        self.assertEqual(set(winre_artifacts.REQUIRED_ARTIFACTS), set(scenario.urls))
+
+    def test_identity_attachment_failure_is_inconclusive(self) -> None:
+        scenario = self._create_scenario()
+
+        with patch.object(
+            winre_scenario,
+            "_attach_artifact_managed_identity",
+            side_effect=LisaException("assign failed"),
+        ):
+            with self.assertRaisesRegex(
+                SkippedException, "managed identity could not be attached"
+            ):
+                scenario.prepare_artifacts()
+
+    def test_bugchecker_cse_failure_is_inconclusive(self) -> None:
+        scenario = self._create_scenario()
+        scenario.urls = scenario.artifact_configuration.get_urls()
 
         with patch.object(winre_scenario, "_prepare_bugchecker"), patch.object(
-            winre_scenario,
-            "stage_artifacts",
-            return_value=nullcontext({"artifact": "https://example/artifact"}),
-        ), patch.object(
             winre_scenario,
             "_install_bugchecker",
             side_effect=LisaTimeoutException("extension timed out"),
@@ -473,8 +317,6 @@ class WindowsRecoveryScenarioVerdictTestCase(TestCase):
                 SkippedException, "BugChecker could not be installed"
             ):
                 scenario.install_bugchecker()
-
-        scenario._stack.close()
 
 
 class WindowsRecoveryEvidenceTestCase(TestCase):
@@ -1358,6 +1200,45 @@ class WindowsRecoveryPreparationTestCase(TestCase):
                     "prepare",
                     Mock(),
                 )
+
+    def test_bugchecker_cse_uses_managed_identity(self) -> None:
+        urls = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION.get_urls()
+
+        with patch.object(winre_vm, "_arm_deploy") as deploy:
+            winre_vm._install_bugchecker(
+                Mock(),
+                "test-rg",
+                "test-vm",
+                "westus3",
+                urls,
+                winre_artifacts.MANAGED_IDENTITY_CLIENT_ID,
+                Mock(),
+            )
+
+        protected_settings = deploy.call_args.args[4]["protectedSettings"]["value"]
+        self.assertEqual(
+            {"clientId": winre_artifacts.MANAGED_IDENTITY_CLIENT_ID},
+            protected_settings["managedIdentity"],
+        )
+        self.assertEqual(
+            [urls[name] for name in winre_artifacts.BUGCHECKER_FILES],
+            protected_settings["fileUris"],
+        )
+        self.assertTrue(all("?" not in url for url in protected_settings["fileUris"]))
+
+    def test_remediation_script_uses_managed_identity_oauth(self) -> None:
+        script = winre_scripts.remediation_script(
+            "https://runtimewinreartifacts.blob.core.windows.net/"
+            "remediations/CorrectedRemediation.exe",
+            "CorrectedRemediation.exe",
+            winre_artifacts.MANAGED_IDENTITY_CLIENT_ID,
+        )
+
+        self.assertIn("metadata/identity/oauth2/token", script)
+        self.assertIn("https://storage.azure.com/", script)
+        self.assertIn("x-ms-version", script)
+        self.assertIn("Authorization", script)
+        self.assertNotIn("sig=", script)
 
     def test_nested_azure_error_summary_includes_extension_failure(self) -> None:
         error = HttpResponseError(message="DeploymentFailed")

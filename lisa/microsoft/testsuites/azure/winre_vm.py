@@ -78,6 +78,64 @@ _STATE_POLL_INTERVAL = 15
 _RELIABLE_STATE_OBSERVATIONS = 6
 
 
+def _attach_artifact_managed_identity(
+    compute: Any,
+    group: str,
+    vm_name: str,
+    identity_resource_id: str,
+    log: Logger,
+) -> None:
+    vm = compute.get(group, vm_name)
+    current_identity = getattr(vm, "identity", None)
+
+    current_identity_type = getattr(current_identity, "type", "")
+    current_identity_type = (
+        getattr(current_identity_type, "value", current_identity_type) or ""
+    )
+    current_identity_types = {
+        identity_type.strip()
+        for identity_type in str(current_identity_type).split(",")
+        if identity_type.strip()
+    }
+
+    current_user_assigned = (
+        getattr(current_identity, "user_assigned_identities", None) or {}
+    )
+    identities: Dict[str, Any] = {
+        identity_id: {} for identity_id in current_user_assigned
+    }
+    if not any(
+        identity_id.casefold() == identity_resource_id.casefold()
+        for identity_id in identities
+    ):
+        identities[identity_resource_id] = {}
+
+    identity_type = "UserAssigned"
+    if "SystemAssigned" in current_identity_types:
+        identity_type = "SystemAssigned, UserAssigned"
+    update = {
+        "identity": {
+            "type": identity_type,
+            "userAssignedIdentities": identities,
+        }
+    }
+    update_arguments: Dict[str, Any] = {}
+    etag = getattr(vm, "etag", None)
+    if etag:
+        update_arguments["if_match"] = etag
+
+    operation = compute.begin_update(
+        group,
+        vm_name,
+        update,
+        **update_arguments,
+    )
+    wait_operation(operation)
+    log.debug(
+        f"Managed identity {identity_resource_id} attached to WinRE VM {vm_name}."
+    )
+
+
 def _arm_deploy(
     client: ResourceManagementClient,
     group: str,
@@ -991,6 +1049,7 @@ def _install_bugchecker(
     vm_name: str,
     location: str,
     urls: Dict[str, str],
+    managed_identity_client_id: str,
     log: Logger,
 ) -> None:
     log.info(
@@ -1026,6 +1085,7 @@ def _install_bugchecker(
     }
     protected_settings = {
         "fileUris": [urls[name] for name in _BUGCHECKER_FILES],
+        "managedIdentity": {"clientId": managed_identity_client_id},
         "commandToExecute": (
             "powershell.exe -ExecutionPolicy Bypass "
             '-File BugChecker.ps1 -DownloadFolder "%CD%"'
