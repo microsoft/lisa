@@ -491,9 +491,11 @@ class CpuOversubscription(TestSuite):
         description="""
         Covers the OK2GoLive requirement that busy neighbors on a packed node
         do not hurt I/O, for both standard and oversubscribed (DTv7/DTav7/Asv3)
-        VMs. The environment must contain at least one VM of each kind plus at
+        VMs. The environment must contain at least one standard VM plus at
         least one more VM to create load, all on the same packed node (for
         example a single-node TIP session); otherwise the test is skipped.
+        Without oversubscribed VMs only the standard VM is measured, which
+        gives the reference for a node packed with standard VMs only.
 
         The first standard VM and the first oversubscribed VM are measured. The
         second VM of each kind, if present, is its network peer. All other VMs
@@ -524,10 +526,19 @@ class CpuOversubscription(TestSuite):
         result: TestResult,
     ) -> None:
         nodes = list(environment.nodes.list())
-        oversubscribed, standard = self._split_by_oversubscription(nodes)
+        oversubscribed = [node for node in nodes if self._is_oversubscribed(node)]
+        standard = [node for node in nodes if not self._is_oversubscribed(node)]
+        if not standard:
+            raise SkippedException(
+                f"needs at least one standard VM to measure, got sizes "
+                f"{sorted({self._get_vm_size(node) for node in nodes})}. Deploy "
+                f"standard VMs, with or without oversubscribed VMs, onto a "
+                f"single packed node, e.g. a single-node TIP session."
+            )
         targets = [
             _IoTarget(node=group[0], peer=group[1] if len(group) > 1 else None)
             for group in (standard, oversubscribed)
+            if group
         ]
         measured_names = {target.node.name for target in targets} | {
             target.peer.name for target in targets if target.peer
