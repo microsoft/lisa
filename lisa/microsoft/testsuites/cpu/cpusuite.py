@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import random
-import time
-from typing import cast
+from typing import Dict, List, cast
 
 from assertpy import assert_that
 from microsoft.testsuites.cpu.common import (
     CPUState,
     check_runnable,
+    get_data_disk_mount_point,
     get_idle_cpus,
+    get_irq_affinity,
+    get_synthetic_nic_name,
+    is_workload_running,
+    restore_interrupts_assignment,
+    restore_irq_affinity,
     set_cpu_state_serial,
+    set_cpus_offline_best_effort,
     set_interrupts_assigned_cpu,
     verify_cpu_hot_plug,
 )
@@ -87,6 +93,8 @@ class CPUSuite(TestSuite):
         description="""
             This test will check cpu hotplug with storage workload.
             The cpu hotplug steps are same as `verify_cpu_hot_plug` test case.
+            fio runs on a data disk, so the workload doesn't slow down the
+            commands LISA runs from the OS disk during the hotplug.
             """,
         priority=4,
         requirement=simple_requirement(
@@ -101,7 +109,7 @@ class CPUSuite(TestSuite):
         # run fio process asynchronously on the node
         fio_data_size_in_gb = 1
         try:
-            image_folder_path = node.find_partition_with_freespace(fio_data_size_in_gb)
+            image_folder_path = get_data_disk_mount_point(node, fio_data_size_in_gb)
             # Each CPU takes ~10 seconds to toggle offline-online
             fio_run_time = 300 + (node.tools[Lscpu].get_thread_count() * 10)
             fio_process = node.tools[Fio].launch_async(
@@ -118,18 +126,12 @@ class CPUSuite(TestSuite):
                 time_based=True,
             )
 
-            # Added to find an optional runtime for fio_run_time
-            # Remove once test is stable
-            hot_plug_start_time = time.time()
-
             # verify cpu hotplug functionality
             verify_cpu_hot_plug(log, node)
 
-            log.debug(f"CPU Hotplug duration: {time.time() - hot_plug_start_time} s")
-
             # verify that the fio was running when hotplug was triggered
             assert_that(
-                fio_process.is_running(),
+                is_workload_running(log, node, fio_process, "fio"),
                 "Storage workload was not running during CPUhotplug",
             ).is_true()
         finally:
@@ -165,11 +167,11 @@ class CPUSuite(TestSuite):
 
             # verify that the iperf3 was running when hotplug was triggered
             assert_that(
-                client_iperf_process.is_running(),
+                is_workload_running(log, client, client_iperf_process, "iperf3"),
                 "Network workload was not running during CPU hotplug",
             ).is_true()
         finally:
-            # kill fio process
+            # kill iperf3 process
             server.tools[Kill].by_name("iperf3", ignore_not_exist=True)
             client.tools[Kill].by_name("iperf3", ignore_not_exist=True)
 
@@ -178,10 +180,13 @@ class CPUSuite(TestSuite):
             This test will check that the added channels to synthetic network
             adapter do not handle interrupts on offline cpu.
             Steps:
-            1. Get list of offline CPUs.
+            1. Take idle CPUs offline serially. On high vCPU count VMs stop early
+               when the kernel refuses an offline with ENOSPC because the
+               remaining online CPUs run out of interrupt vectors.
             2. Add channels to synthetic network adapter.
             3. Verify that the channels were added to synthetic network adapter.
             4. Verify that the added channels do not handle interrupts on offline cpu.
+            5. Restore CPUs, channel count, vmbus channel CPUs and irq affinity.
             """,
         priority=4,
         requirement=simple_requirement(
@@ -191,54 +196,62 @@ class CPUSuite(TestSuite):
     def verify_cpu_offline_channel_add(self, log: Logger, node: Node) -> None:
         # skip test if kernel doesn't support cpu hotplug
         check_runnable(node)
+        nic_name = get_synthetic_nic_name(node)
+        log.debug(f"synthetic network adapter under test: {nic_name}")
 
-        # set vmbus channels target cpu into 0 if kernel supports this feature.
-        set_interrupts_assigned_cpu(log, node)
-
-        # when kernel doesn't support above feature, we have to rely on current vm's
-        # cpu usage. then collect the cpu not in used exclude cpu0.
-        idle_cpus = get_idle_cpus(node)
-        log.debug(f"idle cpus: {idle_cpus}")
+        irq_affinity = get_irq_affinity(node)
 
         # save origin current channel
         origin_device_channel = (
-            node.tools[Ethtool].get_device_channels_info("eth0", True)
+            node.tools[Ethtool].get_device_channels_info(nic_name, True)
         ).current_channels
         log.debug(f"origin current channels count: {origin_device_channel}")
 
         max_device_channel = (
-            node.tools[Ethtool].get_device_channels_info("eth0", True)
+            node.tools[Ethtool].get_device_channels_info(nic_name, True)
         ).max_channels
         log.debug(f"max device channel count: {max_device_channel}")
 
-        # set channel count into 1 to get idle cpus
-        if len(idle_cpus) == 0:
-            node.tools[Ethtool].change_device_channels_info("eth0", 1)
+        vmbus_channel_cpus: Dict[str, str] = {}
+        idle_cpus: List[str] = []
+        try:
+            # set vmbus channels target cpu into 0 if kernel supports this feature.
+            vmbus_channel_cpus = set_interrupts_assigned_cpu(log, node)
+
+            # when kernel doesn't support above feature, we have to rely on current
+            # vm's cpu usage. then collect the cpu not in used exclude cpu0.
             idle_cpus = get_idle_cpus(node)
             log.debug(f"idle cpus: {idle_cpus}")
-        if len(idle_cpus) == 0:
-            raise SkippedException(
-                "all of the cpu are associated vmbus channels, "
-                "no idle cpu can be used to test hotplug."
-            )
 
-        # set idle cpu state offline and change channels
-        # current max channel will be cpu_count - len(idle_cpus)
-        # check channels of synthetic network adapter align with current setting channel
-        try:
-            # take idle cpu to offline
-            set_cpu_state_serial(log, node, idle_cpus, CPUState.OFFLINE)
+            # set channel count into 1 to get idle cpus
+            if len(idle_cpus) == 0:
+                node.tools[Ethtool].change_device_channels_info(nic_name, 1)
+                idle_cpus = get_idle_cpus(node)
+                log.debug(f"idle cpus: {idle_cpus}")
+            if len(idle_cpus) == 0:
+                raise SkippedException(
+                    "all of the cpu are associated vmbus channels, "
+                    "no idle cpu can be used to test hotplug."
+                )
+
+            # set idle cpu state offline and change channels
+            # current max channel will be cpu_count - len(offline_cpus)
+            # check synthetic network adapter channels align with current setting
+            offline_cpus = set_cpus_offline_best_effort(log, node, idle_cpus)
+            assert_that(offline_cpus).described_as(
+                "no idle cpu could be taken offline"
+            ).is_not_empty()
 
             # get vmbus channels of synthetic network adapter. the synthetic network
             # drivers have class id "f8615163-df3e-46c5-913f-f2d2f965ed0e"
             node.tools[Lsvmbus].get_device_channels(force_run=True)
             thread_count = node.tools[Lscpu].get_thread_count()
 
-            # current max channel count need minus count of idle cpus
-            max_channel_count = thread_count - len(idle_cpus)
+            # current max channel count need minus count of offline cpus
+            max_channel_count = thread_count - len(offline_cpus)
 
             first_current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             log.debug(
                 f"current channels count: {first_current_device_channel} "
@@ -256,14 +269,14 @@ class CPUSuite(TestSuite):
                     if first_channel_count != first_current_device_channel:
                         break
                     first_channel_count = random.randint(
-                        1, min(thread_count, 64, max_device_channel)
+                        1, min(max_channel_count, 64, max_device_channel)
                     )
                 log.debug(f"first final channel count: {first_channel_count}")
                 node.tools[Ethtool].change_device_channels_info(
-                    "eth0", first_channel_count
+                    nic_name, first_channel_count
                 )
                 first_current_device_channel = (
-                    node.tools[Ethtool].get_device_channels_info("eth0", True)
+                    node.tools[Ethtool].get_device_channels_info(nic_name, True)
                 ).current_channels
                 log.debug(
                     f"current channels count: {first_current_device_channel} "
@@ -282,10 +295,10 @@ class CPUSuite(TestSuite):
 
                 # verify that devices do not handle interrupts on offline cpu
                 for channel_vp in channel.channel_vp_map:
-                    assert_that(channel_vp.target_cpu).is_not_in(idle_cpus)
+                    assert_that(channel_vp.target_cpu).is_not_in(*offline_cpus)
 
-            # reset idle cpu to online
-            set_cpu_state_serial(log, node, idle_cpus, CPUState.ONLINE)
+            # reset offline cpu to online
+            set_cpu_state_serial(log, node, offline_cpus, CPUState.ONLINE)
 
             # reset max and current channel count into original ones
             # by reloading hv_netvsc driver if hv_netvsc can be reload
@@ -298,6 +311,9 @@ class CPUSuite(TestSuite):
                 node.tools[Modprobe].reload("hv_netvsc")
             else:
                 node.tools[Reboot].reboot()
+                # reboot resets interrupt placement, irq numbers may change too
+                irq_affinity = {}
+                vmbus_channel_cpus = {}
 
             # change the combined channels count after all cpus online
             second_channel_count = random.randint(
@@ -312,10 +328,10 @@ class CPUSuite(TestSuite):
                 )
             log.debug(f"second final channel count: {second_channel_count}")
             node.tools[Ethtool].change_device_channels_info(
-                "eth0", second_channel_count
+                nic_name, second_channel_count
             )
             second_current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             log.debug(
                 f"current channels count: {second_current_device_channel} "
@@ -335,9 +351,11 @@ class CPUSuite(TestSuite):
             set_cpu_state_serial(log, node, idle_cpus, CPUState.ONLINE)
             # restore channel count into origin value
             current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             if current_device_channel != origin_device_channel:
                 node.tools[Ethtool].change_device_channels_info(
-                    "eth0", origin_device_channel
+                    nic_name, origin_device_channel
                 )
+            restore_interrupts_assignment(vmbus_channel_cpus, node)
+            restore_irq_affinity(log, node, irq_affinity)

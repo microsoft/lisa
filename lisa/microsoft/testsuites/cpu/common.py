@@ -2,11 +2,44 @@
 # Licensed under the MIT license.
 from __future__ import annotations
 
-from typing import Dict, List
+import re
+from typing import Dict, List, Tuple
 
 from lisa import BadEnvironmentStateException, Logger, Node
-from lisa.tools import Cat, Dmesg, Echo, KernelConfig, Lscpu, Lsvmbus, Uname
-from lisa.util import SkippedException
+from lisa.features import Disk
+from lisa.tools import (
+    Cat,
+    Dmesg,
+    Echo,
+    KernelConfig,
+    Lsblk,
+    Lscpu,
+    Lsvmbus,
+    Mount,
+    Pgrep,
+    Pidof,
+    Uname,
+)
+from lisa.util import LisaException, SkippedException, create_timer
+from lisa.util.process import Process
+
+# /proc/irq/274/smp_affinity_list:0-1
+IRQ_AFFINITY_PATTERN = re.compile(
+    r"^/proc/irq/(?P<irq>\d+)/smp_affinity_list:(?P<affinity>[\d,-]+)", re.M
+)
+# errno returned when the remaining online cpus can't absorb the irq vectors
+# of the cpu being offlined, e.g. "CPU 371 has 192 vectors, 2 available."
+CPU_OFFLINE_NO_VECTOR_ERROR = "No space left on device"
+# the value of /sys/devices/system/cpu/cpuN/online on a line by itself. With a
+# pty, sudo and shell warnings are merged into stdout, so the whole output can't
+# be compared with the expected state.
+CPU_STATE_PATTERN = re.compile(r"^\s*([01])\s*$", re.M)
+# an offline or online request normally completes in well under a second. Keep
+# the limit tight, a cpu state change that stalls for minutes is what the test
+# has to catch, e.g. interrupts lost during the irq migration of an offline.
+CPU_STATE_CHANGE_TIMEOUT = 60
+CHANNEL_CPU_WRITE_BATCH_SIZE = 100
+CHANNEL_CPU_WRITE_FAILED = "failed to move vmbus channel: "
 
 
 class CPUState:
@@ -85,50 +118,141 @@ def set_cpu_state_serial(
 ) -> None:
     for target_cpu in idle_cpu:
         log.debug(f"setting cpu{target_cpu} to {state}.")
-        if state == CPUState.ONLINE:
-            set_state = set_cpu_state(node, target_cpu, True)
-        else:
-            set_state = set_cpu_state(node, target_cpu, False)
-        if not set_state:
+        actual_state = set_cpu_state(node, target_cpu, state)
+        if actual_state != state:
             raise BadEnvironmentStateException(
-                (
-                    f"Expected cpu{target_cpu} state: {state}."
-                    f"The test failed leaving cpu{target_cpu} in a bad state."
-                ),
+                f"expected cpu{target_cpu} state: {state}, "
+                f"actual state: {actual_state}.",
+                f"the test failed leaving cpu{target_cpu} in a bad state.",
             )
+
+
+def set_cpus_offline_best_effort(log: Logger, node: Node, cpus: List[str]) -> List[str]:
+    # stop at the first ENOSPC, every later cpu would be refused the same way.
+    offline_cpus: List[str] = []
+    for cpu in cpus:
+        log.debug(f"setting cpu{cpu} to {CPUState.OFFLINE}.")
+        # tee reports errno on every distro, the echo builtin of dash doesn't.
+        result = node.execute(
+            f"echo {CPUState.OFFLINE} | tee {get_cpu_state_file(cpu)}",
+            shell=True,
+            sudo=True,
+            timeout=CPU_STATE_CHANGE_TIMEOUT,
+        )
+        actual_state = get_cpu_state(node, cpu)
+        if actual_state == CPUState.OFFLINE:
+            offline_cpus.append(cpu)
+            continue
+
+        output = f"{result.stdout}{result.stderr}".strip()
+        if CPU_OFFLINE_NO_VECTOR_ERROR not in output:
+            raise LisaException(
+                f"failed to take cpu{cpu} offline, expected state: "
+                f"{CPUState.OFFLINE}, actual state: {actual_state}. Output: {output}"
+            )
+
+        kernel_messages = [
+            line
+            for line in node.tools[Dmesg].get_output(force_run=True).splitlines()
+            if "Cannot disable CPU" in line
+        ]
+        log.info(
+            f"cpu{cpu} can't be taken offline, the remaining online cpus don't "
+            f"have enough free interrupt vectors: {kernel_messages[-1:]}. "
+            f"Stop offlining with {len(offline_cpus)} of {len(cpus)} cpus offline."
+        )
+        break
+    return offline_cpus
+
+
+def get_irq_affinity(node: Node) -> Dict[str, str]:
+    result = node.execute(
+        "grep -H . /proc/irq/*/smp_affinity_list", shell=True, sudo=True
+    )
+    return {
+        match.group("irq"): match.group("affinity")
+        for match in IRQ_AFFINITY_PATTERN.finditer(result.stdout)
+    }
+
+
+def restore_irq_affinity(log: Logger, node: Node, irq_affinity: Dict[str, str]) -> None:
+    # the kernel rewrites the affinity of an unmanaged irq to the online cpus
+    # when all cpus in its mask go offline, and doesn't revert it on online.
+    if not irq_affinity:
+        return
+    current_affinity = get_irq_affinity(node)
+    changed = [
+        (irq, affinity)
+        for irq, affinity in irq_affinity.items()
+        if current_affinity.get(irq, affinity) != affinity
+    ]
+    if not changed:
+        return
+
+    log.debug(f"restoring smp_affinity_list of {len(changed)} irqs.")
+    batch_size = 100
+    for index in range(0, len(changed), batch_size):
+        command = "; ".join(
+            f"echo {affinity} > /proc/irq/{irq}/smp_affinity_list 2>/dev/null"
+            f" || echo {irq}"
+            for irq, affinity in changed[index : index + batch_size]
+        )
+        failed_irqs = node.execute(command, shell=True, sudo=True).stdout.split()
+        if failed_irqs:
+            log.debug(f"failed to restore smp_affinity_list of irqs: {failed_irqs}")
 
 
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:
     for target_cpu in idle_cpu:
-        set_offline = set_cpu_state(node, target_cpu, False)
-        log.debug(f"set cpu{target_cpu} from online to offline.")
-        exception_message = (
-            f"expected cpu{target_cpu} state: {CPUState.OFFLINE}(offline), "
-            f"actual state: {CPUState.ONLINE}(online)."
+        offline_state, online_state, output = toggle_cpu_offline_online(
+            node, target_cpu
         )
-        if not set_offline:
+        if online_state != CPUState.ONLINE:
             raise BadEnvironmentStateException(
-                exception_message,
+                f"expected cpu{target_cpu} state: {CPUState.ONLINE}(online), "
+                f"actual state: {online_state}. Output: {output}",
                 f"the test failed leaving cpu{target_cpu} in a bad state.",
             )
+        if offline_state != CPUState.OFFLINE:
+            raise LisaException(
+                f"failed to take cpu{target_cpu} offline, expected state: "
+                f"{CPUState.OFFLINE}(offline), actual state: {offline_state}. "
+                f"Output: {output}"
+            )
+        log.debug(f"set cpu{target_cpu} offline and back online.")
 
-        set_online = set_cpu_state(node, target_cpu, True)
-        log.debug(f"set cpu{target_cpu} from offline to online.")
-        exception_message = (
-            f"expected cpu{target_cpu} state: {CPUState.ONLINE}(online), "
-            f"actual state: {CPUState.OFFLINE}(offline)."
+
+def toggle_cpu_offline_online(node: Node, cpu: str) -> Tuple[str, str, str]:
+    # Take the cpu offline and back online in one remote command and read the
+    # state after each step. One ssh round trip per cpu instead of four keeps
+    # high vcpu count vms within the case timeout and opens fewer channels while
+    # a workload is running. It always tries to online the cpu, so a failed
+    # offline doesn't leave it offline. tee reports errno on every distro, the
+    # echo builtin of dash doesn't.
+    state_file = get_cpu_state_file(cpu)
+    result = node.execute(
+        f"echo {CPUState.OFFLINE} | tee {state_file} > /dev/null; cat {state_file}; "
+        f"echo {CPUState.ONLINE} | tee {state_file} > /dev/null; cat {state_file}",
+        shell=True,
+        sudo=True,
+        timeout=CPU_STATE_CHANGE_TIMEOUT * 2,
+    )
+    output = f"{result.stdout}\n{result.stderr}".strip()
+    states = CPU_STATE_PATTERN.findall(result.stdout)
+    if len(states) != 2:
+        raise LisaException(
+            f"failed to read the state of cpu{cpu} after the offline and online "
+            f"requests. Output: {output}"
         )
-        if not set_online:
-            raise BadEnvironmentStateException(
-                exception_message,
-                f"the test failed leaving cpu{target_cpu} in a bad state.",
-            )
+    return states[0], states[1], output
 
 
 def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
     check_runnable(node)
+    irq_affinity = get_irq_affinity(node)
     file_path_list: Dict[str, str] = {}
     restore_state = False
+    timer = create_timer()
     try:
         for iteration in range(1, run_times + 1):
             log.debug(f"start the {iteration} time(s) testing.")
@@ -149,9 +273,14 @@ def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
             # dict which stores original status is empty, nothing need to be restored.
             restore_interrupts_assignment(file_path_list, node)
             restore_state = True
+            log.info(
+                f"completed {iteration} of {run_times} cpu hotplug iteration(s) "
+                f"over {len(idle_cpu)} cpus, elapsed: {timer.elapsed_text(False)}"
+            )
     finally:
         if not restore_state:
             restore_interrupts_assignment(file_path_list, node)
+        restore_irq_affinity(log, node, irq_affinity)
 
 
 def get_cpu_state_file(cpu_id: str) -> str:
@@ -167,26 +296,116 @@ def assign_interrupts(
     node: Node,
     target_cpu: str = "0",
 ) -> None:
-    for path, _ in path_cpu.items():
-        node.tools[Echo].write_to_file(target_cpu, node.get_pure_path(path), sudo=True)
+    write_channel_cpus(node, {path: target_cpu for path in path_cpu})
 
 
 def restore_interrupts_assignment(
     path_cpu: Dict[str, str],
     node: Node,
 ) -> None:
-    if path_cpu:
-        for path, target_cpu in path_cpu.items():
-            node.tools[Echo].write_to_file(
-                target_cpu, node.get_pure_path(path), sudo=True
-            )
+    write_channel_cpus(node, path_cpu)
 
 
-def set_cpu_state(node: Node, cpu: str, online: bool = False) -> bool:
-    file_path = get_cpu_state_file(cpu)
-    state = CPUState.OFFLINE
-    if online:
-        state = CPUState.ONLINE
-    node.tools[Echo].write_to_file(state, node.get_pure_path(file_path), sudo=True)
-    result = node.tools[Cat].read(file_path, force_run=True, sudo=True)
-    return result == state
+def write_channel_cpus(node: Node, path_cpu: Dict[str, str]) -> None:
+    # Large vms have hundreds of vmbus channels. One remote command per batch
+    # instead of one per channel avoids opening hundreds of ssh sessions while a
+    # workload is running. As before, a channel the kernel refuses to move stays
+    # on its cpu, and get_idle_cpus excludes that cpu.
+    items = list(path_cpu.items())
+    failed_paths: List[str] = []
+    for index in range(0, len(items), CHANNEL_CPU_WRITE_BATCH_SIZE):
+        command = "; ".join(
+            f"echo {cpu} > {path} || echo {CHANNEL_CPU_WRITE_FAILED}{path}"
+            for path, cpu in items[index : index + CHANNEL_CPU_WRITE_BATCH_SIZE]
+        )
+        result = node.execute(
+            command, shell=True, sudo=True, timeout=CPU_STATE_CHANGE_TIMEOUT
+        )
+        failed_paths += [
+            line.strip()[len(CHANNEL_CPU_WRITE_FAILED) :]
+            for line in result.stdout.splitlines()
+            if line.strip().startswith(CHANNEL_CPU_WRITE_FAILED)
+        ]
+    if failed_paths:
+        node.log.debug(f"failed to move vmbus channels: {failed_paths}")
+
+
+def get_cpu_state(node: Node, cpu: str) -> str:
+    output = node.tools[Cat].read(get_cpu_state_file(cpu), force_run=True, sudo=True)
+    states = CPU_STATE_PATTERN.findall(output)
+    return states[-1] if states else output.strip()
+
+
+def set_cpu_state(node: Node, cpu: str, state: str) -> str:
+    node.tools[Echo].write_to_file(
+        state,
+        node.get_pure_path(get_cpu_state_file(cpu)),
+        sudo=True,
+        timeout=CPU_STATE_CHANGE_TIMEOUT,
+    )
+    return get_cpu_state(node, cpu)
+
+
+def get_synthetic_nic_name(node: Node) -> str:
+    # the channels under test belong to a synthetic network adapter (hv_netvsc).
+    # The interface name isn't always eth0, and on MANA Direct vms the MANA VF
+    # is the only nic, so there are no synthetic channels to test.
+    synthetic_nics = node.nics.get_synthetic_devices()
+    if not synthetic_nics:
+        raise SkippedException(
+            "no synthetic network adapter (hv_netvsc) on the node, the vmbus "
+            "network channels under test don't exist. "
+            f"NICs: {node.nics.get_nic_names()}"
+        )
+    default_nic = node.nics.default_nic
+    return default_nic if default_nic in synthetic_nics else synthetic_nics[0]
+
+
+def get_data_disk_mount_point(node: Node, size_in_gb: int) -> str:
+    # Run the storage workload on the data disk the case requests. On the OS
+    # disk it starves every command LISA runs, and the first non OS disk may be
+    # a local temp disk on some sizes, which makes the workload differ by size.
+    data_disks: List[str] = []
+    if node.features.is_supported(Disk):
+        try:
+            data_disks = node.features[Disk].get_raw_data_disks()
+        except NotImplementedError:
+            node.log.debug("the platform can't list the data disks of the node.")
+    if not data_disks:
+        return node.find_partition_with_freespace(size_in_gb, use_os_drive=False)
+
+    disks = node.tools[Lsblk].get_disks(force_run=True)
+    disk = next((x for x in disks if x.device_name == data_disks[0]), None)
+    if disk is None:
+        raise LisaException(
+            f"data disk {data_disks[0]} isn't listed by lsblk: "
+            f"{[x.device_name for x in disks]}"
+        )
+    # an earlier case on this environment may have mounted the data disk
+    mount_points = [disk.mountpoint] + [x.mountpoint for x in disk.partitions]
+    for mount_point in mount_points:
+        if mount_point:
+            return mount_point
+    mount_point = str(node.working_path / disk.name)
+    node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
+    return mount_point
+
+
+def is_workload_running(
+    log: Logger, node: Node, process: Process, process_name: str
+) -> bool:
+    if process.is_running():
+        return True
+    # When cpu hotplug stalls ssh past the spawn timeout, LISA closes the shared
+    # ssh connection to reconnect. That also closes the channel of a workload
+    # started in the background, so its process object reports it stopped while
+    # it keeps running on the node. Check the node before reporting it stopped.
+    pids = node.tools[Pidof].get_pids(process_name, sudo=True)
+    if not pids:
+        pids = [x.id for x in node.tools[Pgrep].get_processes(process_name)]
+    if pids:
+        log.info(
+            f"the ssh channel of {process_name} was closed, but {process_name} "
+            f"is still running on the node with pids: {pids}"
+        )
+    return bool(pids)

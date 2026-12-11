@@ -2,11 +2,12 @@
 # Licensed under the MIT license.
 
 import re
-from typing import List, Optional
+from typing import List, Optional, Pattern
 
 from semver import VersionInfo
 
 from lisa.executable import Tool
+from lisa.tools.journalctl import Journalctl
 from lisa.util import LisaException, filter_ansi_escape
 from lisa.util.process import ExecutableResult
 
@@ -40,6 +41,11 @@ class Dmesg(Tool):
     # [    0.862842][    T1] hv_vmbus: Vmbus version:4.0
     __vmbus_version_pattern = re.compile(
         r"\[\s+\d+.\d+\](?:\s*\[\s*T\d+\])?\s+hv_vmbus:.*Vmbus version:(?P<major>\d+).(?P<minor>\d+)"  # noqa: E501
+    )
+    # journalctl -k prints the syslog prefix instead of the dmesg timestamp
+    # Sep 20 01:22:59 node-0 kernel: hv_vmbus: Vmbus version:5.3
+    __journal_vmbus_version_pattern = re.compile(
+        r"kernel: hv_vmbus:.*Vmbus version:(?P<major>\d+)\.(?P<minor>\d+)"
     )
 
     @property
@@ -106,18 +112,40 @@ class Dmesg(Tool):
 
         # Remove the color code from stdout stream
         stdout = filter_ansi_escape(result.stdout)
-
-        raw_vmbus_version = re.finditer(self.__vmbus_version_pattern, stdout)
-        for vmbus_version in raw_vmbus_version:
-            matched_vmbus_version = self.__vmbus_version_pattern.match(
-                vmbus_version.group()
+        version = self._find_vmbus_version(stdout, self.__vmbus_version_pattern)
+        if version is None:
+            # The ring buffer is finite. When a driver floods it, the boot time
+            # message is overwritten, but the journal keeps the kernel messages
+            # of the current boot.
+            self._log.debug(
+                "no vmbus version in dmesg, searching the kernel journal of the "
+                "current boot."
             )
-            if matched_vmbus_version:
-                major = matched_vmbus_version.group("major")
-                minor = matched_vmbus_version.group("minor")
-                self._log.info(f"vmbus version is {major}.{minor}")
-                return VersionInfo(int(major), int(minor))
-        raise LisaException("No find matched vmbus version in dmesg")
+            version = self._find_vmbus_version(
+                self._get_kernel_journal(), self.__journal_vmbus_version_pattern
+            )
+        if version is None:
+            raise LisaException(
+                "No find matched vmbus version in dmesg or in the kernel journal "
+                "of the current boot"
+            )
+        self._log.info(f"vmbus version is {version.major}.{version.minor}")
+        return version
+
+    def _find_vmbus_version(
+        self, output: str, pattern: Pattern[str]
+    ) -> Optional[VersionInfo]:
+        matched = pattern.search(output)
+        if not matched:
+            return None
+        return VersionInfo(int(matched.group("major")), int(matched.group("minor")))
+
+    def _get_kernel_journal(self) -> str:
+        try:
+            return filter_ansi_escape(self.node.tools[Journalctl].logs_for_kernel())
+        except (AssertionError, LisaException) as e:
+            self._log.debug(f"failed to read the kernel journal: {e}")
+            return ""
 
     def _run(
         self,
