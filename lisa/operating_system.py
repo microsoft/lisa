@@ -806,6 +806,10 @@ class DebianRepositoryInfo(RepositoryInfo):
     metadata: str
 
 
+class _AptPackageRecoveryError(LisaException):
+    """APT package installation failed to recover from a download HTTP 404."""
+
+
 class Debian(Linux):
     # Get:5 http://azure.archive.ubuntu.com/ubuntu focal-updates/main amd64 Packages [1298 kB] # noqa: E501
     _debian_repository_info_pattern = re.compile(
@@ -848,6 +852,9 @@ class Debian(Linux):
     # N: Unable to locate package test
     _package_candidate_pattern = re.compile(
         r"([\w\W]*?)(Candidate: \(none\)|Unable to locate package.*)", re.M
+    )
+    _package_download_404_pattern = re.compile(
+        r"^E: Failed to fetch https?://\S+\.deb[ \t]+404\b", re.M
     )
     # E: The repository 'http://azure.archive.ubuntu.com/ubuntu impish-backports Release' does not have a Release file # noqa: E501
     # E: The repository 'http://azure.archive.ubuntu.com/ubuntu groovy Release' no longer has a Release file. # noqa: E501
@@ -1232,7 +1239,11 @@ class Debian(Linux):
     @retry_without_exceptions(
         tries=10,
         delay=5,
-        skipped_exceptions=[ReleaseEndOfLifeException, RepoNotExistException],
+        skipped_exceptions=[
+            ReleaseEndOfLifeException,
+            RepoNotExistException,
+            _AptPackageRecoveryError,
+        ],
     )
     def _install_packages(
         self,
@@ -1264,17 +1275,48 @@ class Debian(Linux):
             # after install package, need update the repo
             self._initialize_package_installation()
 
-        install_result = self._node.execute(
-            command, shell=True, sudo=True, timeout=timeout
+        install = partial(
+            self._node.execute, command, shell=True, sudo=True, timeout=timeout
         )
-        # get error lines.
-        install_result.assert_exit_code(
-            0,
+        install_result = install()
+        output = f"{install_result.stdout}\n{install_result.stderr}"
+        recover = (
+            install_result.exit_code == 100
+            and self._package_download_404_pattern.search(output) is not None
+        )
+        if recover:
+            self._log.debug(
+                "Package download returned HTTP 404. Refreshing APT indexes."
+            )
+            refresh = self._node.execute(
+                "LC_ALL=C apt-get -o APT::Update::Error-Mode=any update",
+                shell=True,
+                sudo=True,
+                timeout=1800,
+            )
+            refresh_output = f"{refresh.stdout}\n{refresh.stderr}"
+            # Older APT versions can return 0 after a partial refresh.
+            if (
+                refresh.exit_code != 0
+                or "W: Some index files failed to download." in refresh_output
+            ):
+                raise _AptPackageRecoveryError(
+                    "Failed to refresh APT indexes after a package download HTTP 404 "
+                    f"while installing {packages} (exit code {refresh.exit_code}).\n"
+                    f"{refresh_output}"
+                )
+            install_result = install()
+            output = f"{install_result.stdout}\n{install_result.stderr}"
+
+        message = (
             f"Failed to install {packages}, "
             f"please check the package name and repo are correct or not.\n"
-            + "\n".join(self.get_apt_error(install_result.stdout))
-            + "\n",
+            + "\n".join(self.get_apt_error(output))
+            + "\n"
         )
+        if recover and install_result.exit_code != 0:
+            raise _AptPackageRecoveryError(message)
+        install_result.assert_exit_code(0, message)
 
     def _uninstall_packages(
         self,
