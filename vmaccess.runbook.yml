@@ -1,0 +1,15 @@
+name: VMAccess Linux
+include:
+  - path: lisa/microsoft/runbook/azure.yml
+variable:
+  - name: subscription_id
+    value: ""
+  - name: marketplace_image
+    value: "canonical ubuntu-24_04-lts server-gen1 latest"
+  - name: test_case_name
+    value: ".*"
+testcase:
+  - criteria:
+      tags: VMAccessForLinux
+      name: $(test_case_name)
+      maturity: [stable, preview]
