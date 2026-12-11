@@ -475,6 +475,17 @@ class DpdkTestpmd(Tool):
         # black doesn't like to direct return VersionInfo comparison
         return bool(self.get_dpdk_version() >= "19.11.0")
 
+    def has_per_port_tx_ip_flag(self) -> bool:
+        if not self.has_dpdk_version():
+            fail(
+                self._error_message(
+                    "Test suite bug: dpdk version was not set prior "
+                    "to querying the version information."
+                )
+            )
+        # --tx-ip=[port:]src,dst was added in DPDK 26.11
+        return bool(self.get_dpdk_version() >= "26.11.0-rc0")
+
     def use_package_manager_install(self) -> bool:
         assert_that(hasattr(self, "_dpdk_source")).described_as(
             self._error_message(
@@ -498,7 +509,7 @@ class DpdkTestpmd(Tool):
         # the format is --vdev=(bus_address),mac=...,mac=...
         # as opposed to the multiple --vdev arguments
         # for non-vport setups.
-        if pmd == Pmd.MANA:
+        if pmd == Pmd.MANA or (self.is_mana and pmd == Pmd.NETVSC and len(nics) > 1):
             # nics which share a bus address (i.e. MANA vports) have to be
             # declared as one vdev with every mac listed on it.
             bus_to_mac: Dict[str, List[str]] = {}
@@ -507,6 +518,9 @@ class DpdkTestpmd(Tool):
             for bus, macs in bus_to_mac.items():
                 mac_fmt = [f"mac={m}" for m in macs]
                 nic_include_infos += [f"--vdev={bus}," + ",".join(mac_fmt)]
+            if pmd == Pmd.NETVSC:
+                include_flag = self._get_testpmd_include_flag()
+                nic_include_infos += [f"{include_flag} {nic.dev_uuid}" for nic in nics]
         else:
             for node_nic in nics:
                 nic_include_infos.append(
@@ -532,14 +546,7 @@ class DpdkTestpmd(Tool):
         # there is 1 shared bus address (MANA)
         # NOTE: I keep running into weird special cases of this.
         # 21.11 on ubuntu has -a even though 20.11+ shouldn't...
-        help_output = self.node.execute(
-            f"{self.command} --help", no_debug_log=True, no_info_log=True
-        )
-        allow_flag = "-a, --allow" in (help_output.stderr + help_output.stdout)
-        if allow_flag:
-            include_flag = "-a"
-        else:
-            include_flag = "-w"
+        include_flag = self._get_testpmd_include_flag()
 
         if self.is_mana:
             # MANA vports share one bus address, so the vmbus device uuid
@@ -579,6 +586,14 @@ class DpdkTestpmd(Tool):
             pmd_name = "net_vdev_netvsc"
             pmd_flags = f"iface={node_nic.name},force=1"
         return f'--vdev="{pmd_name}{vdev_id},{pmd_flags}" ' + include_flag
+
+    def _get_testpmd_include_flag(self) -> str:
+        help_output = self.node.execute(
+            f"{self.command} --help", no_debug_log=True, no_info_log=True
+        )
+        return (
+            "-a" if "-a, --allow" in help_output.stderr + help_output.stdout else "-w"
+        )
 
     def generate_testpmd_command(
         self,
@@ -802,6 +817,56 @@ cores=1-4
         self.populate_performance_data()
         return result.stdout
 
+    def check_port_traffic(self, port_ids: List[int], direction: str) -> None:
+        port_packets: Dict[int, int] = {}
+        for match in re.finditer(
+            r"Forward statistics for port\s+(\d+)\s+-+\s*"
+            r"(.*?)(?=-{2,}\s*(?:Forward statistics|Accumulated)|\Z)",
+            self._last_run_output,
+            re.DOTALL,
+        ):
+            packets = re.search(rf"{direction}-packets:\s+(\d+)", match[2])
+            if packets:
+                port_packets[int(match[1])] = int(packets[1])
+        assert_that(set(port_packets)).described_as(
+            f"Expected {direction} statistics for every selected DPDK port."
+        ).is_equal_to(set(port_ids))
+        for port_id, packet_count in port_packets.items():
+            assert_that(packet_count).described_as(
+                f"DPDK port {port_id} must have {direction} traffic."
+            ).is_greater_than(0)
+
+    def get_port_throughput(
+        self, port_ids: List[int], direction: str
+    ) -> Dict[int, Tuple[int, int]]:
+        rate_prefix = direction.capitalize()
+        samples: Dict[int, Tuple[List[int], List[int]]] = {
+            port_id: ([], []) for port_id in port_ids
+        }
+        for match in re.finditer(
+            r"NIC statistics for port\s+(\d+)\s*#+(.*?)#{20,}",
+            self._last_run_output,
+            re.DOTALL,
+        ):
+            port_id = int(match[1])
+            rates = re.search(
+                rf"{rate_prefix}-pps:\s+(\d+)\s+{rate_prefix}-bps:\s+(\d+)",
+                match[2],
+            )
+            if port_id in samples and rates:
+                samples[port_id][0].append(int(rates[1]))
+                samples[port_id][1].append(int(rates[2]))
+        throughput: Dict[int, Tuple[int, int]] = {}
+        for port_id, (pps, bps) in samples.items():
+            assert_that(pps).described_as(
+                f"Expected {direction} rate samples for DPDK port {port_id}."
+            ).is_not_empty()
+            throughput[port_id] = (
+                _mean(_discard_first_and_last_sample(_discard_first_zeroes(pps))),
+                _mean(_discard_first_and_last_sample(_discard_first_zeroes(bps))),
+            )
+        return throughput
+
     def check_testpmd_is_running(
         self, tries: int = 10, want_dead: bool = False
     ) -> bool:
@@ -958,17 +1023,19 @@ cores=1-4
         self.tx_pps_data = self.get_data_from_testpmd_output(
             self._tx_pps_key, self._last_run_output
         )
+        # The last counter match is the final shutdown total: the only port's
+        # statistics, or the accumulated statistics for multiple ports.
         self.tx_packet_drops = self.get_data_from_testpmd_output(
-            self._tx_drop_key, self._last_run_output
+            self._tx_drop_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.rx_packet_drops = self.get_data_from_testpmd_output(
-            self._rx_drop_key, self._last_run_output
+            self._rx_drop_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.tx_total_packets = self.get_data_from_testpmd_output(
-            self._tx_total_key, self._last_run_output
+            self._tx_total_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         self.rx_total_packets = self.get_data_from_testpmd_output(
-            self._rx_total_key, self._last_run_output
+            self._rx_total_key, self._last_run_output, discard_first_and_last=False
         )[-1]
         if self.has_dpdk_version() and self.get_dpdk_version() > "21.11.0":
             self.tx_bps_data = self.get_data_from_testpmd_output(
