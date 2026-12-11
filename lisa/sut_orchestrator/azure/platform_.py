@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import uuid
 from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
@@ -327,6 +328,7 @@ class AzurePlatformSchema:
     _cloud: InitVar[Cloud] = None
 
     shared_resource_group_name: str = AZURE_SHARED_RG_NAME
+    isolated_shared_resources: bool = False
     resource_group_name: str = field(default="")
     # specify shared resource group location
     shared_resource_group_location: str = field(default=RESOURCE_GROUP_LOCATION)
@@ -1297,6 +1299,13 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
+        if azure_runbook.isolated_shared_resources:
+            isolation_id = uuid.uuid4().hex
+            azure_runbook.shared_resource_group_name = f"lisa-isolated-{isolation_id}"
+            azure_runbook.resource_group_tags = {
+                **(azure_runbook.resource_group_tags or {}),
+                "lisa-isolated-run": isolation_id,
+            }
         check_or_create_resource_group(
             self.credential,
             self.subscription_id,
@@ -1668,7 +1677,14 @@ class AzurePlatform(Platform):
 
         arm_parameters.nodes = nodes_parameters
         arm_parameters.vhd_storage_name = get_storage_account_name(
-            self.subscription_id, arm_parameters.location, "t"
+            self.subscription_id,
+            arm_parameters.location,
+            "t",
+            namespace=(
+                self._azure_runbook.shared_resource_group_name
+                if self._azure_runbook.isolated_shared_resources
+                else ""
+            ),
         )
 
         # In Azure, each VM should have only one nic in one subnet. So calculate
@@ -2081,7 +2097,15 @@ class AzurePlatform(Platform):
         _attempt: int = 1,
     ) -> None:
         resource_group_name = deployment_parameters[AZURE_RG_NAME_KEY]
-        storage_account_name = get_storage_account_name(self.subscription_id, location)
+        storage_account_name = get_storage_account_name(
+            self.subscription_id,
+            location,
+            namespace=(
+                self._azure_runbook.shared_resource_group_name
+                if self._azure_runbook.isolated_shared_resources
+                else ""
+            ),
+        )
         check_or_create_storage_account(
             self.credential,
             self.subscription_id,

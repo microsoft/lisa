@@ -12,6 +12,7 @@ Run LISA
    Test specifications <test_spec>
    Run tests on different platforms <platform>
    Run tests on a Hyper-V host <hyperv>
+   Run an Azure Site Recovery 540 pilot <asr_540>
    Use runbook <runbook>
    Use command line <command_line>
    PR validation selection <pr_validation>

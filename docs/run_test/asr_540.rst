@@ -1,0 +1,130 @@
+Azure Site Recovery 540 pilot
+=============================
+
+``Asr540.verify_asr_540`` provisions its infrastructure and runs one complete
+Azure-to-Azure replication lifecycle on a newly deployed Ubuntu 22.04 VM.
+It is an opt-in preview test, not an enabled AzCertify gate. The initial pilot
+supports managed SCSI disks in one subscription and uses public Azure APIs,
+without internal GQL binaries or CloudTest.
+
+Runtime architecture
+--------------------
+
+Only the subscription, authorized controller identity, candidate image, and
+source/recovery regions are inputs. Do not prepare or supply a shared vault,
+cache accounts, mappings, resource groups, or networks.
+
+* LISA deploys the disposable source VM, managed disks, NIC, NSG, and source
+  VNet/subnet in a generated source resource group.
+* ``isolated_shared_resources: true`` gives this platform instance a unique
+  bootstrap resource group and namespaced storage accounts. This avoids
+  reusing LISA's normal subscription/region-shared storage, including when
+  candidate VHD artifacts need staging. Normal Azure platform behavior remains
+  unchanged when this option is false.
+* The testcase creates a tagged recovery resource group, Recovery Services
+  vault, A2A policy, regional fabrics and protection containers, and protection
+  container/network mappings in both directions.
+* It creates a cache account in each region and distinct recovery and isolated
+  test-failover VNets/subnets. It provisions Standard NAT gateways and egress
+  public IPs for all three guest networks. The source NAT is attached only to
+  the newly deployed source VM's own subnet.
+* Agent auto-update is disabled in the mappings. No Automation Account,
+  pre-existing VM, jump VM, private-IP controller route, peering, or shared
+  recovery network is used.
+
+LISA runs on the controller, not inside the guest. Guest commands use Azure
+**Run Command** through the Azure VM Agent after deployment, failover and
+failback; controller-side Node wrappers carry ARM identity without opening SSH
+connections. Provisioning an admin SSH key does not make SSH a test dependency.
+Fresh wrappers refer to VMs returned by ASR, not additional deployments.
+Failback must return the original source VM ARM resource ID.
+
+Flow and integrity checks
+-------------------------
+
+The sequence is runtime provisioning, preflight, scratch-data preparation,
+enable replication, source reboot, test failover/cleanup, failover/commit,
+reprotect to primary, recovery-side data write, failback/commit, reprotect to
+recovery, and graceful disable/infrastructure cleanup.
+
+The test formats only a new blank 4-GiB scratch managed disk. It mounts by UUID,
+writes randomized data, and checks SHA-256 after reboot and recovery. A second
+payload written in the recovery region proves reverse replication after
+failback. Recovery points must be newer than the writes. The original guest
+kernel must remain unchanged; the testcase does not update kernels or patch
+agent packages. These checks do not provide continuous churn, agent-upgrade,
+or internal DI-service parity.
+
+Inputs and permissions
+-----------------------
+
+Use an isolated test subscription or appropriately scoped identity with quota
+in both regions. Required resource providers must be registered. The identity
+must be authorized to create/delete resource groups, VMs, managed disks, NICs,
+VNets/subnets, NSGs, NAT gateways, public IPs, storage accounts, Recovery Services
+vaults and ASR configuration; invoke VM Run Command and restart; and execute
+ASR replication, failover, commit, switch-protection and disable operations.
+The controller's local credentials and input image are prerequisites, not
+reusable test infrastructure.
+
+Use an immutable Ubuntu 22.04 image whose stock kernel is supported by the
+Mobility Service version actually installed by ASR. ``latest`` can contain a
+kernel newer than that agent supports. The image must retain a working Azure
+VM Agent, enabled extensions and Azure service outbound connectivity. The test
+creates network egress but cannot repair an image with a broken guest agent.
+
+Start with ``lisa/microsoft/runbook/asr_540.yml``. Supply the subscription,
+provisioning private-key path, source ``location``, candidate
+``marketplace_image`` or ``vhd``, and ``asr_recovery_location``. Clear
+``marketplace_image`` for a VHD. Do not commit credentials or SAS URLs.
+
+.. code-block:: text
+
+   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> asr_540_enabled:true
+
+``asr_540_enabled=true`` is required. ``asr_recovery_location`` defaults to
+``westus2`` and must differ from the actual source region.
+``asr_operation_timeout`` defaults to 7,200 seconds and accepts 60-7,200 seconds.
+The testcase budget is 24 hours; hosted job budgets and permissions need
+separate validation. Keep ``is_case_visible: true`` on ``asr_*`` variables.
+Old static ``asr_*`` resource-ID/subnet inputs are rejected rather than ignored.
+
+Use ``keep_environment: failed`` and ``isolated_shared_resources: true``.
+Do not specify an existing source VM, resource group, or VNet. The testcase
+checks source ownership and refuses to reuse existing runtime resources.
+``enable_vm_nat`` alone does not provision NAT; the testcase explicitly does so.
+
+Guest commands run serially with a 15-minute budget. They require a unique
+script exit marker, not merely a successful Azure operation. Only rejected
+busy/agent-unavailable submissions are retried; accepted operations and
+ambiguous mutation transport failures are not blindly replayed.
+
+Results and cleanup
+-------------------
+
+``asr_540.json`` in the source node's log directory records phases, timestamps,
+errors, original VM ID, protected-item IDs, vault/bootstrap group IDs and
+runtime-created resource IDs, including on provisioning failures.
+
+Structured ``ASR HTTP:`` LISA log records include client request IDs before
+submission. Responses record HTTP status, elapsed milliseconds and returned
+service request/correlation/routing IDs when present. Custom ARM retries
+retain their logical client ID; a Compute SDK policy also covers Run Command
+and long-running-operation polls. Correlation records exclude authorization
+headers, request bodies, scripts, and URL query strings. These are diagnostic
+logs, not exported monitoring metrics, and do not backfill older executions.
+
+On **success**, cleanup uses normal test-failover cleanup and graceful ASR
+protected-item ``/remove``, never force purge. It removes owned network/container
+mappings, containers, fabrics and policy in reverse dependency order, then
+deletes the vault, tagged recovery group and verified owned bootstrap group.
+LISA deletes its source group, including source NAT and cache resources.
+Shared or unowned resource groups must never be deleted.
+
+On **failure or cancellation**, resources are preserved for investigation,
+including partially provisioned infrastructure. This intentionally differs
+from the earlier static-prerequisite pilot's automatic cleanup-on-failure.
+Keep the source environment and use the recorded IDs/request IDs to investigate
+and perform explicitly authorized graceful cleanup. Cleanup failures retain
+remaining resources rather than force-purging replication. Preserved resources
+remain billable until cleaned up.

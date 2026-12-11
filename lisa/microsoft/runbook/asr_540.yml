@@ -1,0 +1,55 @@
+name: Azure Site Recovery 540 pilot
+extension:
+  - ../testsuites/azure
+variable:
+  - name: subscription_id
+    value: ""
+  - name: location
+    value: eastus
+  - name: marketplace_image
+    value: Canonical 0001-com-ubuntu-server-jammy 22_04-lts-gen2 latest
+  - name: vhd
+    value: ""
+    is_secret: true
+  - name: admin_private_key_file
+    value: ""
+    is_secret: true
+  - name: keep_environment
+    value: "failed"
+  - name: asr_540_enabled
+    value: false
+    is_case_visible: true
+  - name: asr_recovery_location
+    value: westus2
+    is_case_visible: true
+  - name: asr_operation_timeout
+    value: 7200
+    is_case_visible: true
+concurrency: 1
+notifier:
+  - type: html
+platform:
+  - type: azure
+    admin_private_key_file: $(admin_private_key_file)
+    keep_environment: $(keep_environment)
+    azure:
+      subscription_id: $(subscription_id)
+      deploy: true
+      wait_delete: true
+      create_public_address: false
+      use_public_address: false
+      enable_vm_nat: true
+      isolated_shared_resources: true
+    requirement:
+      core_count:
+        min: 2
+      azure:
+        marketplace: $(marketplace_image)
+        vhd: $(vhd)
+        location: $(location)
+        vm_size: Standard_D2s_v5
+testcase:
+  - criteria:
+      name: verify_asr_540
+      maturity: preview
+    select_action: include

@@ -1796,8 +1796,11 @@ def get_managed_service_identity_client(
 
 
 def get_storage_account_name(
-    subscription_id: str, location: str, type_: str = "s"
+    subscription_id: str, location: str, type_: str = "s", namespace: str = ""
 ) -> str:
+    if namespace:
+        suffix = hashlib.sha256(f"{namespace}/{location}".encode()).hexdigest()[:18]
+        return f"lisa{type_}{suffix}"
     subscription_id_postfix = subscription_id[-8:]
     # name should be shorter than 24 character
     return f"lisa{type_}{location[:11]}{subscription_id_postfix}"
@@ -3004,7 +3007,14 @@ def get_deployable_storage_path(
     original_vhd_path = vhd_path
 
     storage_name = get_storage_account_name(
-        subscription_id=platform.subscription_id, location=location, type_="t"
+        subscription_id=platform.subscription_id,
+        location=location,
+        type_="t",
+        namespace=(
+            platform._azure_runbook.shared_resource_group_name
+            if platform._azure_runbook.isolated_shared_resources
+            else ""
+        ),
     )
 
     check_or_create_storage_account(
