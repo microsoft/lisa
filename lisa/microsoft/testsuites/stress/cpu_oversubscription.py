@@ -105,12 +105,12 @@ class CpuOversubscription(TestSuite):
     STANDARD_FULL_NODE_RATIO = 0.84
     # Run-to-run variation allowed when comparing with STANDARD_FULL_NODE_RATIO.
     STANDARD_FULL_NODE_TOLERANCE = 0.03
-    # Normal throughput (p50 bogo ops/s, 60s windows) measured on an unpacked
-    # AMD Gen 10 TIP node, Ubuntu 24.04, pipeline runs 164823640 (DT2as,
+    # Normal throughput (p50 bogo ops/s, 60s windows) measured on unpacked TIP
+    # nodes, Ubuntu 24.04. AMD Gen 10: pipeline runs 164823640 (DT2as,
     # DT32ads), 166768813 (DT4ads, DT8as) and 166878424 (DT4as, DT8ads,
-    # DT16as). Keys are lowercase sizes without the "Standard_" prefix. Sizes
-    # not listed only collect data. Re-measure if the image, stress-ng version
-    # or window changes.
+    # DT16as). Intel Gen 11: run 167030021 (DT4s, DT8ds, DT16s). Keys are
+    # lowercase sizes without the "Standard_" prefix. Sizes not listed only
+    # collect data. Re-measure if the image, stress-ng version or window changes.
     BASELINE_OPS_PER_SEC: Dict[str, float] = {
         "dt2as_v7": 3288.0,
         "dt4as_v7": 7046.0,
@@ -119,6 +119,9 @@ class CpuOversubscription(TestSuite):
         "dt8as_v7": 14128.0,
         "dt16as_v7": 26080.0,
         "dt32ads_v7": 51853.0,
+        "dt4s_v7": 7423.0,
+        "dt8ds_v7": 14833.0,
+        "dt16s_v7": 29303.0,
     }
     # e.g. Standard_DT4s_v7, DT8ads_v7
     _dt_size_pattern = re.compile(r"^(Standard_)?DT\d+[a-z]*_v7$", re.IGNORECASE)
