@@ -1,7 +1,9 @@
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import PurePath, PurePosixPath
+from shlex import quote
 from typing import Any, Dict, List, Optional
 
 from assertpy import assert_that
@@ -12,7 +14,7 @@ from lisa.messages import TestStatus, send_sub_test_result_message
 from lisa.node import Node
 from lisa.operating_system import CBLMariner, Ubuntu
 from lisa.testsuite import TestResult
-from lisa.tools import Cp, Df, Git, Ls, Make, RemoteCopy, Tar
+from lisa.tools import Cp, Df, Git, Ls, Make, Python, RemoteCopy, Tar
 from lisa.tools.chmod import Chmod
 from lisa.tools.mkdir import Mkdir
 from lisa.tools.whoami import Whoami
@@ -233,6 +235,11 @@ class Kselftest(Tool):
 
         result_file_name = "kselftest-results.txt"
         result_file = f"{result_directory}/{result_file_name}"
+        self.node.execute(
+            f": > {quote(result_file)}",
+            sudo=run_test_as_root,
+            shell=True,
+        ).assert_exit_code(message="failed to initialize kselftest results")
 
         if self._tar_file_path:
             work_dir = PurePosixPath(self._installed_path)
@@ -250,36 +257,48 @@ class Kselftest(Tool):
             env_var_dict["TMPDIR"] = new_tmp_path
             self._log.debug(f"Kselftest set TMPDIR to {new_tmp_path}!")
 
-        self._run_tests(
-            result_file=result_file,
-            work_dir=work_dir,
-            run_test_as_root=run_test_as_root,
-            run_collections=run_collections,
-            skip_tests=skip_tests,
-            timeout=timeout,
-            env_var_dict=env_var_dict,
-        )
+        execution_error: Optional[Exception] = None
+        try:
+            self._run_tests(
+                result_file=result_file,
+                work_dir=work_dir,
+                run_test_as_root=run_test_as_root,
+                run_collections=run_collections,
+                skip_tests=skip_tests,
+                timeout=timeout,
+                env_var_dict=env_var_dict,
+            )
+        except Exception as error:
+            # The runner saves partial TAP results even when its budget expires.
+            execution_error = error
 
-        # Allow read permissions for "others" to remote copy the file
-        # kselftest-results.txt
-        chmod = self.node.tools[Chmod]
-        chmod.update_folder(result_file, "644")
+        try:
+            # Allow read permissions for "others" to remote copy the file
+            # kselftest-results.txt
+            chmod = self.node.tools[Chmod]
+            chmod.update_folder(result_file, "644")
 
-        # copy kselftest-results.txt from remote to local node for processing results
-        remote_copy = self.node.tools[RemoteCopy]
-        remote_copy.copy_to_local(
-            PurePosixPath(result_file), PurePath(log_path), False, False
-        )
+            # Copy the remote results locally for processing.
+            remote_copy = self.node.tools[RemoteCopy]
+            remote_copy.copy_to_local(
+                PurePosixPath(result_file), PurePath(log_path), False, False
+            )
 
-        local_kselftest_results_path = PurePath(log_path) / result_file_name
+            local_kselftest_results_path = PurePath(log_path) / result_file_name
 
-        # parse results from local_kselftest_results_path file
-        # read the file
-        with open(local_kselftest_results_path, encoding="utf8") as f:
-            result_output = f.read()
-            results = self._parse_results(result_output)
+            # parse results from local_kselftest_results_path file
+            # read the file
+            with open(local_kselftest_results_path, encoding="utf8") as f:
+                result_output = f.read()
+                results = self._parse_results(result_output)
+        except Exception as recovery_error:
+            if execution_error is not None:
+                raise execution_error from recovery_error
+            raise
 
         if not results:
+            if execution_error is not None:
+                raise execution_error
             raise LisaException("tests did not run, kselftest-results.txt is empty")
 
         # assert that all tests passed
@@ -299,6 +318,9 @@ class Kselftest(Tool):
                 other_fields=info,
             )
 
+        if execution_error is not None:
+            raise execution_error
+
         # assert that none of the tests failed
         assert_that(failed_tests).described_as("kselftests failed").is_empty()
 
@@ -314,20 +336,7 @@ class Kselftest(Tool):
         timeout: int,
         env_var_dict: Dict[str, str],
     ) -> None:
-        # When neither a collection filter nor a skip list is given, run the
-        # whole suite in a single invocation.
-        if not (run_collections or skip_tests):
-            self.run(
-                f" 2>&1 | tee {result_file}",
-                cwd=work_dir,
-                sudo=run_test_as_root,
-                force_run=True,
-                shell=True,
-                timeout=timeout,
-                update_envs=env_var_dict,
-            )
-            return
-
+        start_time = time.monotonic()
         # List all available tests
         list_result = self.run(
             " -l",
@@ -388,32 +397,35 @@ class Kselftest(Tool):
             )
 
         self._log.debug(f"Running tests: {tests_to_run}")
-        # Passing every selected test as a separate "-t" argument on a single
+        runner_path = self.get_tool_path() / "lisa_kselftest_runner.py"
+        self.node.shell.copy(
+            PurePath(__file__).with_name("kselftest_runner.py"), runner_path
+        )
+        python = self.node.tools[Python]
+        # Passing every selected test as a separate argument on a single
         # command line can produce a command tens of KB long (e.g. ~900 tests
         # => ~30KB), which fails to spawn on some nodes such as WSL
         # (SshSpawnTimeoutException). Run the tests in batches so each command
         # line stays short.
-        batch_size = 100  # number of "-t" args per invocation;
-        import time
-
-        start_time = time.monotonic()
+        batch_size = 100
         for start in range(0, len(tests_to_run), batch_size):
             batch = tests_to_run[start : start + batch_size]
-            tests_to_run_str = " ".join(f"-t {test}" for test in batch)
-            # Truncate the results file on the first batch, then append
-            # subsequent batches so all output accumulates.
-            tee = "tee" if start == 0 else "tee -a"
-
-            remaining_timeout = max(1, timeout - int(time.monotonic() - start_time))
-            self.run(
-                f" {tests_to_run_str} 2>&1 | {tee} {result_file}",
+            tests_to_run_str = " ".join(quote(test) for test in batch)
+            append = "--append" if start else ""
+            remaining_timeout = timeout - (time.monotonic() - start_time)
+            if remaining_timeout <= 0:
+                raise LisaException("kselftest execution exceeded its overall timeout")
+            python.run(
+                f"{quote(str(runner_path))} --runner {quote(self.command)}"
+                f" --result-file {quote(result_file)}"
+                f" --timeout {remaining_timeout} {append} {tests_to_run_str}",
                 cwd=work_dir,
                 sudo=run_test_as_root,
                 force_run=True,
                 shell=True,
-                timeout=remaining_timeout,
+                timeout=int(remaining_timeout) + 10,
                 update_envs=env_var_dict,
-            )
+            ).assert_exit_code(message="failed to execute the kselftest runner")
 
     def _parse_results(self, result: str) -> List[KselftestResult]:
         parsed_result: List[KselftestResult] = []
