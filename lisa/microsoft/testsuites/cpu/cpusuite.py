@@ -42,9 +42,11 @@ from lisa.tools import (
     Lscpu,
     Lsvmbus,
     Modprobe,
+    Pidof,
     Reboot,
 )
 from lisa.util import SkippedException
+from lisa.util.process import Process
 
 
 @TestSuiteMetadata(
@@ -133,7 +135,7 @@ class CPUSuite(TestSuite):
 
             # verify that the fio was running when hotplug was triggered
             assert_that(
-                fio_process.is_running(),
+                self._is_fio_running(log, node, fio_process),
                 "Storage workload was not running during CPUhotplug",
             ).is_true()
         finally:
@@ -359,3 +361,18 @@ class CPUSuite(TestSuite):
                 )
             restore_interrupts_assignment(vmbus_channel_cpus, node)
             restore_irq_affinity(log, node, irq_affinity)
+
+    def _is_fio_running(self, log: Logger, node: Node, fio_process: Process) -> bool:
+        if fio_process.is_running():
+            return True
+        # Offlining cpus on large vms can stall ssh long enough to hit the spawn
+        # timeout. LISA then closes the shared ssh connection to reconnect, which
+        # drops the channel fio was launched on even though fio keeps running on
+        # the node, so confirm on the node before declaring the workload stopped.
+        fio_pids = node.tools[Pidof].get_pids("fio", sudo=True)
+        if fio_pids:
+            log.info(
+                "The ssh channel of fio was closed during cpu hotplug, but fio is "
+                f"still running on the node with pids: {fio_pids}"
+            )
+        return bool(fio_pids)
