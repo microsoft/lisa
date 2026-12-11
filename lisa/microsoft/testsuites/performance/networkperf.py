@@ -173,6 +173,9 @@ class NetworkPerformace(TestSuite):
     @TestCaseMetadata(
         description="""
         This test case uses ntttcp to test sriov tcp network throughput.
+        On MANA NICs, it uses the max supported queues and turns adaptive
+        interrupt moderation off before the run, and restores them after.
+        Set the variable perf_ntttcp_mana_tuning to false to keep the defaults.
         """,
         priority=3,
         timeout=TIMEOUT,
@@ -187,7 +190,7 @@ class NetworkPerformace(TestSuite):
     def perf_tcp_ntttcp_sriov(
         self, result: TestResult, variables: Dict[str, Any]
     ) -> None:
-        perf_ntttcp(result, variables=variables)
+        perf_ntttcp(result, variables=variables, tune_mana_nic=True)
 
     @TestCaseMetadata(
         description="""
@@ -209,6 +212,9 @@ class NetworkPerformace(TestSuite):
     @TestCaseMetadata(
         description="""
         This test case uses ntttcp to test sriov udp network throughput.
+        On MANA NICs, it uses the max supported queues and turns adaptive
+        interrupt moderation off before the run, and restores them after.
+        Set the variable perf_ntttcp_mana_tuning to false to keep the defaults.
         """,
         priority=3,
         timeout=TIMEOUT,
@@ -221,7 +227,7 @@ class NetworkPerformace(TestSuite):
     def perf_udp_1k_ntttcp_sriov(
         self, result: TestResult, variables: Dict[str, Any]
     ) -> None:
-        perf_ntttcp(result, udp_mode=True, variables=variables)
+        perf_ntttcp(result, udp_mode=True, variables=variables, tune_mana_nic=True)
 
     @TestCaseMetadata(
         description="""
