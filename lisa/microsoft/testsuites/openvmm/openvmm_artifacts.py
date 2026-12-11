@@ -35,6 +35,7 @@ def execution_filter(configuration: str) -> str:
     return f"({FILTERS[configuration]}) & !test(/(?i)windows/) & !test(hyperv)"
 
 
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 _lock = threading.Lock()
 _selections: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
@@ -71,14 +72,17 @@ class OpenVmmSource:
 
     def resolve(self, ref: str = "") -> Dict[str, Any]:
         requested_ref = ref.strip() or "main"
-        # Pin each repository/ref once per run so profiles share the same commit
-        # even if a branch moves. The lock also serializes concurrent resolution.
+        # Pin symbolic refs once per run. Git checkout verifies supplied SHAs.
         key = (str(constants.RUN_LOCAL_LOG_PATH), self.repository, requested_ref)
         with _lock:
             if key not in _selections:
-                sha = self._get(f"commits/{quote(requested_ref, safe='')}")["sha"]
-                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-                    raise LisaException(f"Invalid immutable OpenVMM source SHA: {sha}")
+                sha = requested_ref
+                if not _COMMIT_SHA.fullmatch(sha):
+                    sha = self._get(f"commits/{quote(requested_ref, safe='')}")["sha"]
+                    if not isinstance(sha, str) or not _COMMIT_SHA.fullmatch(sha):
+                        raise LisaException(
+                            f"Invalid immutable OpenVMM source SHA: {sha}"
+                        )
                 _selections[key] = {
                     "version": 1,
                     "repository": self.repository,
