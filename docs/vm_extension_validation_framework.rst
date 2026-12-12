@@ -713,10 +713,28 @@ LISA deletes individual test VMs, NICs, and disks from this specified group;
 the group and shared networking remain. Do not run multiple validation jobs
 concurrently against the same group. Supply ``subscription_id``
 and ``admin_password`` for Azure deployment;
-no inbound guest access is needed. The guest must already provide Python 3.6 or
-newer, libcrypt, sudo, OpenSSL, and OpenSSH key/configuration utilities;
-validation does not download scripts or install packages. This guest interpreter
-requirement is separate from LISA's runner-side Python requirement. The helper is
+no inbound guest access is needed. The guest must provide libcrypt, sudo, OpenSSL,
+and OpenSSH key/configuration utilities. Validation requires Python 3.6 or newer.
+Setup checks both ``python3`` and ``python3.6`` for a compatible interpreter.
+If neither is supported (for example, on older RHEL or SLES images), the inline
+Custom Script installs the distribution's ``python3`` package using ``dnf``,
+``yum``, or ``apt-get``, or the parallel ``python36`` package using ``zypper``,
+before taking the guest-state snapshot. The selected interpreter is also used
+by nested guest Python commands, without replacing the OS default. Such images
+require access to their configured package repositories.
+On ``yum``-based Azure RHUI images, setup first updates the RHUI client packages
+using only the Microsoft repository, following LISA's existing RHUI recovery
+approach; this avoids contacting obsolete Red Hat repository endpoints before
+the client is refreshed. Installation failures, RHUI update failures,
+unsupported package managers, and installation that provides no interpreter
+supporting Python 3.6 or newer fail setup explicitly. Python remains installed on
+a reused test VM; cleanup does not remove it. Images that already provide a
+supported interpreter do not install packages.
+Cleanup discovers the installed ``ssh.service`` or ``sshd.service`` from the
+complete systemd unit listing, avoiding missing-unit query failures on older
+systemd versions.
+This guest interpreter requirement is separate from LISA's runner-side Python
+requirement. Validation does not download helper scripts. The helper is
 sent inline using Azure's protected settings, and each invocation must return a unique completion marker
 through the extension instance view. Both VMAccess and the validation Custom
 Script extension are removed during case cleanup.
