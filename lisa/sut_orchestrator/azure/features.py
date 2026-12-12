@@ -1069,14 +1069,14 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
         vm_name: str,
         network_interfaces_section: List[Dict[str, Any]],
     ) -> None:
-        """Helper method to update VM network interfaces with retry logic."""
+        """Update VM network interfaces and wait for completion, retrying conflicts."""
         compute_client.virtual_machines.begin_update(
             resource_group_name=resource_group_name,
             vm_name=vm_name,
             parameters={
                 "network_profile": {"network_interfaces": network_interfaces_section},
             },
-        )
+        ).result()
 
     def attach_nics(
         self, extra_nic_count: int, enable_accelerated_networking: bool = True
@@ -1134,7 +1134,7 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
                 resource_group_name=self._resource_group_name,
                 network_interface_name=extra_nic_name,
                 parameters=params,
-            )
+            ).result()
             self._log.debug(f"create the nic {extra_nic_name} successfully.")
             extra_nic = network_client.network_interfaces.get(
                 network_interface_name=extra_nic_name,

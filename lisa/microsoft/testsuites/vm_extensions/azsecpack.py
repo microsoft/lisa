@@ -75,6 +75,7 @@ class AzSecPack(TestSuite):
             successfully, and check if the autoconfig is configured successfully.
         """,
         priority=1,
+        maturity="preview",
         requirement=simple_requirement(
             supported_features=[AzureExtension],
             unsupported_os=[BSD],
