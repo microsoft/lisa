@@ -103,7 +103,10 @@ class CpuOversubscription(TestSuite):
     # oversubscribed neighbors than by standard ones. Re-measure for other node
     # types or packing tables.
     STANDARD_FULL_NODE_RATIO = 0.84
-    # Run-to-run variation allowed when comparing with STANDARD_FULL_NODE_RATIO.
+    # The same on an Intel Gen 11 TIP node full of busy D VMs (runs 167062203
+    # and 167078352): D16s_v7 kept 95.9%, D8ds_v7 96.8%. Used for Intel D sizes.
+    INTEL_STANDARD_FULL_NODE_RATIO = 0.96
+    # Run-to-run variation allowed when comparing with the full-node ratios.
     STANDARD_FULL_NODE_TOLERANCE = 0.03
     # Normal throughput (p50 bogo ops/s, 60s windows) measured on unpacked TIP
     # nodes, Ubuntu 24.04. AMD Gen 10: pipeline runs 164823640 (DT2as,
@@ -127,6 +130,10 @@ class CpuOversubscription(TestSuite):
     _dt_size_pattern = re.compile(r"^(Standard_)?DT\d+[a-z]*_v7$", re.IGNORECASE)
     # e.g. Standard_A4s_v3, A8ds_v3 (not legacy Av2 sizes)
     _a_series_size_pattern = re.compile(r"^(Standard_)?A\d+[a-z]*_v3$", re.IGNORECASE)
+    # e.g. Standard_D16s_v7, D8ds_v7: no "a" (AMD) right after the vCPU count
+    _intel_d_size_pattern = re.compile(
+        r"^(Standard_)?D\d+(?![\da])[a-z]*_v\d+$", re.IGNORECASE
+    )
     # DURATION plus room for stress-ng install, the per-window stress-ng
     # startup/teardown overhead, and multi-VM setup.
     TIMEOUT = 7200
@@ -384,11 +391,12 @@ class CpuOversubscription(TestSuite):
            reach at least 90% of it (full speed).
         3. Scenario 1 (everyone busy): all VMs busy. Oversubscribed VMs must
            not slow standard VMs down more than standard neighbors do: each
-           standard VM's median must reach STANDARD_FULL_NODE_RATIO (84%,
-           measured on a full node of standard VMs only) of its phase 1
-           median, less a 3-point tolerance. Each oversubscribed VM's slowest
-           window must reach its family's floor (50% for DT, 75% for Asv3) of
-           its baseline, or of its phase 2 median for sizes without a baseline.
+           standard VM's median must reach the ratio measured on a full node
+           of standard VMs only (84% on AMD Gen 10, 96% on Intel Gen 11) of
+           its phase 1 median, less a 3-point tolerance. Each oversubscribed
+           VM's slowest window must reach its family's floor (50% for DT, 75%
+           for Asv3) of its baseline, or of its phase 2 median for sizes
+           without a baseline.
         Also fails if any VM logs new soft lockups, RCU stalls or call traces.
         """,
         priority=3,
@@ -460,10 +468,9 @@ class CpuOversubscription(TestSuite):
                     f"{self._get_vm_size(node)} reached {busy_ratio:.1%} of its "
                     f"{reference_name}, floor {floor:.0%}"
                 )
-        full_node_limit = (
-            self.STANDARD_FULL_NODE_RATIO - self.STANDARD_FULL_NODE_TOLERANCE
-        )
         for node in standard:
+            full_node_ratio = self._get_full_node_ratio(node)
+            full_node_limit = full_node_ratio - self.STANDARD_FULL_NODE_TOLERANCE
             alone = standard_alone[node.name].p50_ops_per_sec
             self._report_ratio(
                 node,
@@ -480,7 +487,7 @@ class CpuOversubscription(TestSuite):
                 failures[f"{node.name} scenario 1"] = (
                     f"{self._get_vm_size(node)} median fell to {median_ratio:.1%} "
                     f"of its phase 1 speed with all VMs busy; with only standard "
-                    f"neighbors it falls to {self.STANDARD_FULL_NODE_RATIO:.0%} "
+                    f"neighbors it falls to {full_node_ratio:.0%} "
                     f"(limit {full_node_limit:.0%})"
                 )
 
@@ -1201,6 +1208,11 @@ class CpuOversubscription(TestSuite):
         if self._dt_size_pattern.match(vm_size):
             return self.DT_PERFORMANCE_FLOOR
         return self.STANDARD_PERFORMANCE_FLOOR
+
+    def _get_full_node_ratio(self, node: Node) -> float:
+        if self._intel_d_size_pattern.match(self._get_vm_size(node)):
+            return self.INTEL_STANDARD_FULL_NODE_RATIO
+        return self.STANDARD_FULL_NODE_RATIO
 
     def _get_baseline_ops_per_sec(self, node: Node) -> Optional[float]:
         vm_size = self._get_vm_size(node).strip().lower()
