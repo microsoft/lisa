@@ -12,6 +12,10 @@ Run tests on different platforms
 
 -  `Run on Ready computers <#run-on-ready-computers>`__
 
+-  `Run on iDRAC-managed Linux servers <#run-on-idrac-managed-linux-servers>`__
+
+-  `PXE remote COM serial capture <#pxe-remote-com-serial-capture>`__
+
 -  `Run on Linux and QEMU <#run-on-linux-and-qemu>`__
 
 -  `OpenVMM NIC passthrough <#openvmm-nic-passthrough>`__
@@ -219,6 +223,41 @@ deployment.
             vm_size: "<vm size>"
             maximize_capability: "<true or false>"
             osdisk_size_in_gb: <disk size in gb>
+            enable_windows_recovery: false
+
+* **enable_windows_recovery**. Optional per-node Azure setting, defaulting to
+  ``false``. Windows recovery is enabled only when this setting is ``true`` and
+  the node's resolved ``is_linux`` value is ``false``. The VM deployment then
+  includes ``properties.recoveryProfile.enableWindowsRecovery: true``. The
+  recovery profile is completely omitted when no Windows node enables
+  recovery. In a deployment containing recovery-enabled Windows nodes,
+  other nodes receive a ``null`` recovery profile and recovery stays disabled.
+  The generated template keeps VM properties as JSON objects so existing
+  features, including hibernation, can update them without changes.
+
+  VM resources use Compute API version ``2026-04-01``, including nodes where
+  Windows recovery is disabled. Enabling Windows recovery also requires the
+  subscription feature ``Microsoft.Compute/WindowsRecovery`` to be
+  ``Registered``. LISA checks this prerequisite only for Windows nodes with
+  recovery enabled and reports an error if it is not ready. It does not
+  automatically register the subscription feature. The identity running LISA
+  must have permission to read the subscription feature registration state.
+
+  An administrator can request registration with:
+
+  .. code:: powershell
+
+     az feature register --namespace Microsoft.Compute --name WindowsRecovery --subscription <subscription-id>
+
+  Wait until the feature state is ``Registered`` before retrying deployment.
+
+  Example for a Windows node:
+
+  .. code:: yaml
+
+     azure:
+       is_linux: false
+       enable_windows_recovery: true
 
 * **admin_private_key_file**: This step is optional. If not provided, LISA will generate a new key pair for you,
   which can be found in the log folder. LISA connects to the Azure test VM via SSH using key authentication. Before running the test, ensure you have a key pair
@@ -313,18 +352,6 @@ deployment.
   location. To test multiple locations together, the :ref:`combinator
   <combinator>` is needed.
 * **vm_size**. Specify which vm_size is used to deploy.
-
-  VM families of the Ddsv5/Dadsv5 generation and newer (family version v5 and
-  later, e.g. ``standardDDSv5Family`` or ``StandardDpdsv7Family``) require
-  Accelerated Networking and cannot use a synthetic-only network configuration.
-  Azure's SKU API reports Accelerated Networking support, but does not report
-  whether it can be disabled, so LISA infers it from the VM family version. When
-  such a family supports Accelerated Networking, it advertises only the
-  Accelerated Networking data path. Tests requiring ``Synthetic()`` are skipped
-  before deployment; Accelerated Networking tests remain eligible. Families that
-  don't support Accelerated Networking keep the synthetic data path. Refresh any
-  existing Azure location capability cache after updating LISA.
-
 * **maximize_capability**. True means to ignore test requirement, and try best to
   run all test cases. Notice, there are some features are conflict by natural,
   so some test cases may not be picked up. This setting is useful to force run
@@ -360,6 +387,91 @@ Learn more from :doc:`runbook reference <runbook>`.
 For a comprehensive introduction to LISA supported test parameters and runbook
 schema, please read :doc:`command-line reference <command_line>` and
 :doc:`runbook reference <runbook>`.
+
+Run on iDRAC-managed Linux servers
+----------------------------------
+
+For unattended ISO installations that reformat the Linux root filesystem,
+use the ``ssh_fresh_install`` readiness checker instead of ``ssh``. SSH
+connectivity alone does not prove that the ISO booted: the server may have
+returned to its previous installation.
+
+The checker reads the existing root filesystem UUID before deployment, using
+``sudo -n findmnt --noheadings --output UUID --target /`` over SSH. It refuses
+deployment if this identity cannot be established. After deployment, a
+different root UUID is required before LISA initializes the test node or
+runs test cases. Reconnecting to the original root filesystem fails
+readiness immediately.
+
+For example:
+
+.. code:: yaml
+
+   platform:
+     - type: baremetal
+       baremetal:
+         cluster:
+           - type: idrac
+             address: $(idrac_address)
+             username: $(idrac_username)
+             password: $(idrac_password)
+             ready_checker:
+               type: ssh_fresh_install
+               timeout: 2700
+             client:
+               - connection:
+                   address: $(server_address)
+                   username: $(server_username)
+                   password: $(server_password)
+                 iso_http_url: $(iso_url)
+       requirement:
+         node_count: 1
+
+Set the readiness timeout to cover firmware startup, installation, and the
+first installed-OS boot. The example allows 45 minutes for each readiness
+attempt. The pre-install and installed systems must both support the UUID
+command and the configured SSH credentials.
+
+On failed readiness, iDRAC recovery resets the management controller and
+retries the complete ISO deployment once, retaining the original UUID as
+the baseline. A second readiness failure prevents test execution. Controller
+and virtual-media errors are also fatal after their bounded recovery attempts.
+Deployment and controller reset are refused when controller jobs are active,
+scheduled, or cannot be verified; LISA does not cancel those jobs.
+
+This checker is not suitable for blank or initially unreachable servers, or
+images that preserve the root UUID. Use the existing ``ssh`` checker for
+workflows that require only SSH readiness; it does not verify reinstallation.
+
+PXE remote COM serial capture
+-----------------------------
+
+For a baremetal PXE cluster, ``serial_console.remote_com.preserve_raw_output``
+defaults to ``false``, keeping the existing command decoding and line-based
+logging behavior. Enable it for firmware that emits arbitrary bytes:
+
+.. code:: yaml
+
+   serial_console:
+     type: remote_com
+     remote_com:
+       preserve_raw_output: true
+       connection:
+         address: "<serial server>"
+         username: "<username>"
+         password: "<password>"
+
+Raw capture uses Latin-1 for reversible byte transport and bypasses line-based
+logging for stdout and stderr. Saved console logs retain their original bytes,
+including CRLF line endings; panic detection normalizes only its matching text.
+In raw mode, the initial newline probe is non-fatal because firmware may emit
+CR-only or unterminated output. Explicit COM connection errors remain fatal.
+
+For PXE power control, ``start_stop.Ip9285.use_p6_api`` defaults to ``false``,
+preserving the legacy ``cmd=setpower+<port>=<state>`` format. Enable it for
+devices using the P6 HTTP API, which expects
+``cmd=setpower+p6<port>=<state>`` (for example, ``cmd=setpower+p61=0`` turns
+outlet 1 off). Both formats use ``1`` for on and ``0`` for off.
 
 Run on Linux and QEMU
 ---------------------

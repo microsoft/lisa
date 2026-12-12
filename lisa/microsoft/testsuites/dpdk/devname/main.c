@@ -18,6 +18,22 @@
 
 const char usage_info[] = "usage: dpdk-devname\n";
 
+typedef int (*legacy_name_fn)(uint16_t, char *);
+typedef int (*sized_name_fn)(uint16_t, char *, size_t);
+
+static inline int get_legacy_name(legacy_name_fn fn, uint16_t port, char *name,
+				  size_t size)
+{
+	(void)size; /* The legacy API requires an RTE_ETH_NAME_MAX_LEN buffer. */
+	return fn(port, name);
+}
+
+static inline int get_sized_name(sized_name_fn fn, uint16_t port, char *name,
+				 size_t size)
+{
+	return fn(port, name, size);
+}
+
 /*a tiny application to print dpdk device and port id info */
 int main(int argc, char **argv)
 {
@@ -43,7 +59,11 @@ int main(int argc, char **argv)
 					portid, rte_strerror(ret));
 			continue;
 		}
-		ret = rte_eth_dev_get_name_by_port(portid, device_name_by_port);
+		ret = _Generic(&rte_eth_dev_get_name_by_port,
+			       legacy_name_fn: get_legacy_name,
+			       sized_name_fn: get_sized_name)(
+			rte_eth_dev_get_name_by_port, portid, device_name_by_port,
+			sizeof(device_name_by_port));
 		if (ret < 0)
 		{
 			fprintf(stderr,

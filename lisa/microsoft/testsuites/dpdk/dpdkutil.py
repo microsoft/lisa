@@ -82,12 +82,13 @@ from lisa.tools import (
     Modprobe,
     Ntttcp,
     Ping,
+    Readlink,
     Tee,
     Timeout,
 )
 from lisa.tools.hugepages import HugePageSize
 from lisa.tools.lscpu import CpuArchitecture
-from lisa.util import sleep
+from lisa.util import LisaTimeoutException, check_till_timeout, sleep
 from lisa.util.constants import DEVICE_TYPE_SRIOV, SIGINT
 from lisa.util.parallel import run_in_parallel
 
@@ -539,7 +540,7 @@ def generate_send_receive_run_info(
     use_service_cores: int = 1,
     set_mtu: int = 0,
 ) -> Dict[DpdkTestResources, str]:
-    snd_nic, rcv_nic = [x.node.nics.get_secondary_nic() for x in [sender, receiver]]
+    snd_nic, rcv_nic = sender.test_nics[0], receiver.test_nics[0]
     # for MTU test: check that we can fetch the max MTU size for the NIC
     if set_mtu:
         check_nic = sender.node.nics.get_primary_nic().lower
@@ -739,18 +740,84 @@ def do_pmd_driver_setup(
         # doing things twice.
         bound: List[str] = []
         for nic in test_nics:
-            if nic.dev_uuid not in bound:
-                node.nics.unbind(nic)
-                node.nics.bind(nic, UIO_HV_GENERIC_SYSFS_PATH)
-                bound.append(nic.dev_uuid)
+            if nic.dev_uuid in bound:
+                continue
+            node.nics.unbind(nic)
+            node.nics.bind(nic, UIO_HV_GENERIC_SYSFS_PATH)
+            bound.append(nic.dev_uuid)
 
     # if mana is present, set VF interface down.
     # FIXME: add mana dpdk docs link when it's available.
     if testpmd.is_mana:
         ip = node.tools[Ip]
         for test_nic in test_nics:
-            if test_nic.lower and ip.is_device_up(test_nic.lower):
+            _refresh_vf(node, test_nic)
+            if ip.is_device_up(test_nic.lower):
                 ip.down(test_nic.lower)
+
+
+def _vmbus_driver(node: Node, nic: NicInfo) -> str:
+    return node.tools[Readlink].get_canonical_path(
+        f"/sys/bus/vmbus/devices/{nic.dev_uuid}/driver", no_error_log=True
+    )
+
+
+_PCI_SLOT_REGEX = re.compile(r"^[0-9a-fA-F]{4,}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+
+
+def _list_vf_netdevs(node: Node) -> List[Tuple[str, str, str, str]]:
+    # returns (name, mac, pci_slot, master) for every PCI backed netdev.
+    # master is empty if the VF isn't enslaved to a synthetic interface.
+    result = node.execute(
+        "for d in /sys/class/net/*; do "
+        '[ -e "$d/device" ] || continue; '
+        'm=""; [ -e "$d/master" ] && m=$(basename "$(readlink -f "$d/master")"); '
+        'echo "$(basename "$d") $(cat "$d/address") '
+        '$(basename "$(readlink -f "$d/device")") $m"; '
+        "done",
+        shell=True,
+        sudo=True,
+        expected_exit_code=0,
+        expected_exit_code_failure_message="Could not enumerate PCI network interfaces",
+    )
+    vfs: List[Tuple[str, str, str, str]] = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or not _PCI_SLOT_REGEX.match(fields[2]):
+            continue
+        master = fields[3] if len(fields) > 3 else ""
+        vfs.append((fields[0], fields[1].lower(), fields[2], master))
+    return vfs
+
+
+def _refresh_vf(node: Node, nic: NicInfo) -> None:
+    if not nic.mac_addr:
+        raise LisaException(f"Cannot identify VF without a MAC address: {nic}")
+    inventory: List[Tuple[str, str, str, str]] = []
+    matches: List[Tuple[str, str]] = []
+
+    def found() -> bool:
+        nonlocal inventory, matches
+        inventory = _list_vf_netdevs(node)
+        matches = [
+            (name, slot)
+            for name, mac, slot, master in inventory
+            if mac == nic.mac_addr.lower()
+            and (not nic.pci_slot or slot == nic.pci_slot)
+            and master in ("", nic.name)
+        ]
+        if len(matches) > 1:
+            raise LisaException(f"Ambiguous VF for {nic}: {inventory}")
+        return bool(matches)
+
+    try:
+        check_till_timeout(found, f"Waiting for VF for {nic}", timeout=60)
+    except LisaTimeoutException as err:
+        raise LisaException(
+            f"No matching VF for {nic}; driver={_vmbus_driver(node, nic)!r}; "
+            f"PCI netdevs (name, MAC, slot, master): {inventory}"
+        ) from err
+    nic.lower, nic.pci_slot = matches[0]
 
 
 def undo_pmd_driver_setup(
@@ -769,16 +836,27 @@ def undo_pmd_driver_setup(
         rebound: List[str] = []
         for nic in test_nics:
             if nic.dev_uuid not in rebound:
-                node.nics.unbind(nic)
-                node.nics.bind(nic, HV_NETVSC_SYSFS_PATH)
+                driver = _vmbus_driver(node, nic)
+                if driver == UIO_HV_GENERIC_SYSFS_PATH:
+                    node.nics.unbind_by_uuid(nic.dev_uuid, driver)
+                elif driver and driver != HV_NETVSC_SYSFS_PATH:
+                    raise LisaException(f"Unexpected driver {driver} for {nic}")
+                if driver != HV_NETVSC_SYSFS_PATH:
+                    node.nics.bind_by_uuid(nic.dev_uuid, HV_NETVSC_SYSFS_PATH)
                 rebound.append(nic.dev_uuid)
 
+        node.nics.reload()
+        test_nics = [
+            node.nics.get_nic_by_identity(nic.dev_uuid, nic.mac_addr)
+            for nic in test_nics
+        ]
         for nic in test_nics:
             ip.up(nic.name)
 
     if testpmd.is_mana:
         for nic in test_nics:
-            if nic.lower and not ip.is_device_up(nic.lower):
+            _refresh_vf(node, nic)
+            if not ip.is_device_up(nic.lower):
                 ip.up(nic.lower)
 
 
@@ -792,6 +870,11 @@ def initialize_node_resources(
     sample_apps: Union[List[str], None] = None,
     test_nics: Union[List[NicInfo], None] = None,
 ) -> DpdkTestResources:
+    identities = (
+        [(nic.dev_uuid, nic.mac_addr) for nic in test_nics]
+        if test_nics is not None
+        else None
+    )
     _set_forced_source_by_distro(node, variables)
     check_pmd_support(node, pmd)
 
@@ -863,23 +946,7 @@ def initialize_node_resources(
     except NotEnoughMemoryException as err:
         raise SkippedException(err)
 
-    assert_that(len(node.nics)).described_as(
-        "Test needs at least 1 NIC on the test node."
-    ).is_greater_than_or_equal_to(1)
-
-    test_nic = node.nics.get_nic_by_subnet("10.0.1.0/24")
-
-    # check an assumption that our nics are bound to hv_netvsc
-    # at test start.
-    if pmd != Pmd.MANA and test_nic.lower:
-        assert_that(test_nic.module_name).described_as(
-            f"Error: Expected test nic {test_nic.name} to be "
-            f"bound to hv_netvsc. Found {test_nic.module_name}."
-        ).is_equal_to("hv_netvsc")
-
-    # Allow user to pass in an explicit list of nics to use for the test.
-    if test_nics is None:
-        test_nics = [node.nics.get_secondary_nic()]
+    test_nics = _select_test_nics(node, identities, pmd)
 
     test_resources = DpdkTestResources(
         _node=node,
@@ -896,6 +963,41 @@ def initialize_node_resources(
     do_pmd_driver_setup(node=node, test_nics=test_nics, testpmd=testpmd, pmd=pmd)
 
     return test_resources
+
+
+def _select_test_nics(
+    node: Node, identities: Optional[List[Tuple[str, str]]], pmd: Pmd
+) -> List[NicInfo]:
+    # Installation can reboot the guest. Resolve selections before detaching
+    # any netdevs (and before registering a cleanup that would rebind them).
+    node.nics.reload()
+    selected = (
+        [node.nics.get_secondary_nic()]
+        if identities is None
+        else [node.nics.get_nic_by_identity(uuid, mac) for uuid, mac in identities]
+    )
+    for nic in selected:
+        if not nic.pci_slot:
+            # A synthetic NIC can appear before its MANA VF after a reboot.
+            if (
+                node.nics.is_mana_device_present()
+                and node.nics.is_mana_driver_enabled()
+            ):
+                _refresh_vf(node, nic)
+            else:
+                raise AssertionError(
+                    f"DPDK test setup selected NIC {nic.name!r} with an empty PCI slot "
+                    f"after inventory reload (MAC={nic.mac_addr}, "
+                    f"VMBus UUID={nic.dev_uuid})"
+                )
+        if pmd == Pmd.NETVSC or (pmd != Pmd.MANA and nic.lower):
+            driver = _vmbus_driver(node, nic)
+            if driver != HV_NETVSC_SYSFS_PATH or str(nic.driver_sysfs_path) != driver:
+                raise LisaException(
+                    f"Expected hv_netvsc for {nic}; live driver={driver!r}, "
+                    f"inventory driver={nic.driver_sysfs_path}"
+                )
+    return selected
 
 
 def check_pmd_support(node: Node, pmd: Pmd) -> None:
@@ -991,6 +1093,7 @@ def verify_dpdk_build(
             pmd,
             hugepage_size=hugepage_size,
             cleanup_manager=cleanup_manager,
+            test_nics=[node.nics.get_nic_by_subnet("10.0.1.0/24")],
         )
     except (NotEnoughMemoryException, UnsupportedOperationException) as err:
         raise SkippedException(err)
@@ -998,8 +1101,7 @@ def verify_dpdk_build(
     # annotate testpmd result
     if result is not None:
         annotate_dpdk_test_result(test_kit, test_result=result, log=log)
-    # grab a nic and run testpmd
-    test_nic = node.nics.get_secondary_nic()
+    test_nic = test_kit.test_nics[0]
 
     testpmd_cmd = testpmd.generate_testpmd_command(
         [test_nic], 0, "txonly", pmd=pmd, queues=queues
@@ -1101,6 +1203,7 @@ def verify_dpdk_send_receive(
         receive_timeout,
         constants.SIGINT,
         kill_timeout=receive_timeout,
+        foreground=True,
     )
     receive_process.wait_output("start packet forwarding")
     send_process = sender.node.tools[Timeout].start_with_timeout(
@@ -1108,6 +1211,7 @@ def verify_dpdk_send_receive(
         test_duration,
         constants.SIGINT,
         kill_timeout=kill_timeout,
+        foreground=True,
     )
 
     results = dict()
@@ -1552,6 +1656,9 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
         )
     except (NotEnoughMemoryException, UnsupportedOperationException) as err:
         raise SkippedException(err)
+    # initialization can reboot the forwarder and rename its interfaces,
+    # use the re-resolved nics from here on.
+    subnet_a_nics[forwarder], subnet_b_nics[forwarder] = fwd_kit.test_nics
     fwd_kit.testpmd.set_instance_id("forwarder")
     if result is not None:
         annotate_dpdk_test_result(test_kit=fwd_kit, test_result=result, log=log)
@@ -2326,6 +2433,7 @@ def run_dpdk_symmetric_mp(
     ) as err:
         raise SkippedException(err)
 
+    test_nics = test_kit.test_nics
     testpmd = test_kit.testpmd
     testpmd.set_instance_id("symmetric_mp")
     if isinstance(testpmd.installer, PackageManagerInstall):

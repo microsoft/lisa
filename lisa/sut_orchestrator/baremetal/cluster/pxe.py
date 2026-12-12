@@ -48,7 +48,9 @@ class RemoteComSerialConsole(features.SerialConsole):
             error_on_missing=False,
             interval=0.1,
         )
-        return self._process.log_buffer.getvalue().encode("utf-8")
+        return self._process.log_buffer.getvalue().encode(
+            "latin-1" if self._preserve_raw_output else "utf-8"
+        )
 
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         super()._initialize(*args, **kwargs)
@@ -92,15 +94,21 @@ class RemoteComSerialConsole(features.SerialConsole):
         server_runbook = pxe_cluster.serial_console.get_extended_runbook(
             schema.RemoteComSerialConsoleServer
         )
+        self._preserve_raw_output = server_runbook.preserve_raw_output
 
         self._log.debug(f"connecting to serial console: {serial_port}")
         # Note: the leading whitespace " COM1", which is before the com port, is
         # required to avoid plink bug. If there is no leading whitespace, plink
         # will fail to open com, because the name is recognized like "\.\\" not
         # "\\.\COM1".
+        # Raw capture uses Latin-1 to round-trip arbitrary firmware bytes
+        # without Logger.lines() changing their whitespace.
         process = self._serial_node.execute_async(
             f'{self._plink_path} -serial " {serial_port}" '
-            f"-sercfg {server_runbook.bps},8,n,1,N"
+            f"-sercfg {server_runbook.bps},8,n,1,N",
+            encoding="latin-1" if self._preserve_raw_output else "",
+            no_debug_log=self._preserve_raw_output,
+            no_error_log=self._preserve_raw_output,
         )
 
         found_error = process.wait_output(
@@ -116,8 +124,13 @@ class RemoteComSerialConsole(features.SerialConsole):
 
         # entering to make sure connection is established, avoid it's too fast
         # to send content
-        process.input("\n")
-        process.wait_output("\n", timeout=1, interval=0.1)
+        process.input("\n\n")
+        process.wait_output(
+            "\n",
+            timeout=1,
+            interval=0.1,
+            error_on_missing=not self._preserve_raw_output,
+        )
 
         self._process = process
         self._log.debug(f"connected to serial console: {serial_port}")
@@ -137,18 +150,23 @@ class Ip9285StartStop(features.StartStop):
         assert pxe_cluster.start_stop, "start_stop is not defined"
 
         ip_power_runbook = pxe_cluster.start_stop.get_extended_runbook(schema.Ip9285)
+        port_command = (
+            f"+p6{ip_power_runbook.port_id}"
+            if ip_power_runbook.use_p6_api
+            else f"+{ip_power_runbook.port_id}"
+        )
 
         self._request_cmd = (
             f"http://{ip_power_runbook.host}/set.cmd?"
             f"user={ip_power_runbook.username}+pass="
             f"{ip_power_runbook.password}+cmd="
-            f"setpower+{ip_power_runbook.port_id}"
+            f"setpower{port_command}"
         )
 
     def _set_ip_power(self, power_cmd: str) -> None:
         response = requests.get(power_cmd, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
-        self._log.debug(f"Command {power_cmd} done in set_ip_power")
+        self._log.debug("IP power command completed.")
 
     def _stop(
         self,

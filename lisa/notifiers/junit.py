@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import re
 import xml.etree.ElementTree as ET  # noqa: N817
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -20,6 +21,11 @@ from lisa.messages import (
 )
 from lisa.notifier import Notifier
 from lisa.util import LisaException, constants
+
+# XML 1.0 character range: https://www.w3.org/TR/xml/#charsets
+_INVALID_XML_CHARACTERS = re.compile(
+    r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]"
+)
 
 
 @dataclass_json()
@@ -48,6 +54,8 @@ class _TestCaseInfo:
         self.last_seen_timestamp: float = 0.0
         self.subtest_total_elapsed: float = 0.0
         self.pending_result: Optional[ET.Element] = None
+        self.completed_result: Optional[ET.Element] = None
+        self.attempt_started: bool = False
 
 
 # Outputs tests results in JUnit format.
@@ -89,6 +97,14 @@ class JUnit(Notifier):
         self._log.info(f"JUnit: {self._report_path}")
 
     def _write_results(self) -> None:
+        for element in self._testsuites.iter():
+            for name, value in element.attrib.items():
+                element.set(name, self._escape_invalid_xml_chars(value))
+            if element.text is not None:
+                element.text = self._escape_invalid_xml_chars(element.text)
+            if element.tail is not None:
+                element.tail = self._escape_invalid_xml_chars(element.tail)
+
         self._update_test_counts()
         temporary_path = self._report_path.with_name(f".{self._report_path.name}.tmp")
         try:
@@ -99,6 +115,12 @@ class JUnit(Notifier):
             temporary_path.replace(self._report_path)
         finally:
             temporary_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _escape_invalid_xml_chars(value: str) -> str:
+        return _INVALID_XML_CHARACTERS.sub(
+            lambda match: f"\\u{ord(match.group()):04x}", value
+        )
 
     # The types of messages that this class supports.
     def _subscribed_message_type(self) -> List[Type[MessageBase]]:
@@ -202,6 +224,7 @@ class JUnit(Notifier):
         if message.id_ not in self._testcases_info:
             self._set_test_case_info(message)
         testcase_info = self._testcases_info[message.id_]
+        testcase_info.attempt_started = True
         self._remove_pending_result(testcase_info)
         if message.status == TestStatus.RUNNING:
             testcase_info.subtest_total_elapsed = 0.0
@@ -266,11 +289,44 @@ class JUnit(Notifier):
         # Calculate total time spent in test case that was not spent in a sub-test case.
         elapsed = message.elapsed - testcase_info.subtest_total_elapsed
 
-        # Add test case result.
-        self._add_test_case_result(
-            message, message.suite_full_name, message.suite_full_name, elapsed
-        )
+        if (
+            testcase_info.completed_result is not None
+            and not testcase_info.attempt_started
+        ):
+            testcase_info.completed_result = self._replace_test_case_result(
+                testcase_info.completed_result,
+                message,
+                message.suite_full_name,
+                message.suite_full_name,
+                elapsed,
+            )
+        else:
+            testcase_info.completed_result = self._add_test_case_result(
+                message, message.suite_full_name, message.suite_full_name, elapsed
+            )
+            testcase_info.attempt_started = False
         self._write_results()
+
+    def _replace_test_case_result(
+        self,
+        previous_result: ET.Element,
+        message: TestResultMessage,
+        suite_full_name: str,
+        class_name: str,
+        elapsed: float,
+    ) -> ET.Element:
+        testsuite_info = self._testsuites_info[suite_full_name]
+        index = list(testsuite_info.xml).index(previous_result)
+        testsuite_info.xml.remove(previous_result)
+        testsuite_info.test_count -= 1
+        if previous_result.find("failure") is not None:
+            testsuite_info.failed_count -= 1
+        replacement = self._add_test_case_result(
+            message, suite_full_name, class_name, elapsed
+        )
+        testsuite_info.xml.remove(replacement)
+        testsuite_info.xml.insert(index, replacement)
+        return replacement
 
     # Sub test case started message.
     def _sub_test_case_running(self, message: SubTestMessage) -> None:
