@@ -514,6 +514,7 @@ class LisaRunner(BaseRunner):
             and not was_connected
             and (
                 environment.status == EnvironmentStatus.Connected
+                or tested_environment.status == EnvironmentStatus.Connected
                 or any(
                     node._is_initialized or node.is_connected
                     for node in tested_environment.nodes.list()
