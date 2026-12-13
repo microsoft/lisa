@@ -135,7 +135,46 @@ class VMAccessTests(VmExtensionTestBase):  # type: ignore[misc]
         ).read_text(encoding="utf-8")
         script = (
             "#!/bin/bash\nset -euo pipefail\numask 077\n"
-            "python3 - <<'VMACCESS_PYTHON'\n"
+            "select_python() {\n"
+            "    for VMACCESS_PYTHON in python3 python3.6; do\n"
+            '        if command -v "$VMACCESS_PYTHON" >/dev/null 2>&1 &&\n'
+            '            "$VMACCESS_PYTHON" -c \'import sys; '
+            "sys.exit(sys.version_info < (3, 6))'; then\n"
+            "            export VMACCESS_PYTHON\n"
+            "            return 0\n"
+            "        fi\n"
+            "    done\n"
+            "    return 1\n"
+            "}\n"
+            "if ! select_python; then\n"
+            "    echo 'Installing Python 3.6+ for VMAccess validation' >&2\n"
+            "    if command -v dnf >/dev/null 2>&1; then\n"
+            "        dnf install -y python3\n"
+            "    elif command -v yum >/dev/null 2>&1; then\n"
+            "        if rpm -qa 'rhui*' | grep -q .; then\n"
+            "            echo 'Updating Azure RHUI client "
+            "before installing Python' >&2\n"
+            "            yum update -y --disablerepo='*' "
+            "--enablerepo='*microsoft*' 'rhui*'\n"
+            "        fi\n"
+            "        yum install -y python3\n"
+            "    elif command -v apt-get >/dev/null 2>&1; then\n"
+            "        apt-get update\n"
+            "        DEBIAN_FRONTEND=noninteractive apt-get install -y python3\n"
+            "    elif command -v zypper >/dev/null 2>&1; then\n"
+            "        zypper --non-interactive install python36\n"
+            "    else\n"
+            "        echo 'VMAccess validation requires Python 3.6 or newer; "
+            "no supported package manager is available' >&2\n"
+            "        exit 1\n"
+            "    fi\n"
+            "    if ! select_python; then\n"
+            "        echo 'VMAccess validation requires Python 3.6 or newer; "
+            "package installation did not provide a supported interpreter' >&2\n"
+            "        exit 1\n"
+            "    fi\n"
+            "fi\n"
+            "\"$VMACCESS_PYTHON\" - <<'VMACCESS_PYTHON'\n"
             f"import sys; sys.argv.append({payload!r})\n"
             f"{source}\nVMACCESS_PYTHON\n"
         )
@@ -243,7 +282,7 @@ class VMAccessTests(VmExtensionTestBase):  # type: ignore[misc]
         try:
             self._script(
                 node,
-                "python3 -c "
+                '"$VMACCESS_PYTHON" -c '
                 + shlex.quote(
                     "import xml.etree.ElementTree as E; "
                     "p='/var/lib/waagent/ovf-env.xml'; t=E.parse(p); "
