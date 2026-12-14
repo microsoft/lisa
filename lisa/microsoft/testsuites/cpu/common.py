@@ -238,7 +238,7 @@ def toggle_cpu_offline_online(node: Node, cpu: str) -> Tuple[str, str, str]:
         timeout=CPU_STATE_CHANGE_TIMEOUT * 2,
     )
     output = f"{result.stdout}\n{result.stderr}".strip()
-    states = CPU_STATE_PATTERN.findall(result.stdout)
+    states: List[str] = CPU_STATE_PATTERN.findall(result.stdout)
     if len(states) != 2:
         raise LisaException(
             f"failed to read the state of cpu{cpu} after the offline and online "
@@ -332,7 +332,7 @@ def write_channel_cpus(node: Node, path_cpu: Dict[str, str]) -> None:
 
 def get_cpu_state(node: Node, cpu: str) -> str:
     output = node.tools[Cat].read(get_cpu_state_file(cpu), force_run=True, sudo=True)
-    states = CPU_STATE_PATTERN.findall(output)
+    states: List[str] = CPU_STATE_PATTERN.findall(output)
     return states[-1] if states else output.strip()
 
 
