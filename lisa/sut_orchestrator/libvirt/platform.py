@@ -54,6 +54,7 @@ from lisa.util import (
     get_public_key_data,
 )
 from lisa.util.logger import Logger, filter_ansi_escape, get_logger
+from lisa.util.perf_timer import create_timer
 
 from . import libvirt_events_thread
 from .console_logger import QemuConsoleLogger
@@ -472,7 +473,11 @@ class BaseLibvirtPlatform(Platform, IBaseLibvirtPlatform):
         self._configure_nodes(environment, log)
 
         try:
+            timer = create_timer()
             self._create_nodes(environment, log)
+            provision_time = timer.elapsed()
+            for node in environment.nodes.list():
+                node.provision_time = provision_time
             self._fill_nodes_metadata(environment, log)
             self._expand_nodes_os_partition(environment, log)
 
@@ -521,6 +526,8 @@ class BaseLibvirtPlatform(Platform, IBaseLibvirtPlatform):
                 raise LisaException(f"file does not exist: {node_runbook.disk_img}")
 
             node = environment.create_node_from_requirement(node_space)
+            # cloud-init metadata collection initializes the guest during deployment.
+            node.capture_boot_time = self.runbook.capture_boot_time
 
             self._configure_node(
                 node,
