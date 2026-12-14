@@ -9,7 +9,6 @@ from func_timeout import func_timeout
 from microsoft.testsuites.power.common import (
     cleanup_env,
     hibernation_before_case,
-    is_distro_supported,
     run_network_workload,
     run_storage_workload,
     verify_hibernation,
@@ -71,7 +70,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_synthetic_network(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         verify_hibernation(node, log)
 
     @TestCaseMetadata(
@@ -87,7 +85,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_sriov_network(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         verify_hibernation(node, log)
 
     @TestCaseMetadata(
@@ -106,7 +103,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_time_sync(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         date = node.tools[Date]
         current_date = date.current()
         newdate = current_date.replace(year=current_date.year + 1)
@@ -152,7 +148,6 @@ class Power(TestSuite):
         self, environment: Environment, log: Logger
     ) -> None:
         client_node = cast(RemoteNode, environment.nodes[0])
-        is_distro_supported(client_node)
         run_network_workload(environment)
         verify_hibernation(client_node, log)
         run_network_workload(environment)
@@ -173,7 +168,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_with_storage_workload(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         run_storage_workload(node)
         verify_hibernation(node, log)
         run_storage_workload(node)
@@ -194,7 +188,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_with_memory_workload(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         stress_ng_tool = node.tools[StressNg]
         stress_ng_tool.launch_vm_stressor(16, "90%", 300)
         verify_hibernation(node, log, throw_error=False)
@@ -227,7 +220,6 @@ class Power(TestSuite):
     def verify_hibernation_synthetic_network_max_nics(
         self, node: Node, log: Logger
     ) -> None:
-        is_distro_supported(node)
         verify_hibernation(node, log)
 
     @TestCaseMetadata(
@@ -248,7 +240,6 @@ class Power(TestSuite):
     def verify_hibernation_sriov_network_max_nics(
         self, node: Node, log: Logger
     ) -> None:
-        is_distro_supported(node)
         verify_hibernation(node, log)
 
     @TestCaseMetadata(
@@ -266,7 +257,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_max_data_disks(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         disk = node.features[Disk]
         data_disks_before_hibernation = disk.get_raw_data_disks()
         verify_hibernation(node, log)
@@ -302,7 +292,6 @@ class Power(TestSuite):
         ),
     )
     def verify_hibernation_with_vm_extension(self, node: Node, log: Logger) -> None:
-        is_distro_supported(node)
         verify_hibernation(
             node, log, use_hibernation_setup_tool=False, verify_using_logs=False
         )
