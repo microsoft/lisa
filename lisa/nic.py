@@ -290,6 +290,22 @@ class Nics(InitializableMixin):
     def get_nic(self, nic_name: str) -> NicInfo:
         return self.nics[nic_name]
 
+    def get_nic_by_identity(self, dev_uuid: str, mac_addr: str) -> NicInfo:
+        """Resolve a saved selection in the current inventory, never by name."""
+        matches = [
+            nic
+            for nic in self.nics.values()
+            if (dev_uuid or mac_addr)
+            and (not dev_uuid or nic.dev_uuid == dev_uuid)
+            and (not mac_addr or nic.mac_addr.lower() == mac_addr.lower())
+        ]
+        if len(matches) != 1:
+            raise LisaException(
+                f"Expected one NIC for device {dev_uuid!r}, MAC {mac_addr!r}; "
+                f"matched {[nic.name for nic in matches]}"
+            )
+        return matches[0]
+
     def get_nic_names(self) -> List[str]:
         return list(self.nics.keys())
 

@@ -2,6 +2,11 @@
 
 Print info about DPDK ports on a system.
 
+The sample uses C11 generic selection to match `rte_eth_dev_get_name_by_port`
+as declared by the build's DPDK headers. It supports both the original
+two-argument API and the newer API that takes the output buffer size, without
+requiring a DPDK version check or a build flag.
+
 ## NOTE: This is a frozen copy from https://www.github.com/mcgov/devname
 
 ## build

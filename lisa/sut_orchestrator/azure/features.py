@@ -651,11 +651,13 @@ class Gpu(AzureFeatureMixin, features.Gpu):
         """
         supported_versions: Dict[Any, List[str]] = {
             Redhat: ["7.9", "8.2"],
-            Ubuntu: ["20.04", "22.04", "24.04"],
+            Ubuntu: ["22.04", "24.04"],
         }
         release = self._node.os.information.release
         if release not in supported_versions.get(type(self._node.os), []):
-            raise UnsupportedOperationException("GPU Extension not supported")
+            raise UnsupportedOperationException(
+                f"GPU Extension not supported on {self._node.os.name} {release}"
+            )
         if type(self._node.os) is Redhat:
             self._node.os.handle_rhui_issue()
         extension = self._node.features[AzureExtension]
@@ -1067,14 +1069,14 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
         vm_name: str,
         network_interfaces_section: List[Dict[str, Any]],
     ) -> None:
-        """Helper method to update VM network interfaces with retry logic."""
+        """Update VM network interfaces and wait for completion, retrying conflicts."""
         compute_client.virtual_machines.begin_update(
             resource_group_name=resource_group_name,
             vm_name=vm_name,
             parameters={
                 "network_profile": {"network_interfaces": network_interfaces_section},
             },
-        )
+        ).result()
 
     def attach_nics(
         self, extra_nic_count: int, enable_accelerated_networking: bool = True
@@ -1132,7 +1134,7 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
                 resource_group_name=self._resource_group_name,
                 network_interface_name=extra_nic_name,
                 parameters=params,
-            )
+            ).result()
             self._log.debug(f"create the nic {extra_nic_name} successfully.")
             extra_nic = network_client.network_interfaces.get(
                 network_interface_name=extra_nic_name,
@@ -3651,7 +3653,8 @@ class AzureExtension(AzureFeatureMixin, Feature):
         )
         return extension
 
-    def normalize_type_handler_version(self, version: str) -> Tuple[str, bool]:
+    @classmethod
+    def normalize_type_handler_version(cls, version: str) -> Tuple[str, bool]:
         """
         Normalize a requested extension version for installation.
 
@@ -3661,7 +3664,7 @@ class AzureExtension(AzureFeatureMixin, Feature):
             - True if the original version included a patch component
         """
         requested_version = version.strip()
-        matched = self._TYPE_HANDLER_VERSION_PATTERN.fullmatch(requested_version)
+        matched = cls._TYPE_HANDLER_VERSION_PATTERN.fullmatch(requested_version)
         if not matched:
             raise LisaException(
                 "Invalid extension_version format. Expected 'Major.Minor' "

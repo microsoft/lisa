@@ -5,15 +5,23 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Tuple
 from unittest.case import TestCase
 from unittest.mock import Mock, call, patch
 
+from assertpy import assert_that
 from azure.core.exceptions import HttpResponseError, ODataV4Format
 from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 
 from lisa import schema
 from lisa.environment import Environment
 from lisa.sut_orchestrator.azure import platform_
+from lisa.sut_orchestrator.azure.common import (
+    AzureNodeSchema,
+    AzureVmMarketplaceSchema,
+    CommunityGalleryImageSchema,
+    SharedImageGallerySchema,
+)
 from lisa.util import KernelPanicException, LisaException, RootFsMountFailedException
 from lisa.util.logger import get_logger
 
@@ -193,3 +201,120 @@ class AzureSerialConsoleTestCase(TestCase):
                 self._log,
                 self._environment,
             )
+
+
+class AzureImageOSTypeTestCase(TestCase):
+    def setUp(self) -> None:
+        self._platform = platform_.AzurePlatform(schema.Platform())
+        self._platform._azure_runbook = platform_.AzurePlatformSchema(deploy=False)
+        self._log = get_logger("test", "azure_image_os_type")
+
+    def test_gallery_image_os_type(self) -> None:
+        gallery_types = (SharedImageGallerySchema, CommunityGalleryImageSchema)
+        cases = [
+            ("Linux", True),
+            ("linux", True),
+            ("Windows", False),
+            (None, None),
+            ("Unknown", None),
+        ]
+
+        for gallery_type in gallery_types:
+            for os_type, expected in cases:
+                with self.subTest(gallery_type=gallery_type.__name__, os_type=os_type):
+                    image = gallery_type()
+                    with patch.object(
+                        image,
+                        "query_platform",
+                        return_value=SimpleNamespace(os_type=os_type),
+                    ):
+                        result = self._platform._resolve_gallery_image_is_linux(
+                            None, image
+                        )
+                    self.assertIs(expected, result)
+
+    def test_gallery_image_os_type_explicit_override_skips_query(self) -> None:
+        gallery_types = (SharedImageGallerySchema, CommunityGalleryImageSchema)
+
+        for gallery_type in gallery_types:
+            for is_linux in (True, False):
+                with self.subTest(
+                    gallery_type=gallery_type.__name__, is_linux=is_linux
+                ):
+                    image = gallery_type()
+                    with patch.object(image, "query_platform") as query_platform:
+                        result = self._platform._resolve_gallery_image_is_linux(
+                            is_linux, image
+                        )
+                    self.assertIs(is_linux, result)
+                    query_platform.assert_not_called()
+
+    def test_gallery_image_unknown_os_type_defaults_to_linux(self) -> None:
+        for image_attr, image in (
+            ("shared_gallery", SharedImageGallerySchema()),
+            (
+                "community_gallery_image",
+                CommunityGalleryImageSchema(),
+            ),
+        ):
+            with self.subTest(image_attr=image_attr):
+                node_space, runbook = self._create_node_space()
+                setattr(runbook, image_attr, image)
+                with patch.object(image, "resolve_version"), patch.object(
+                    image,
+                    "query_platform",
+                    return_value=SimpleNamespace(os_type=None),
+                ):
+                    result = self._platform._create_node_runbook(
+                        0, node_space, self._log, "test"
+                    )
+                self.assertTrue(result.is_linux)
+
+    def test_marketplace_explicit_override_still_resolves_version(self) -> None:
+        for is_linux in (True, False):
+            with self.subTest(is_linux=is_linux):
+                image = AzureVmMarketplaceSchema(version="Latest")
+                with patch.object(
+                    self._platform,
+                    "_resolve_marketplace_image",
+                    return_value=SimpleNamespace(version="2026.11.30"),
+                ), patch.object(self._platform, "get_image_info") as get_image_info:
+                    result = self._platform._resolve_marketplace_image_is_linux(
+                        is_linux, "westus3", image
+                    )
+
+                self.assertIs(is_linux, result)
+                self.assertEqual("2026.11.30", image.version)
+                get_image_info.assert_not_called()
+
+    def test_marketplace_os_type_and_default(self) -> None:
+        for os_type, expected in (("Windows", False), (None, True)):
+            with self.subTest(os_type=os_type):
+                node_space, runbook = self._create_node_space()
+                runbook.marketplace = AzureVmMarketplaceSchema(version="Latest")
+                with patch.object(
+                    self._platform,
+                    "_resolve_marketplace_image",
+                    return_value=SimpleNamespace(version="2026.11.30"),
+                ), patch.object(
+                    self._platform,
+                    "get_image_info",
+                    return_value=SimpleNamespace(
+                        os_disk_image=SimpleNamespace(operating_system=os_type)
+                    ),
+                ):
+                    result = self._platform._create_node_runbook(
+                        0, node_space, self._log, "test"
+                    )
+                self.assertIs(expected, result.is_linux)
+                marketplace = result.marketplace
+                assert_that(marketplace).is_not_none()
+                if marketplace is None:
+                    self.fail("marketplace image was not configured")
+                self.assertEqual("2026.11.30", marketplace.version)
+
+    def _create_node_space(self) -> Tuple[schema.NodeSpace, AzureNodeSchema]:
+        node_space = schema.NodeSpace()
+        runbook = AzureNodeSchema(vm_size="Standard_D2s_v5", location="westus3")
+        node_space.set_extended_runbook(runbook, platform_.AZURE)
+        return node_space, runbook

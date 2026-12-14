@@ -15,6 +15,7 @@ from lisa import (
     TestCaseMetadata,
     TestSuite,
     TestSuiteMetadata,
+    schema,
     simple_requirement,
 )
 from lisa.features import Gpu, GpuEnabled
@@ -28,7 +29,7 @@ from lisa.operating_system import (
     Ubuntu,
     Windows,
 )
-from lisa.sut_orchestrator.azure.features import AzureExtension
+from lisa.sut_orchestrator.azure.features import ArchitectureSettings, AzureExtension
 from lisa.tools import (
     Dmesg,
     Lspci,
@@ -171,6 +172,7 @@ class GpuTestSuite(TestSuite):
     @TestCaseMetadata(
         description="""
             This test case verifies if gpu drivers are installed using extension.
+            Requires x64. Unsupported OS releases are skipped before installation.
 
             Steps:
             1. Install the GPU Driver using Extension.
@@ -180,7 +182,11 @@ class GpuTestSuite(TestSuite):
         """,
         timeout=TIMEOUT,
         requirement=simple_requirement(
-            supported_features=[GpuEnabled(), AzureExtension],
+            supported_features=[
+                GpuEnabled(),
+                AzureExtension,
+                ArchitectureSettings(arch=schema.ArchitectureType.x64),
+            ],
             unsupported_os=[AlmaLinux, Oracle, Suse],
         ),
         priority=2,
@@ -191,11 +197,11 @@ class GpuTestSuite(TestSuite):
         gpu_feature = node.features[Gpu]
         try:
             gpu_feature._install_driver_using_platform_feature()
-        except UnsupportedOperationException:
+        except UnsupportedOperationException as error:
             raise SkippedException(
-                "GPU Driver Installation using extension is not supported\n"
+                f"GPU Driver Installation using extension is not supported: {error}\n"
                 "https://learn.microsoft.com/en-us/azure/virtual-machines/extensions/hpccompute-gpu-linux"  # noqa: E501
-            )
+            ) from error
         reboot_tool = node.tools[Reboot]
         reboot_tool.reboot_and_check_panic(log_path)
         _check_driver_installed(node, log)
