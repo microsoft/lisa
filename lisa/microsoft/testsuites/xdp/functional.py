@@ -611,7 +611,7 @@ class XdpFunctional(TestSuite):
                         (restored.gro_setting, restored.lro_setting),
                         f"XdpDump did not restore GRO/LRO on {vf}",
                     ).is_equal_to((offloads.gro_setting, offloads.lro_setting))
-            except Exception:
+            except (LisaException, AssertionError):
                 node.log.error(f"Could not verify restoration on {vf}", exc_info=True)
                 if original_failure is None or isinstance(
                     original_failure, SkippedException
@@ -655,7 +655,7 @@ class XdpFunctional(TestSuite):
                         self._vf_xdp_state(ip, vf).get("mode", 0),
                         f"XdpDump left an XDP program attached on {vf}",
                     ).is_zero()
-            except Exception:
+            except (LisaException, AssertionError):
                 xdpdump.node.log.error(f"XdpDump cleanup failed on {vf}", exc_info=True)
                 if original_failure is None:
                     raise
