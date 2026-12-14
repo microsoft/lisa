@@ -2,6 +2,16 @@
 
 This document provides comprehensive guidelines for generating test suggestions for pull requests (PRs) in the LISA project. These guidelines ensure thorough validation while maintaining cost efficiency and testing relevance.
 
+## Mandatory Rule for AI-Generated Code
+
+This rule applies to all LISA code generated or modified using Copilot, repository prompts, MCP tools, or any other AI tool.
+
+- **Do not create new selftest files** to validate generated code, test cases, or files. This includes files under `selftests/` and equivalent standalone unit-test or validation files anywhere else in the repository.
+- **Do not stage, commit, or include AI-generated selftest files in a PR.** There is no exception for framework-level changes.
+- Validate changes using existing tests, the relevant LISA integration/end-to-end cases, and the required lint/type checks. Running existing selftests does not require creating new selftest files.
+- Before committing or submitting a PR, inspect both the staged changes and the complete PR diff against its target branch. Exclude any AI-generated selftest files from the commit and PR; do not delete or revert unrelated contributor changes.
+- This rule does not prohibit the requested LISA `TestSuite` integration/end-to-end test files under `lisa/microsoft/testsuites/`.
+
 ## Overview
 
 When reviewing or creating PRs, follow these three key areas of testing guidance:

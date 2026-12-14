@@ -14,7 +14,7 @@ from lisa.base_tools import Cat
 from lisa.executable import Tool
 from lisa.messages import TestStatus, send_sub_test_result_message
 from lisa.testsuite import TestResult
-from lisa.tools import Chmod, Dmesg, Echo, Mkdir, Perf, StressNg
+from lisa.tools import Chmod, Dmesg, Echo, Mkdir, Perf, StressNg, Uname
 from lisa.util import LisaException, UnsupportedDistroException
 from lisa.util.process import ExecutableResult
 
@@ -243,10 +243,22 @@ class TlbStress(Tool):
             "stress-ng",
             "numactl",
         ]
-        if isinstance(self.node.os, Ubuntu):
-            packages.append("linux-tools-generic")
-
         self.node.os.install_packages(packages)  # type: ignore
+
+        if isinstance(self.node.os, Ubuntu):
+            try:
+                kernel_release = (
+                    self.node.tools[Uname].get_linux_information().kernel_version_raw
+                )
+                # Example kernel release: 5.15.0-203-generic
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.+-]*", kernel_release):
+                    self._log.debug(
+                        f"Invalid kernel release for perf tools: {kernel_release!r}"
+                    )
+                    return
+                self.node.os.install_packages(f"linux-tools-{kernel_release}")
+            except (AssertionError, LisaException) as e:
+                self._log.debug(f"Could not install matching Ubuntu perf tools: {e}")
 
     def _install_azurelinux_deps(self) -> None:
         """Install dependencies for Azure Linux/CBL Mariner systems"""

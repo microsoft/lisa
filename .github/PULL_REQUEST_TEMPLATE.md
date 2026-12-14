@@ -18,6 +18,7 @@
 
 - [ ] Description is filled in above
 - [ ] No credentials, secrets, or internal details are included
+- [ ] No AI-generated selftest files are included (under `selftests/` or elsewhere, including for framework-level changes)
 - [ ] Peer review requested (if not, add required peer reviewers after raising PR)
 - [ ] Tests executed and results posted below
 
