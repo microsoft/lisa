@@ -30,12 +30,12 @@ from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 from lisa import schema
 from lisa.environment import Environment
 from lisa.microsoft.testsuites.azure import (
-    winre_artifacts,
-    winre_context,
-    winre_retry,
-    winre_scenario,
-    winre_scripts,
-    winre_vm,
+    winre_artifact_configuration,
+    winre_guest_scripts,
+    winre_operations_logging_helper,
+    winre_operations_retry_helper,
+    winre_validation_scenario,
+    winre_vm_operations,
 )
 from lisa.sut_orchestrator.azure import common, platform_
 from lisa.sut_orchestrator.azure.common import (
@@ -97,12 +97,12 @@ class AzureWindowsRecoveryTestCase(TestCase):
         )
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "get_resource_management_client",
             return_value=resource_client,
         ):
             with self.assertRaisesRegex(SkippedException, "Secure Boot"):
-                winre_vm._verify_recovery_profile(
+                winre_vm_operations._verify_recovery_profile(
                     platform,
                     "test-rg",
                     "test-vm",
@@ -121,12 +121,12 @@ class AzureWindowsRecoveryTestCase(TestCase):
         )
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "get_resource_management_client",
             return_value=resource_client,
         ):
             with self.assertRaisesRegex(LisaException, "enableWindowsRecovery=true"):
-                winre_vm._verify_recovery_profile(
+                winre_vm_operations._verify_recovery_profile(
                     platform,
                     "test-rg",
                     "test-vm",
@@ -141,14 +141,14 @@ class AzureWindowsRecoveryTestCase(TestCase):
         resource_client.resources.get_by_id.side_effect = error
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "get_resource_management_client",
             return_value=resource_client,
         ):
             with self.assertRaisesRegex(
                 SkippedException, "did not return the VM recovery profile"
             ):
-                winre_vm._verify_recovery_profile(
+                winre_vm_operations._verify_recovery_profile(
                     platform,
                     "test-rg",
                     "test-vm",
@@ -205,8 +205,8 @@ class WindowsRecoveryManagedIdentityHelperTestCase(TestCase):
                 )
                 operation = compute.virtual_machines.begin_update.return_value
 
-                with patch.object(winre_vm, "wait_operation") as wait:
-                    winre_vm._attach_artifact_managed_identity(
+                with patch.object(winre_vm_operations, "wait_operation") as wait:
+                    winre_vm_operations._attach_artifact_managed_identity(
                         compute.virtual_machines,
                         "test-rg",
                         "test-vm",
@@ -235,8 +235,8 @@ class WindowsRecoveryManagedIdentityHelperTestCase(TestCase):
 
 
 class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
-    def _create_scenario(self) -> winre_scenario.WinREScenario:
-        scenario = object.__new__(winre_scenario.WinREScenario)
+    def _create_scenario(self) -> winre_validation_scenario.WinREValidationScenario:
+        scenario = object.__new__(winre_validation_scenario.WinREValidationScenario)
         scenario.node = Mock()
         scenario.log = Mock()
         scenario.platform = Mock()
@@ -246,15 +246,19 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
         scenario.arm = Mock()
         scenario.compute = Mock()
         scenario.urls = {}
-        scenario.artifact_configuration = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION
+        scenario.artifact_configuration = (
+            winre_artifact_configuration.DEFAULT_ARTIFACT_CONFIGURATION
+        )
         return scenario
 
     def test_configuration_builds_exact_clean_blob_urls(self) -> None:
-        configuration = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION
+        configuration = winre_artifact_configuration.DEFAULT_ARTIFACT_CONFIGURATION
 
         urls = configuration.get_urls()
 
-        self.assertEqual(set(winre_artifacts.REQUIRED_ARTIFACTS), set(urls))
+        self.assertEqual(
+            set(winre_artifact_configuration.REQUIRED_ARTIFACTS), set(urls)
+        )
         self.assertEqual(
             "https://runtimewinreartifacts.blob.core.windows.net/"
             "bugchecker/BugChecker.ps1",
@@ -272,9 +276,9 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
         arm = Mock()
 
         with patch.object(
-            winre_scenario, "_attach_artifact_managed_identity"
+            winre_validation_scenario, "_attach_artifact_managed_identity"
         ) as attach_identity, patch.object(
-            winre_scenario,
+            winre_validation_scenario,
             "get_resource_management_client",
             return_value=arm,
         ):
@@ -285,17 +289,19 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
             scenario.compute,
             "test-rg",
             "test-vm",
-            winre_artifacts.MANAGED_IDENTITY_RESOURCE_ID,
+            winre_artifact_configuration.MANAGED_IDENTITY_RESOURCE_ID,
             scenario.log,
         )
         self.assertIs(arm, scenario.arm)
-        self.assertEqual(set(winre_artifacts.REQUIRED_ARTIFACTS), set(scenario.urls))
+        self.assertEqual(
+            set(winre_artifact_configuration.REQUIRED_ARTIFACTS), set(scenario.urls)
+        )
 
     def test_identity_attachment_failure_is_inconclusive(self) -> None:
         scenario = self._create_scenario()
 
         with patch.object(
-            winre_scenario,
+            winre_validation_scenario,
             "_attach_artifact_managed_identity",
             side_effect=LisaException("assign failed"),
         ):
@@ -308,8 +314,10 @@ class WindowsRecoveryManagedIdentityArtifactTestCase(TestCase):
         scenario = self._create_scenario()
         scenario.urls = scenario.artifact_configuration.get_urls()
 
-        with patch.object(winre_scenario, "_prepare_bugchecker"), patch.object(
-            winre_scenario,
+        with patch.object(
+            winre_validation_scenario, "_prepare_bugchecker"
+        ), patch.object(
+            winre_validation_scenario,
             "_install_bugchecker",
             side_effect=LisaTimeoutException("extension timed out"),
         ):
@@ -353,7 +361,7 @@ class WindowsRecoveryEvidenceTestCase(TestCase):
         )
 
         self.assertTrue(
-            winre_vm._non_correcting_remediation_complete(
+            winre_vm_operations._non_correcting_remediation_complete(
                 view, "HelloWorldRemediation.exe", Mock()
             )
         )
@@ -395,7 +403,7 @@ class WindowsRecoveryEvidenceTestCase(TestCase):
             with self.subTest(handler=handler):
                 view = self._corrective_view(handler)
                 self.assertTrue(
-                    winre_vm._recovery_complete(
+                    winre_vm_operations._recovery_complete(
                         view, "CorrectedRemediation.exe", Mock()
                     )
                 )
@@ -409,7 +417,7 @@ class WindowsRecoveryEvidenceTestCase(TestCase):
             with self.subTest(handler=handler, code=code):
                 view = self._corrective_view(handler, handler_code=code)
                 self.assertFalse(
-                    winre_vm._recovery_complete(
+                    winre_vm_operations._recovery_complete(
                         view, "CorrectedRemediation.exe", Mock()
                     )
                 )
@@ -423,7 +431,7 @@ class WindowsRecoveryEvidenceTestCase(TestCase):
             with self.subTest(message=message):
                 view = self._corrective_view("RunCommandWindows", message=message)
                 self.assertFalse(
-                    winre_vm._recovery_complete(
+                    winre_vm_operations._recovery_complete(
                         view, "CorrectedRemediation.exe", Mock()
                     )
                 )
@@ -433,7 +441,7 @@ class WindowsRecoveryLoggingTestCase(TestCase):
     def test_structured_event_log_is_valid_deterministic_json(self) -> None:
         log = Mock()
 
-        winre_context.log_event(
+        winre_operations_logging_helper.log_event(
             log,
             "phase_complete",
             phase="artifact_download",
@@ -478,8 +486,10 @@ class WindowsRecoveryRetryTestCase(TestCase):
             ]
         )
 
-        with patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
-            result = winre_retry.retry_transient_operation(
+        with patch.object(
+            winre_operations_retry_helper, "sleep_with_cancellation"
+        ) as retry_sleep:
+            result = winre_operations_retry_helper.retry_transient_operation(
                 operation,
                 "test operation",
                 Mock(),
@@ -494,9 +504,11 @@ class WindowsRecoveryRetryTestCase(TestCase):
         error.status_code = 403
         operation = Mock(side_effect=error)
 
-        with patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
+        with patch.object(
+            winre_operations_retry_helper, "sleep_with_cancellation"
+        ) as retry_sleep:
             with self.assertRaisesRegex(SkippedException, "status=403"):
-                winre_retry.retry_transient_operation(
+                winre_operations_retry_helper.retry_transient_operation(
                     operation,
                     "test operation",
                     Mock(),
@@ -508,9 +520,11 @@ class WindowsRecoveryRetryTestCase(TestCase):
     def test_long_running_timeout_is_not_retried(self) -> None:
         operation = Mock(side_effect=LisaTimeoutException("operation timed out"))
 
-        with patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
+        with patch.object(
+            winre_operations_retry_helper, "sleep_with_cancellation"
+        ) as retry_sleep:
             with self.assertRaises(LisaTimeoutException):
-                winre_retry.retry_transient_operation(
+                winre_operations_retry_helper.retry_transient_operation(
                     operation,
                     "long-running operation",
                     Mock(),
@@ -522,12 +536,14 @@ class WindowsRecoveryRetryTestCase(TestCase):
     def test_transient_operation_exhaustion_is_inconclusive(self) -> None:
         operation = Mock(side_effect=ServiceRequestError("unavailable"))
 
-        with patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
+        with patch.object(
+            winre_operations_retry_helper, "sleep_with_cancellation"
+        ) as retry_sleep:
             with self.assertRaisesRegex(
                 SkippedException,
                 "did not complete after 6 transient attempts",
             ):
-                winre_retry.retry_transient_operation(
+                winre_operations_retry_helper.retry_transient_operation(
                     operation,
                     "test operation",
                     Mock(),
@@ -541,13 +557,15 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_retry, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_retry, "sleep_with_cancellation") as retry_sleep:
+            winre_operations_retry_helper, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_operations_retry_helper, "sleep_with_cancellation"
+        ) as retry_sleep:
             with self.assertRaisesRegex(
                 SkippedException,
                 "could not retry within its operation timeout",
             ):
-                winre_retry.retry_transient_operation(
+                winre_operations_retry_helper.retry_transient_operation(
                     operation,
                     "test operation",
                     Mock(),
@@ -558,8 +576,12 @@ class WindowsRecoveryRetryTestCase(TestCase):
         retry_sleep.assert_not_called()
 
     def test_remaining_timeout_never_exceeds_configured_maximum(self) -> None:
-        with patch.object(winre_retry, "monotonic", return_value=100.0):
-            remaining = winre_retry.remaining_timeout(1000.0000000000001, 900)
+        with patch.object(
+            winre_operations_retry_helper, "monotonic", return_value=100.0
+        ):
+            remaining = winre_operations_retry_helper.remaining_timeout(
+                1000.0000000000001, 900
+            )
 
         self.assertEqual(900, remaining)
 
@@ -568,7 +590,7 @@ class WindowsRecoveryRetryTestCase(TestCase):
         compute = Mock()
         compute.get.return_value = machine
 
-        result = winre_vm._wait_for_vm_provisioning(
+        result = winre_vm_operations._wait_for_vm_provisioning(
             compute,
             "test-rg",
             "test-vm",
@@ -582,7 +604,7 @@ class WindowsRecoveryRetryTestCase(TestCase):
         compute.get.return_value = SimpleNamespace(provisioning_state="Failed")
 
         with self.assertRaisesRegex(LisaException, "state is 'Failed'"):
-            winre_vm._wait_for_vm_provisioning(
+            winre_vm_operations._wait_for_vm_provisioning(
                 compute,
                 "test-rg",
                 "test-vm",
@@ -595,12 +617,14 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep):
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
+        ):
             with self.assertRaisesRegex(
                 LisaException, "did not reach provisioning state 'Succeeded'"
             ):
-                winre_vm._wait_for_vm_provisioning(
+                winre_vm_operations._wait_for_vm_provisioning(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -614,9 +638,9 @@ class WindowsRecoveryRetryTestCase(TestCase):
         compute = Mock()
         compute.get.side_effect = ServiceRequestError("unavailable")
 
-        with patch.object(winre_vm, "_sleep_with_cancellation"):
+        with patch.object(winre_vm_operations, "_sleep_with_cancellation"):
             with self.assertRaisesRegex(SkippedException, "did not reliably return"):
-                winre_vm._wait_for_vm_provisioning(
+                winre_vm_operations._wait_for_vm_provisioning(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -634,8 +658,10 @@ class WindowsRecoveryRetryTestCase(TestCase):
             properties=SimpleNamespace(provisioning_state="Succeeded")
         )
 
-        with patch.object(winre_vm, "_sleep_with_cancellation") as retry_sleep:
-            winre_vm._arm_deploy(
+        with patch.object(
+            winre_vm_operations, "_sleep_with_cancellation"
+        ) as retry_sleep:
+            winre_vm_operations._arm_deploy(
                 client,
                 "test-rg",
                 "test-deployment",
@@ -653,8 +679,8 @@ class WindowsRecoveryRetryTestCase(TestCase):
     def test_arm_deployment_uses_unique_name_for_each_invocation(self) -> None:
         client = Mock()
 
-        with patch.object(winre_vm, "wait_operation"):
-            winre_vm._arm_deploy(
+        with patch.object(winre_vm_operations, "wait_operation"):
+            winre_vm_operations._arm_deploy(
                 client,
                 "test-rg",
                 "test-deployment",
@@ -662,7 +688,7 @@ class WindowsRecoveryRetryTestCase(TestCase):
                 {},
                 Mock(),
             )
-            winre_vm._arm_deploy(
+            winre_vm_operations._arm_deploy(
                 client,
                 "test-rg",
                 "test-deployment",
@@ -683,13 +709,15 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep):
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
+        ):
             with self.assertRaisesRegex(
                 SkippedException,
                 "6 consecutive transient failures",
             ):
-                winre_vm._wait_for(
+                winre_vm_operations._wait_for(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -723,9 +751,11 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep):
-            result = winre_vm._wait_for(
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
+        ):
+            result = winre_vm_operations._wait_for(
                 compute,
                 "test-rg",
                 "test-vm",
@@ -749,13 +779,15 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep):
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
+        ):
             with self.assertRaisesRegex(
                 LisaException,
                 "WinRE entry.*6 successful observations",
             ):
-                winre_vm._wait_for(
+                winre_vm_operations._wait_for(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -787,10 +819,12 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
-        ), patch.object(winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep):
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
+        ), patch.object(
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
+        ):
             with self.assertRaisesRegex(LisaException, "6 successful observations"):
-                winre_vm._wait_for(
+                winre_vm_operations._wait_for(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -807,9 +841,11 @@ class WindowsRecoveryRetryTestCase(TestCase):
         error.status_code = 403
         compute.instance_view.side_effect = error
 
-        with patch.object(winre_vm, "_sleep_with_cancellation") as retry_sleep:
+        with patch.object(
+            winre_vm_operations, "_sleep_with_cancellation"
+        ) as retry_sleep:
             with self.assertRaisesRegex(SkippedException, "status=403"):
-                winre_vm._wait_for(
+                winre_vm_operations._wait_for(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -827,13 +863,13 @@ class WindowsRecoveryRetryTestCase(TestCase):
         clock = self._Clock()
 
         with patch.object(
-            winre_retry, "monotonic", side_effect=clock.monotonic
+            winre_operations_retry_helper, "monotonic", side_effect=clock.monotonic
         ), patch.object(
-            winre_retry, "sleep", side_effect=clock.sleep
+            winre_operations_retry_helper, "sleep", side_effect=clock.sleep
         ) as bounded_sleep, patch.object(
-            winre_retry, "check_cancelled"
+            winre_operations_retry_helper, "check_cancelled"
         ) as cancellation:
-            winre_retry.sleep_with_cancellation(3.2)
+            winre_operations_retry_helper.sleep_with_cancellation(3.2)
 
         self.assertAlmostEqual(3.2, clock.now)
         self.assertTrue(all(item.args[0] <= 1 for item in bounded_sleep.call_args_list))
@@ -851,7 +887,7 @@ class WindowsRecoveryPreparationTestCase(TestCase):
             ]
         )
 
-        boot_time = winre_scripts.parse_preparation_receipt(output, "operation-1")
+        boot_time = winre_guest_scripts.parse_preparation_receipt(output, "operation-1")
 
         self.assertEqual(
             datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc),
@@ -874,14 +910,14 @@ class WindowsRecoveryPreparationTestCase(TestCase):
             status,
             parsed_location,
             wim_exists,
-        ) = winre_scripts.parse_winre_configuration_receipt(output, "operation-1")
+        ) = winre_guest_scripts.parse_winre_configuration_receipt(output, "operation-1")
 
         self.assertEqual("Enabled", status)
         self.assertEqual(location, parsed_location)
         self.assertTrue(wim_exists)
 
     def test_winre_configuration_script_checks_for_wim(self) -> None:
-        script = winre_scripts.winre_configuration_script("operation-1")
+        script = winre_guest_scripts.winre_configuration_script("operation-1")
 
         self.assertIn("Winre.wim", script)
         self.assertIn("Test-Path -LiteralPath $wimPath -PathType Leaf", script)
@@ -890,17 +926,17 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         location = r"\\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE"
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_guest_powershell",
             return_value="receipt",
         ) as guest_command, patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_parse_winre_configuration_receipt",
             side_effect=[("Disabled", "", False), ("Enabled", location, True)],
         ), patch.object(
-            winre_vm, "_sleep_with_cancellation"
+            winre_vm_operations, "_sleep_with_cancellation"
         ) as retry_sleep:
-            result = winre_vm._validate_winre_configuration(
+            result = winre_vm_operations._validate_winre_configuration(
                 Mock(),
                 "test-rg",
                 "test-vm",
@@ -913,21 +949,21 @@ class WindowsRecoveryPreparationTestCase(TestCase):
 
     def test_winre_configuration_exhaustion_is_failure(self) -> None:
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_guest_powershell",
             return_value="receipt",
         ) as guest_command, patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_parse_winre_configuration_receipt",
             return_value=("Disabled", "", False),
         ), patch.object(
-            winre_vm, "_sleep_with_cancellation"
+            winre_vm_operations, "_sleep_with_cancellation"
         ) as retry_sleep:
             with self.assertRaisesRegex(
                 LisaException,
                 "WinRE configuration was not ready after 6 attempts",
             ):
-                winre_vm._validate_winre_configuration(
+                winre_vm_operations._validate_winre_configuration(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -940,18 +976,18 @@ class WindowsRecoveryPreparationTestCase(TestCase):
     def test_winre_configuration_missing_wim_is_failure(self) -> None:
         location = r"\\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE"
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_guest_powershell",
             return_value="receipt",
         ), patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_parse_winre_configuration_receipt",
             return_value=("Enabled", location, False),
         ), patch.object(
-            winre_vm, "_sleep_with_cancellation"
+            winre_vm_operations, "_sleep_with_cancellation"
         ):
             with self.assertRaisesRegex(LisaException, "wimExists=False"):
-                winre_vm._validate_winre_configuration(
+                winre_vm_operations._validate_winre_configuration(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -960,14 +996,14 @@ class WindowsRecoveryPreparationTestCase(TestCase):
 
     def test_winre_configuration_unobservable_is_inconclusive(self) -> None:
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_guest_powershell",
             side_effect=LisaException("run command unavailable"),
-        ), patch.object(winre_vm, "_sleep_with_cancellation"):
+        ), patch.object(winre_vm_operations, "_sleep_with_cancellation"):
             with self.assertRaisesRegex(
                 SkippedException, "did not return a valid WinRE configuration"
             ):
-                winre_vm._validate_winre_configuration(
+                winre_vm_operations._validate_winre_configuration(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -978,11 +1014,11 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         error = SkippedException("Inconclusive: transient retries exhausted")
         error.__cause__ = ServiceRequestError("unavailable")
 
-        with patch.object(winre_vm, "_arm_deploy", side_effect=error):
+        with patch.object(winre_vm_operations, "_arm_deploy", side_effect=error):
             with self.assertRaisesRegex(
                 LisaException, "could not be submitted after transient retries"
             ):
-                winre_vm._submit_recovery_run_command(
+                winre_vm_operations._submit_recovery_run_command(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -1004,19 +1040,19 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         with ExitStack() as patches:
             run_test_signing = patches.enter_context(
                 patch.object(
-                    winre_vm,
+                    winre_vm_operations,
                     "_run_test_signing_command",
                     side_effect=[previous_boot, current_boot],
                 )
             )
             wait_for_extension = patches.enter_context(
-                patch.object(winre_vm, "_wait_for_extension_ready")
+                patch.object(winre_vm_operations, "_wait_for_extension_ready")
             )
             wait_for_restart = patches.enter_context(
-                patch.object(winre_vm, "wait_operation")
+                patch.object(winre_vm_operations, "wait_operation")
             )
 
-            winre_vm._prepare_bugchecker(compute, "test-rg", "test-vm", log)
+            winre_vm_operations._prepare_bugchecker(compute, "test-rg", "test-vm", log)
 
         self.assertEqual(
             [
@@ -1041,19 +1077,21 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         with ExitStack() as patches:
             run_test_signing = patches.enter_context(
                 patch.object(
-                    winre_vm,
+                    winre_vm_operations,
                     "_run_test_signing_command",
                     side_effect=[previous_boot, current_boot],
                 )
             )
             wait_for_extension = patches.enter_context(
-                patch.object(winre_vm, "_wait_for_extension_ready")
+                patch.object(winre_vm_operations, "_wait_for_extension_ready")
             )
             wait_for_restart = patches.enter_context(
-                patch.object(winre_vm, "wait_operation")
+                patch.object(winre_vm_operations, "wait_operation")
             )
 
-            winre_vm._prepare_bugchecker(compute, "test-rg", "test-vm", Mock())
+            winre_vm_operations._prepare_bugchecker(
+                compute, "test-rg", "test-vm", Mock()
+            )
 
         self.assertEqual(2, run_test_signing.call_count)
         wait_for_extension.assert_called_once()
@@ -1063,7 +1101,9 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         compute = Mock()
         compute.begin_restart.side_effect = ServiceRequestError("response unavailable")
 
-        restart = winre_vm._submit_restart(compute, "test-rg", "test-vm", Mock())
+        restart = winre_vm_operations._submit_restart(
+            compute, "test-rg", "test-vm", Mock()
+        )
 
         self.assertIsNone(restart)
         compute.begin_restart.assert_called_once_with("test-rg", "test-vm")
@@ -1073,16 +1113,16 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         clock = WindowsRecoveryRetryTestCase._Clock()
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_test_signing_command",
             return_value=boot_time,
         ), patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
         ), patch.object(
-            winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
         ):
             with self.assertRaisesRegex(LisaException, "newer Windows boot time"):
-                winre_vm._wait_for_new_boot(
+                winre_vm_operations._wait_for_new_boot(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -1097,13 +1137,13 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         current_boot = previous_boot + timedelta(minutes=2)
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_test_signing_command",
             side_effect=[previous_boot, current_boot],
         ) as read_boot, patch.object(
-            winre_vm, "_sleep_with_cancellation"
+            winre_vm_operations, "_sleep_with_cancellation"
         ) as retry_sleep:
-            result = winre_vm._wait_for_new_boot(
+            result = winre_vm_operations._wait_for_new_boot(
                 Mock(),
                 "test-rg",
                 "test-vm",
@@ -1122,16 +1162,16 @@ class WindowsRecoveryPreparationTestCase(TestCase):
         clock = WindowsRecoveryRetryTestCase._Clock()
 
         with patch.object(
-            winre_vm,
+            winre_vm_operations,
             "_run_test_signing_command",
             return_value=boot_time,
         ), patch.object(
-            winre_vm, "monotonic", side_effect=clock.monotonic
+            winre_vm_operations, "monotonic", side_effect=clock.monotonic
         ), patch.object(
-            winre_vm, "_sleep_with_cancellation", side_effect=clock.sleep
+            winre_vm_operations, "_sleep_with_cancellation", side_effect=clock.sleep
         ):
             with self.assertRaisesRegex(SkippedException, "newer Windows boot time"):
-                winre_vm._wait_for_new_boot(
+                winre_vm_operations._wait_for_new_boot(
                     Mock(),
                     "test-rg",
                     "test-vm",
@@ -1160,18 +1200,18 @@ class WindowsRecoveryPreparationTestCase(TestCase):
             LisaException,
             "VMExtensionProvisioningError",
         ):
-            winre_vm._raise_azure_operation_failure(error, Mock())
+            winre_vm_operations._raise_azure_operation_failure(error, Mock())
 
     def test_azure_authorization_error_is_inconclusive(self) -> None:
         error = HttpResponseError(message="Forbidden")
         error.status_code = 403
 
         with self.assertRaisesRegex(SkippedException, "status=403"):
-            winre_vm._raise_azure_operation_failure(error, Mock())
+            winre_vm_operations._raise_azure_operation_failure(error, Mock())
 
     def test_long_running_azure_timeout_is_failure(self) -> None:
         with self.assertRaisesRegex(LisaException, "timed out"):
-            winre_vm._raise_azure_operation_failure(
+            winre_vm_operations._raise_azure_operation_failure(
                 LisaTimeoutException("operation timed out"),
                 Mock(),
             )
@@ -1188,9 +1228,9 @@ class WindowsRecoveryPreparationTestCase(TestCase):
             ]
         }
 
-        with patch.object(winre_vm, "wait_operation", return_value=result):
+        with patch.object(winre_vm_operations, "wait_operation", return_value=result):
             with self.assertRaisesRegex(LisaException, "test-signing command failed"):
-                winre_vm._run_guest_powershell(
+                winre_vm_operations._run_guest_powershell(
                     compute,
                     "test-rg",
                     "test-vm",
@@ -1200,36 +1240,36 @@ class WindowsRecoveryPreparationTestCase(TestCase):
                 )
 
     def test_bugchecker_cse_uses_managed_identity(self) -> None:
-        urls = winre_artifacts.DEFAULT_ARTIFACT_CONFIGURATION.get_urls()
+        urls = winre_artifact_configuration.DEFAULT_ARTIFACT_CONFIGURATION.get_urls()
 
-        with patch.object(winre_vm, "_arm_deploy") as deploy:
-            winre_vm._install_bugchecker(
+        with patch.object(winre_vm_operations, "_arm_deploy") as deploy:
+            winre_vm_operations._install_bugchecker(
                 Mock(),
                 "test-rg",
                 "test-vm",
                 "westus3",
                 urls,
-                winre_artifacts.MANAGED_IDENTITY_CLIENT_ID,
+                winre_artifact_configuration.MANAGED_IDENTITY_CLIENT_ID,
                 Mock(),
             )
 
         protected_settings = deploy.call_args.args[4]["protectedSettings"]["value"]
         self.assertEqual(
-            {"clientId": winre_artifacts.MANAGED_IDENTITY_CLIENT_ID},
+            {"clientId": winre_artifact_configuration.MANAGED_IDENTITY_CLIENT_ID},
             protected_settings["managedIdentity"],
         )
         self.assertEqual(
-            [urls[name] for name in winre_artifacts.BUGCHECKER_FILES],
+            [urls[name] for name in winre_artifact_configuration.BUGCHECKER_FILES],
             protected_settings["fileUris"],
         )
         self.assertTrue(all("?" not in url for url in protected_settings["fileUris"]))
 
     def test_remediation_script_uses_managed_identity_oauth(self) -> None:
-        script = winre_scripts.remediation_script(
+        script = winre_guest_scripts.remediation_script(
             "https://runtimewinreartifacts.blob.core.windows.net/"
             "remediations/CorrectedRemediation.exe",
             "CorrectedRemediation.exe",
-            winre_artifacts.MANAGED_IDENTITY_CLIENT_ID,
+            winre_artifact_configuration.MANAGED_IDENTITY_CLIENT_ID,
         )
 
         self.assertIn("metadata/identity/oauth2/token", script)
@@ -1253,7 +1293,7 @@ class WindowsRecoveryPreparationTestCase(TestCase):
             }
         )
 
-        summary = winre_vm._azure_error_summary(error)
+        summary = winre_vm_operations._azure_error_summary(error)
 
         self.assertIn("DeploymentFailed", summary)
         self.assertIn("VMExtensionProvisioningError", summary)

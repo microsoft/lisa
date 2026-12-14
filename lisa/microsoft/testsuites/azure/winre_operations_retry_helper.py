@@ -12,7 +12,7 @@ from azure.core.exceptions import (
 )
 
 from lisa import Logger
-from lisa.microsoft.testsuites.azure.winre_context import log_event
+from lisa.microsoft.testsuites.azure.winre_operations_logging_helper import log_event
 from lisa.util import SkippedException
 from lisa.util.parallel import check_cancelled
 

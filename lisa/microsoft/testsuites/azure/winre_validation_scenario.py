@@ -8,15 +8,15 @@ from azure.mgmt.compute.models import VirtualMachine
 from azure.mgmt.resource.resources import ResourceManagementClient
 
 from lisa import Environment, Logger, Node
-from lisa.microsoft.testsuites.azure.winre_artifacts import (
+from lisa.microsoft.testsuites.azure.winre_artifact_configuration import (
     CORRECTED_REMEDIATION,
     DEFAULT_ARTIFACT_CONFIGURATION,
     NON_CORRECTING_REMEDIATION,
     WinREArtifactConfiguration,
 )
-from lisa.microsoft.testsuites.azure.winre_context import log_event
-from lisa.microsoft.testsuites.azure.winre_scripts import remediation_script
-from lisa.microsoft.testsuites.azure.winre_vm import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import remediation_script
+from lisa.microsoft.testsuites.azure.winre_operations_logging_helper import log_event
+from lisa.microsoft.testsuites.azure.winre_vm_operations import (
     _attach_artifact_managed_identity,
     _in_recovery,
     _install_bugchecker,
@@ -41,7 +41,7 @@ from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.util import LisaException, SkippedException
 
 
-class WinREScenario:
+class WinREValidationScenario:
     def __init__(
         self,
         node: Node,
@@ -66,7 +66,7 @@ class WinREScenario:
         self.arm: Optional[ResourceManagementClient] = None
         self.urls: Dict[str, str] = {}
 
-    def __enter__(self) -> "WinREScenario":
+    def __enter__(self) -> "WinREValidationScenario":
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -78,7 +78,7 @@ class WinREScenario:
             "case_start",
             resource_group=self.group,
             subscription=self.platform.subscription_id,
-            test_case="Runtime_WinRE_Support_Validation_Test",
+            test_case="verify_runtime_winre_support",
             vm=self.vm_name,
         )
         self.log.info(
@@ -326,10 +326,10 @@ class WinREScenario:
             "case_complete",
             corrective_remediation=CORRECTED_REMEDIATION,
             result="passed",
-            test_case="Runtime_WinRE_Support_Validation_Test",
+            test_case="verify_runtime_winre_support",
         )
         self.log.info(
-            "Runtime_WinRE_Support_Validation_Test completed: the VM returned "
+            "verify_runtime_winre_support completed: the VM returned "
             "to Windows with the corrective remediation confirmed."
         )
 

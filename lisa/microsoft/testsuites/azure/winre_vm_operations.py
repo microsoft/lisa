@@ -22,45 +22,47 @@ from azure.mgmt.resource.resources.models import (
 )
 
 from lisa import Logger
-from lisa.microsoft.testsuites.azure.winre_artifacts import (
+from lisa.microsoft.testsuites.azure.winre_artifact_configuration import (
     BUGCHECKER_FILES as _BUGCHECKER_FILES,
 )
-from lisa.microsoft.testsuites.azure.winre_context import log_event as _log_event
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    TRANSIENT_OPERATION_ATTEMPTS as _TRANSIENT_OPERATION_ATTEMPTS,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    TRANSIENT_RETRY_DELAY as _TRANSIENT_RETRY_DELAY,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    is_access_error as _is_access_error,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    is_transient_operation_error as _is_transient_operation_error,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    remaining_timeout as _remaining_timeout,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    retry_transient_operation as _retry_transient_operation,
-)
-from lisa.microsoft.testsuites.azure.winre_retry import (
-    sleep_with_cancellation as _sleep_with_cancellation,
-)
-from lisa.microsoft.testsuites.azure.winre_scripts import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import (
     is_winre_location as _is_winre_location,
 )
-from lisa.microsoft.testsuites.azure.winre_scripts import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import (
     parse_preparation_receipt as _parse_preparation_receipt,
 )
-from lisa.microsoft.testsuites.azure.winre_scripts import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import (
     parse_winre_configuration_receipt as _parse_winre_configuration_receipt,
 )
-from lisa.microsoft.testsuites.azure.winre_scripts import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import (
     test_signing_script as _test_signing_script,
 )
-from lisa.microsoft.testsuites.azure.winre_scripts import (
+from lisa.microsoft.testsuites.azure.winre_guest_scripts import (
     winre_configuration_script as _winre_configuration_script,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_logging_helper import (
+    log_event as _log_event,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    TRANSIENT_OPERATION_ATTEMPTS as _TRANSIENT_OPERATION_ATTEMPTS,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    TRANSIENT_RETRY_DELAY as _TRANSIENT_RETRY_DELAY,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    is_access_error as _is_access_error,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    is_transient_operation_error as _is_transient_operation_error,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    remaining_timeout as _remaining_timeout,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    retry_transient_operation as _retry_transient_operation,
+)
+from lisa.microsoft.testsuites.azure.winre_operations_retry_helper import (
+    sleep_with_cancellation as _sleep_with_cancellation,
 )
 from lisa.sut_orchestrator.azure.common import (
     get_resource_management_client,

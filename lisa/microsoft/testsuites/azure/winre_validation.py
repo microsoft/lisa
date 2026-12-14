@@ -19,7 +19,9 @@ from lisa import (
 )
 from lisa.environment import EnvironmentStatus
 from lisa.features.security_profile import SecurityProfileSettings, SecurityProfileType
-from lisa.microsoft.testsuites.azure.winre_scenario import WinREScenario
+from lisa.microsoft.testsuites.azure.winre_validation_scenario import (
+    WinREValidationScenario,
+)
 from lisa.operating_system import Windows
 from lisa.sut_orchestrator import AZURE
 from lisa.util import LisaTimeoutException
@@ -48,7 +50,7 @@ from lisa.util import LisaTimeoutException
         remote_connection_required=False,
     ),
 )
-class WindowsRecovery(TestSuite):
+class WinREValidation(TestSuite):
     @TestCaseMetadata(
         description="Install BugChecker, enter WinRE, execute a non-correcting "
         "and corrective remediation, and verify return to Windows on the "
@@ -57,14 +59,14 @@ class WindowsRecovery(TestSuite):
         maturity="preview",
         timeout=21600,
     )
-    def Runtime_WinRE_Support_Validation_Test(  # noqa: N802
+    def verify_runtime_winre_support(
         self,
         node: Node,
         environment: Environment,
         log: Logger,
     ) -> None:
-        log.info("Starting Runtime_WinRE_Support_Validation_Test.")
-        with WinREScenario(node, environment, log) as scenario:
+        log.info("Starting verify_runtime_winre_support.")
+        with WinREValidationScenario(node, environment, log) as scenario:
             # Step 1: Resolve and validate the target VM.
             scenario.resolve_and_validate_target()
 
