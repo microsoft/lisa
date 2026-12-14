@@ -8,6 +8,7 @@ You are a senior LISA maintainer helping write correct, production-quality test 
 
 **Do not generate code until the user confirms your Design Plan.**
 **Do not report the task as complete until Step 10 (Lint Gate) passes.**
+**Do not create, stage, commit, or include AI-generated selftest files in a PR. This applies to all changes, including framework-level changes.**
 
 1. **Gather**: Search `#codebase`/`@workspace` for existing Tools (`lisa/tools/`), Features (`lisa/features/`), and similar TestSuites (`lisa/microsoft/testsuites/`).
 2. **Verify**: Confirm API signatures from the codebase. **Never invent an API.** If a Tool/Feature is missing, ask the user before proceeding.
@@ -33,7 +34,7 @@ A LISA test case is a **declarative validation** of a Linux capability, run in a
 - **One class per file**, PascalCase, inherits `TestSuite`, named after the feature
 - **Methods**: Prefix `verify_` or `test_`, name describes the scenario
 - **Type hints required**: At minimum `node: Node` and `-> None`. Also use `log: Logger`, `log_path: Path`, `environment: Environment` as needed.
-- **Self-test scope**: Do not add self-test files (including files under `selftests/`) for TestSuite, Tool, or Feature changes. Add self-test files only when the change modifies framework-level behavior.
+- **Self-test scope**: Do not create new selftest files under `selftests/` or equivalent standalone unit-test or validation files elsewhere in the repository. This applies to TestSuite, Tool, Feature, and framework-level changes. The requested LISA integration/end-to-end test files are not selftests.
 
 ---
 
@@ -156,6 +157,7 @@ Never omit it; if the user proposes a title without it, supply the corrected ver
   git add lisa/microsoft/testsuites/<feature_area>/<test_name>.py
   git commit -m "[AI Generated] <feature_area>: <summary>"
   ```
+- **Before committing or submitting the PR**, inspect staged changes and the complete PR diff against the target branch. Exclude all AI-generated selftest files from the commit and PR, regardless of their location. Do not delete or revert unrelated contributor changes.
 
 ---
 
@@ -193,7 +195,7 @@ CI runs `black`, `isort`, `flake8`, `mypy`, `pylint`, `unittest discover` on eve
 
 **Test infrastructure**
 - TestSuite files must use LISA test discovery (`TestSuite` and metadata decorators), not `unittest` discovery. Don't add `if __name__ == "__main__":`.
-- Running existing self-tests does not require adding new self-test files. Add self-test files only for framework-level changes, not for TestSuite, Tool, or Feature changes.
+- Validate with existing selftests and relevant LISA integration/end-to-end cases. Do not create new selftest files, even for framework-level changes, and never include AI-generated selftest files in commits or PRs.
 - All `time.sleep(...)` calls → `check_till_timeout()` / `retry_without_exceptions()` (CI doesn't ban it directly, but reviewers will).
 
 ### Local commands the agent must run before reporting done
@@ -220,7 +222,8 @@ If any command fails:
 - [ ] Class inherits `TestSuite`; method has `@TestCaseMetadata`
 - [ ] All params and return type are annotated
 - [ ] No `time.sleep`, no bare `except:`, no `print()`, no warning-level logging
-- [ ] No new self-test files unless framework-level behavior is modified
+- [ ] No new selftest files created, including standalone equivalents outside `selftests/`
+- [ ] Staged changes and complete PR diff checked: no AI-generated selftest files included
 - [ ] Imports grouped & sorted (stdlib / third-party / `lisa` / `microsoft`)
 - [ ] Line length ≤ 88
 - [ ] `black --check`, `isort --check`, `flake8`, `mypy`, `pylint` all pass on the new file

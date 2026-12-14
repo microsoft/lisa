@@ -57,6 +57,7 @@ Request Changes if any Critical or Major issue exists. Approve only if none rema
 
 ## PR Hygiene
 
+- AI-generated selftest files must not be included in PRs, whether under `selftests/` or as equivalent standalone unit-test or validation files elsewhere. Flag their inclusion as **Major** and request their exclusion from the PR, including for framework-level changes. Do not request new selftest files to validate AI-generated code; recommend existing tests and relevant LISA integration/end-to-end cases instead. Requested LISA `TestSuite` integration/end-to-end test files are not selftests.
 - Empty PR description → comment: "Please add a description explaining what this PR does and why."
 - No linked issue for a bug fix → comment: "Consider linking the related issue for traceability."
 - PR touches >10 unrelated files → suggest splitting.
