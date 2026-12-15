@@ -2,7 +2,7 @@
 # Licensed under the MIT license.
 import pathlib
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
@@ -238,14 +238,22 @@ class Fio(Tool):
         # match raw output to get iops and latency
         matched_results = self._result_pattern.match(output)
         assert matched_results, "not found matched iops and latency from fio results."
-        # 'K' in IOPS can be lower or upper case. forcing to lower for simplicity
+        # fio uses decimal SI suffixes for IOPS.
         # read: IOPS=947k, BW=3701MiB/s (3880MB/s)(434GiB/120001msec)
         # read : io=803081MB, bw=6692.3MB/s, iops=1713.3K, runt=120001msec
-        iops = matched_results.group("iops").lower()
-        if iops.endswith("k"):
-            iops_value = Decimal(iops[:-1]) * 1000
-        else:
-            iops_value = Decimal(iops)
+        # read: IOPS=15.7M, BW=60.1GiB/s (64.5GB/s)(7208GiB/120001msec)
+        iops = matched_results.group("iops").strip()
+        iops_multipliers = {"k": 1000, "m": 1000**2, "g": 1000**3}
+        suffix = iops[-1:].lower()
+        try:
+            if suffix in iops_multipliers:
+                iops_value = Decimal(iops[:-1]) * iops_multipliers[suffix]
+            else:
+                iops_value = Decimal(iops)
+        except InvalidOperation as error:
+            raise LisaException(
+                f"Invalid IOPS value in fio output: {iops!r}"
+            ) from error
         latency = matched_results.group("latency")
 
         # create fio result object
