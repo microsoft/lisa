@@ -19,6 +19,7 @@ from microsoft.testsuites.cpu.common import (
     set_cpu_state_serial,
     set_cpus_offline_best_effort,
     set_interrupts_assigned_cpu,
+    unmount_data_disk,
     verify_cpu_hot_plug,
 )
 
@@ -108,8 +109,12 @@ class CPUSuite(TestSuite):
     def verify_cpu_offline_storage_workload(self, log: Logger, node: Node) -> None:
         # run fio process asynchronously on the node
         fio_data_size_in_gb = 1
+        image_folder_path = ""
+        mounted_by_case = False
         try:
-            image_folder_path = get_data_disk_mount_point(node, fio_data_size_in_gb)
+            image_folder_path, mounted_by_case = get_data_disk_mount_point(
+                node, fio_data_size_in_gb
+            )
             # Each CPU takes ~10 seconds to toggle offline-online
             fio_run_time = 300 + (node.tools[Lscpu].get_thread_count() * 10)
             fio_process = node.tools[Fio].launch_async(
@@ -135,8 +140,12 @@ class CPUSuite(TestSuite):
                 "Storage workload was not running during CPUhotplug",
             ).is_true()
         finally:
-            # kill fio process
-            node.tools[Kill].by_name("fio", ignore_not_exist=True)
+            try:
+                # kill fio process
+                node.tools[Kill].by_name("fio", ignore_not_exist=True)
+            finally:
+                if mounted_by_case:
+                    unmount_data_disk(log, node, image_folder_path)
 
     @TestCaseMetadata(
         description="""
@@ -308,7 +317,7 @@ class CPUSuite(TestSuite):
             if not isinstance(node.os, CoreOs) and node.tools[
                 KernelConfig
             ].is_built_as_module("CONFIG_HYPERV_NET"):
-                node.tools[Modprobe].reload("hv_netvsc")
+                node.tools[Modprobe].reload("hv_netvsc", interface=nic_name)
             else:
                 node.tools[Reboot].reboot()
                 # reboot resets interrupt placement, irq numbers may change too

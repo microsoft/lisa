@@ -21,6 +21,7 @@ from lisa.tools import (
     Pidof,
     Uname,
 )
+from lisa.tools.lsblk import DiskInfo
 from lisa.util import (
     LisaException,
     SkippedException,
@@ -51,6 +52,10 @@ CPU_ONLINE_RECOVERY_TRIES = 3
 CPU_ONLINE_RECOVERY_DELAY = 10
 CHANNEL_CPU_WRITE_BATCH_SIZE = 100
 CHANNEL_CPU_WRITE_FAILED = "failed to move vmbus channel: "
+# A killed fio exits when its queued io completes, which took up to about a
+# minute and a half on a throttled data disk, the disk is busy until then.
+UNMOUNT_TRIES = 12
+UNMOUNT_DELAY = 10
 
 
 class CPUState:
@@ -404,10 +409,25 @@ def get_synthetic_nic_name(node: Node) -> str:
     return default_nic if default_nic in synthetic_nics else synthetic_nics[0]
 
 
-def get_data_disk_mount_point(node: Node, size_in_gb: int) -> str:
+def get_mount_points(disk: DiskInfo) -> List[str]:
+    # lsblk lists partitions under a disk and logical devices (LVM, dm-crypt)
+    # under a partition, each of them can be mounted while the disk isn't.
+    mount_points = [disk.mountpoint]
+    descendants = list(disk.partitions)
+    while descendants:
+        descendant = descendants.pop(0)
+        mount_points.append(descendant.mountpoint)
+        descendants.extend(descendant.logical_devices)
+    return list(dict.fromkeys(x for x in mount_points if x))
+
+
+def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
     # Run the storage workload on the data disk the case requests. On the OS
     # disk it starves every command LISA runs, and the first non OS disk may be
     # a local temp disk on some sizes, which makes the workload differ by size.
+    # Returns the mount point and whether this call mounted it, so the caller
+    # unmounts only what it mounted.
+    disks = node.tools[Lsblk].get_disks(force_run=True)
     data_disks: List[str] = []
     if node.features.is_supported(Disk):
         try:
@@ -415,25 +435,26 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> str:
         except NotImplementedError:
             node.log.debug("the platform can't list the data disks of the node.")
     if not data_disks:
-        return node.find_partition_with_freespace(size_in_gb, use_os_drive=False)
+        mounted = {x for disk in disks for x in get_mount_points(disk)}
+        mount_point = node.find_partition_with_freespace(size_in_gb, use_os_drive=False)
+        return mount_point, mount_point not in mounted
 
-    disks = {x.device_name: x for x in node.tools[Lsblk].get_disks(force_run=True)}
+    disks_by_name = {x.device_name: x for x in disks}
     df = node.tools[Df]
     checked: List[str] = []
     for data_disk in data_disks:
-        disk = disks.get(data_disk)
+        disk = disks_by_name.get(data_disk)
         if disk is None:
             checked.append(f"{data_disk} isn't listed by lsblk")
             continue
-        # An earlier case on this environment may have mounted the data disk
-        # or its partitions, use one with enough free space. A disk in use is
-        # never formatted.
-        mount_points = [disk.mountpoint] + [x.mountpoint for x in disk.partitions]
-        mount_points = [x for x in mount_points if x]
+        # An earlier case on this environment may have mounted the data disk,
+        # its partitions or logical devices, use one with enough free space. A
+        # disk in use is never formatted.
+        mount_points = get_mount_points(disk)
         for mount_point in mount_points:
             free_space = df.get_filesystem_available_space(mount_point, force_run=True)
             if free_space >= size_in_gb:
-                return mount_point
+                return mount_point, False
             checked.append(f"{mount_point} has {free_space:.1f} GB free")
         if mount_points:
             continue
@@ -442,10 +463,33 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> str:
             continue
         mount_point = str(node.working_path / disk.name)
         node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
-        return mount_point
+        return mount_point, True
     raise LisaException(
         f"no data disk has {size_in_gb} GB free for the storage workload: {checked}"
     )
+
+
+@retry_without_exceptions(
+    skipped_exceptions=[],
+    tries=UNMOUNT_TRIES,
+    delay=UNMOUNT_DELAY,
+)
+def unmount_with_retry(node: Node, mount_point: str) -> None:
+    node.tools[Mount].umount(disk_name="", point=mount_point, erase=False)
+
+
+def unmount_data_disk(log: Logger, node: Node, mount_point: str) -> None:
+    # Unmount the disk the case mounted, later cases on the environment may
+    # format or partition it. When it stays busy, mark the node dirty so it
+    # isn't reused, instead of failing a case that already completed.
+    try:
+        unmount_with_retry(node, mount_point)
+    except (AssertionError, LisaException) as identifier:
+        log.info(
+            f"failed to unmount {mount_point}, the node is marked dirty so it "
+            f"isn't reused: {identifier}"
+        )
+        node.mark_dirty()
 
 
 def is_workload_running(
@@ -457,7 +501,12 @@ def is_workload_running(
     # ssh connection to reconnect. That also closes the channel of a workload
     # started in the background, so its process object reports it stopped while
     # it keeps running on the node. Check the node before reporting it stopped.
-    pids = node.tools[Pidof].get_pids(process_name, sudo=True)
+    try:
+        pids = node.tools[Pidof].get_pids(process_name, sudo=True)
+    except LisaException as identifier:
+        # pidof isn't installed on every distro, and LISA can't install it.
+        log.debug(f"pidof can't check {process_name}: {identifier}")
+        pids = []
     if not pids:
         pids = [x.id for x in node.tools[Pgrep].get_processes(process_name)]
     if pids:
