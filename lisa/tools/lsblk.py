@@ -99,6 +99,15 @@ class DiskInfo(object):
         if self.mountpoint == "/":
             return True
 
+        # the root filesystem can be on a partition, or on a logical device
+        # (LVM, dm-crypt) under a partition, without a separate boot partition.
+        descendants = list(self.partitions)
+        while descendants:
+            descendant = descendants.pop()
+            if descendant.mountpoint == "/":
+                return True
+            descendants.extend(descendant.logical_devices)
+
         # check if the disk contains boot partition
         # boot partitions start with /boot/{id}
         return any(
