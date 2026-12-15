@@ -1650,10 +1650,10 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
     variables: Dict[str, Any],
     hugepage_size: HugePageSize,
     cleanup_manager: DpdkCleanupManager,
+    result: TestResult,
     pmd: Pmd = Pmd.NETVSC,
     force_single_queue: bool = False,
     is_perf_test: bool = False,
-    result: Optional[TestResult] = None,
     hotplug_sriov: bool = False,
 ) -> None:
     # This is currently the most complicated DPDK test. There is a lot that can
@@ -1723,14 +1723,6 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
 
     # ping everything before start
     _ping_all_nodes_in_environment(environment)
-
-    test_result = environment.source_test_result
-    if not test_result:
-        log.warning(
-            "LISA environment does not have a pointer "
-            "to the test result object."
-            "performance data reporting for this test will be broken!"
-        )
 
     # enable ip forwarding on secondary and tertiary nics
     run_in_parallel(
@@ -1833,8 +1825,7 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
     # use the re-resolved nics from here on.
     subnet_a_nics[forwarder], subnet_b_nics[forwarder] = fwd_kit.test_nics
     fwd_kit.testpmd.set_instance_id("forwarder")
-    if result is not None:
-        annotate_dpdk_test_result(test_kit=fwd_kit, test_result=result, log=log)
+    annotate_dpdk_test_result(test_kit=fwd_kit, test_result=result, log=log)
     # NOTE: we're cheating here and not dynamically picking the port IDs
     # Why? You can't do it with the sdk tools for netvsc without writing
     # your own app.
@@ -2000,8 +1991,7 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
                 "original. "
                 f"Before {before} Gbps after {after} Gbps"
             )
-    # send result to notifier if we found a test result to report with
-    if test_result and is_perf_test:
+    if is_perf_test:
         msg = ntttcp[sender].create_ntttcp_tcp_performance_message(
             server_result=ntttcp_results[receiver],
             client_result=ntttcp_results[sender],
@@ -2009,7 +1999,7 @@ def verify_dpdk_l3fwd_ntttcp_tcp(
             connections_num="64",
             buffer_size=64,
             test_case_name="verify_dpdk_l3fwd_ntttcp_tcp",
-            test_result=test_result,
+            test_result=result,
         )
         notifier.notify(msg)
 
