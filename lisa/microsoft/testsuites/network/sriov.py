@@ -1225,7 +1225,7 @@ class Sriov(TestSuite):
                 restore_required = True
                 try:
                     ethtool.set_device_private_flag(interface, flag, value)
-                except (AssertionError, LisaException) as error:
+                except (AssertionError, UnsupportedOperationException) as error:
                     log.info(
                         f"Write did not succeed on {interface} {flag}={value}: {error}"
                     )
