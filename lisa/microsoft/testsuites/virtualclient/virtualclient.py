@@ -19,6 +19,7 @@ from lisa.util import MissingPackagesException, SkippedException
 @TestSuiteMetadata(
     area="virtual_client",
     category="performance",
+    maturity="preview",
     description="""
         This test suite runs the performance test cases with Virtual Client.
     """,

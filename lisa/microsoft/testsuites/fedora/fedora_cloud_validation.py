@@ -33,6 +33,7 @@ from lisa.util import check_till_timeout
 @TestSuiteMetadata(
     area="fedora",
     category="functional",
+    maturity="preview",
     description="""
     Fedora Cloud Image Validation Tests.
 
