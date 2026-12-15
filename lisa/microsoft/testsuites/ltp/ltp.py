@@ -423,9 +423,11 @@ class Ltp(Tool):
                 )
                 self.node.os.install_packages(["exfatprogs"])
         elif isinstance(self.node.os, Suse):
+            if self.node.os.information.version < "15.0.0":
+                self.node.os.install_packages(["ntp"])
+
             self.node.os.install_packages(
                 [
-                    "ntp",
                     "git-core",
                     "db48-utils",
                     "libaio-devel",
