@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+from typing import Any, Dict
+
 from azure.core.exceptions import (
     HttpResponseError,
     ServiceRequestError,
@@ -19,12 +21,24 @@ from lisa import (
 )
 from lisa.environment import EnvironmentStatus
 from lisa.features.security_profile import SecurityProfileSettings, SecurityProfileType
+from lisa.microsoft.testsuites.azure.winre_artifact_configuration import (
+    WinREArtifactConfiguration,
+)
 from lisa.microsoft.testsuites.azure.winre_validation_scenario import (
     WinREValidationScenario,
 )
 from lisa.operating_system import Windows
 from lisa.sut_orchestrator import AZURE
-from lisa.util import LisaTimeoutException
+from lisa.util import LisaTimeoutException, SkippedException
+
+
+def _required_runbook_variable(variables: Dict[str, Any], name: str) -> str:
+    value = variables.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise SkippedException(
+            f"Inconclusive: required runbook variable '{name}' is missing."
+        )
+    return value.strip()
 
 
 @TestSuiteMetadata(
@@ -51,6 +65,24 @@ from lisa.util import LisaTimeoutException
     ),
 )
 class WinREValidation(TestSuite):
+    def before_case(self, log: Logger, **kwargs: Any) -> None:
+        variables: Dict[str, Any] = kwargs["variables"]
+        self._artifact_configuration = WinREArtifactConfiguration(
+            account_url=_required_runbook_variable(
+                variables,
+                "storage_account_url",
+            ),
+            managed_identity_resource_id=_required_runbook_variable(
+                variables,
+                "managed_identity_resource_id",
+            ),
+            managed_identity_client_id=_required_runbook_variable(
+                variables,
+                "managed_identity_client_id",
+            ),
+        )
+        log.info("Loaded WinRE artifact configuration from runbook variables.")
+
     @TestCaseMetadata(
         description="Install BugChecker, enter WinRE, execute a non-correcting "
         "and corrective remediation, and verify return to Windows on the "
@@ -66,7 +98,12 @@ class WinREValidation(TestSuite):
         log: Logger,
     ) -> None:
         log.info("Starting verify_runtime_winre_support.")
-        with WinREValidationScenario(node, environment, log) as scenario:
+        with WinREValidationScenario(
+            node,
+            environment,
+            log,
+            artifact_configuration=self._artifact_configuration,
+        ) as scenario:
             # Step 1: Resolve and validate the target VM.
             scenario.resolve_and_validate_target()
 

@@ -10,7 +10,6 @@ from azure.mgmt.resource.resources import ResourceManagementClient
 from lisa import Environment, Logger, Node
 from lisa.microsoft.testsuites.azure.winre_artifact_configuration import (
     CORRECTED_REMEDIATION,
-    DEFAULT_ARTIFACT_CONFIGURATION,
     NON_CORRECTING_REMEDIATION,
     WinREArtifactConfiguration,
 )
@@ -47,9 +46,7 @@ class WinREValidationScenario:
         node: Node,
         environment: Environment,
         log: Logger,
-        artifact_configuration: WinREArtifactConfiguration = (
-            DEFAULT_ARTIFACT_CONFIGURATION
-        ),
+        artifact_configuration: WinREArtifactConfiguration,
     ) -> None:
         self.node = node
         self.log = log
