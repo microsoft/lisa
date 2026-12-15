@@ -14,8 +14,8 @@ from microsoft.testsuites.cpu.common import (
     get_irq_affinity,
     get_synthetic_nic_name,
     is_workload_running,
-    restore_interrupts_assignment,
-    restore_irq_affinity,
+    restore_device_channels,
+    restore_interrupts,
     set_cpu_state_serial,
     set_cpus_offline_best_effort,
     set_interrupts_assigned_cpu,
@@ -359,12 +359,5 @@ class CPUSuite(TestSuite):
             # reset idle cpu to online
             set_cpu_state_serial(log, node, idle_cpus, CPUState.ONLINE)
             # restore channel count into origin value
-            current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info(nic_name, True)
-            ).current_channels
-            if current_device_channel != origin_device_channel:
-                node.tools[Ethtool].change_device_channels_info(
-                    nic_name, origin_device_channel
-                )
-            restore_interrupts_assignment(vmbus_channel_cpus, node)
-            restore_irq_affinity(log, node, irq_affinity)
+            restore_device_channels(node, nic_name, origin_device_channel)
+            restore_interrupts(log, node, vmbus_channel_cpus, irq_affinity)

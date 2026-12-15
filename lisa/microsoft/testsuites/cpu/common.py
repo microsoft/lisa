@@ -12,6 +12,7 @@ from lisa.tools import (
     Df,
     Dmesg,
     Echo,
+    Ethtool,
     KernelConfig,
     Lsblk,
     Lscpu,
@@ -222,6 +223,41 @@ def restore_irq_affinity(log: Logger, node: Node, irq_affinity: Dict[str, str]) 
             log.debug(f"failed to restore smp_affinity_list of irqs: {failed_irqs}")
 
 
+def restore_interrupts(
+    log: Logger,
+    node: Node,
+    vmbus_channel_cpus: Dict[str, str],
+    irq_affinity: Dict[str, str],
+) -> None:
+    # Called from finally, where an exception replaces the failure of the case,
+    # e.g. a bad environment for a cpu left offline. A failed restore leaves the
+    # interrupt placement unknown as well, so raise a bad environment, and the
+    # vm isn't reused either way.
+    try:
+        restore_interrupts_assignment(vmbus_channel_cpus, node)
+        restore_irq_affinity(log, node, irq_affinity)
+    except (AssertionError, LisaException) as identifier:
+        raise BadEnvironmentStateException(
+            f"failed to restore the vmbus channel cpus and irq affinity: {identifier}",
+            "the test failed leaving the interrupt placement in a bad state.",
+        ) from identifier
+
+
+def restore_device_channels(node: Node, nic_name: str, channel_count: int) -> None:
+    # Called from finally, see restore_interrupts.
+    ethtool = node.tools[Ethtool]
+    try:
+        current = ethtool.get_device_channels_info(nic_name, True).current_channels
+        if current != channel_count:
+            ethtool.change_device_channels_info(nic_name, channel_count)
+    except (AssertionError, LisaException) as identifier:
+        raise BadEnvironmentStateException(
+            f"failed to restore the channel count of {nic_name} to "
+            f"{channel_count}: {identifier}",
+            f"the test failed leaving the channels of {nic_name} in a bad state.",
+        ) from identifier
+
+
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:
     for target_cpu in idle_cpu:
         offline_state, online_state, output = toggle_cpu_offline_online(
@@ -326,9 +362,9 @@ def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
                 f"over {len(idle_cpu)} cpus, elapsed: {timer.elapsed_text(False)}"
             )
     finally:
-        if not restore_state:
-            restore_interrupts_assignment(file_path_list, node)
-        restore_irq_affinity(log, node, irq_affinity)
+        restore_interrupts(
+            log, node, {} if restore_state else file_path_list, irq_affinity
+        )
 
 
 def get_cpu_state_file(cpu_id: str) -> str:
