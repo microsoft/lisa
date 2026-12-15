@@ -70,7 +70,7 @@ class WinREValidation(TestSuite):
         self._artifact_configuration = WinREArtifactConfiguration(
             account_url=_required_runbook_variable(
                 variables,
-                "storage_account_url",
+                "storage_blob_url",
             ),
             managed_identity_resource_id=_required_runbook_variable(
                 variables,
