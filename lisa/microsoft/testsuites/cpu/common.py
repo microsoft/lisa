@@ -9,6 +9,7 @@ from lisa import BadEnvironmentStateException, Logger, Node
 from lisa.features import Disk
 from lisa.tools import (
     Cat,
+    Df,
     Dmesg,
     Echo,
     KernelConfig,
@@ -20,7 +21,12 @@ from lisa.tools import (
     Pidof,
     Uname,
 )
-from lisa.util import LisaException, SkippedException, create_timer
+from lisa.util import (
+    LisaException,
+    SkippedException,
+    create_timer,
+    retry_without_exceptions,
+)
 from lisa.util.process import Process
 
 # /proc/irq/274/smp_affinity_list:0-1
@@ -38,6 +44,11 @@ CPU_STATE_PATTERN = re.compile(r"^\s*([01])\s*$", re.M)
 # the limit tight, a cpu state change that stalls for minutes is what the test
 # has to catch, e.g. interrupts lost during the irq migration of an offline.
 CPU_STATE_CHANGE_TIMEOUT = 60
+# A cpu whose offline and online requests didn't complete is brought back
+# online before the failure is reported, so a vm with an offline cpu isn't
+# reused. A request waits for the previous one, so allow a few slow attempts.
+CPU_ONLINE_RECOVERY_TRIES = 3
+CPU_ONLINE_RECOVERY_DELAY = 10
 CHANNEL_CPU_WRITE_BATCH_SIZE = 100
 CHANNEL_CPU_WRITE_FAILED = "failed to move vmbus channel: "
 
@@ -118,7 +129,11 @@ def set_cpu_state_serial(
 ) -> None:
     for target_cpu in idle_cpu:
         log.debug(f"setting cpu{target_cpu} to {state}.")
-        actual_state = set_cpu_state(node, target_cpu, state)
+        try:
+            actual_state = set_cpu_state(node, target_cpu, state)
+        except (AssertionError, LisaException) as identifier:
+            # e.g. the request timed out, the cpu state is unknown.
+            actual_state = f"unknown, {identifier}"
         if actual_state != state:
             raise BadEnvironmentStateException(
                 f"expected cpu{target_cpu} state: {state}, "
@@ -230,21 +245,49 @@ def toggle_cpu_offline_online(node: Node, cpu: str) -> Tuple[str, str, str]:
     # offline doesn't leave it offline. tee reports errno on every distro, the
     # echo builtin of dash doesn't.
     state_file = get_cpu_state_file(cpu)
-    result = node.execute(
+    # Don't raise on timeout, a timed out command may leave the cpu offline.
+    result = node.execute_async(
         f"echo {CPUState.OFFLINE} | tee {state_file} > /dev/null; cat {state_file}; "
         f"echo {CPUState.ONLINE} | tee {state_file} > /dev/null; cat {state_file}",
         shell=True,
         sudo=True,
-        timeout=CPU_STATE_CHANGE_TIMEOUT * 2,
-    )
+    ).wait_result(timeout=CPU_STATE_CHANGE_TIMEOUT * 2, raise_on_timeout=False)
     output = f"{result.stdout}\n{result.stderr}".strip()
     states: List[str] = CPU_STATE_PATTERN.findall(result.stdout)
-    if len(states) != 2:
-        raise LisaException(
-            f"failed to read the state of cpu{cpu} after the offline and online "
-            f"requests. Output: {output}"
+    if result.is_timeout or len(states) != 2:
+        reason = "timed out" if result.is_timeout else "didn't return both states"
+        problem = (
+            f"the offline and online requests of cpu{cpu} {reason}. "
+            f"Output: {output}."
         )
+        ensure_cpu_online(node, cpu, problem)
+        raise LisaException(f"{problem} cpu{cpu} was brought back online.")
     return states[0], states[1], output
+
+
+@retry_without_exceptions(
+    skipped_exceptions=[],
+    tries=CPU_ONLINE_RECOVERY_TRIES,
+    delay=CPU_ONLINE_RECOVERY_DELAY,
+)
+def bring_cpu_online(node: Node, cpu: str) -> None:
+    state = set_cpu_state(node, cpu, CPUState.ONLINE)
+    if state != CPUState.ONLINE:
+        raise LisaException(f"cpu{cpu} state is {state} after the online request.")
+
+
+def ensure_cpu_online(node: Node, cpu: str, problem: str) -> None:
+    # The kernel completes an offline or online request even when the command
+    # waiting for it is killed, and a new request waits for it to complete.
+    # A cpu that can't be brought back online makes the environment bad, so
+    # later cases don't run on a vm with an offline cpu.
+    try:
+        bring_cpu_online(node, cpu)
+    except (AssertionError, LisaException) as identifier:
+        raise BadEnvironmentStateException(
+            f"{problem} cpu{cpu} can't be brought back online: {identifier}",
+            f"the test failed leaving cpu{cpu} in a bad state.",
+        ) from identifier
 
 
 def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
@@ -374,21 +417,35 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> str:
     if not data_disks:
         return node.find_partition_with_freespace(size_in_gb, use_os_drive=False)
 
-    disks = node.tools[Lsblk].get_disks(force_run=True)
-    disk = next((x for x in disks if x.device_name == data_disks[0]), None)
-    if disk is None:
-        raise LisaException(
-            f"data disk {data_disks[0]} isn't listed by lsblk: "
-            f"{[x.device_name for x in disks]}"
-        )
-    # an earlier case on this environment may have mounted the data disk
-    mount_points = [disk.mountpoint] + [x.mountpoint for x in disk.partitions]
-    for mount_point in mount_points:
-        if mount_point:
-            return mount_point
-    mount_point = str(node.working_path / disk.name)
-    node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
-    return mount_point
+    disks = {x.device_name: x for x in node.tools[Lsblk].get_disks(force_run=True)}
+    df = node.tools[Df]
+    checked: List[str] = []
+    for data_disk in data_disks:
+        disk = disks.get(data_disk)
+        if disk is None:
+            checked.append(f"{data_disk} isn't listed by lsblk")
+            continue
+        # An earlier case on this environment may have mounted the data disk
+        # or its partitions, use one with enough free space. A disk in use is
+        # never formatted.
+        mount_points = [disk.mountpoint] + [x.mountpoint for x in disk.partitions]
+        mount_points = [x for x in mount_points if x]
+        for mount_point in mount_points:
+            free_space = df.get_filesystem_available_space(mount_point, force_run=True)
+            if free_space >= size_in_gb:
+                return mount_point
+            checked.append(f"{mount_point} has {free_space:.1f} GB free")
+        if mount_points:
+            continue
+        if disk.size_in_gb < size_in_gb:
+            checked.append(f"{data_disk} has {disk.size_in_gb} GB")
+            continue
+        mount_point = str(node.working_path / disk.name)
+        node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
+        return mount_point
+    raise LisaException(
+        f"no data disk has {size_in_gb} GB free for the storage workload: {checked}"
+    )
 
 
 def is_workload_running(
