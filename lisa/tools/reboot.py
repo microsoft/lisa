@@ -133,8 +133,16 @@ class Reboot(Tool):
         current_delta = date.current().replace(tzinfo=None) - last_boot_time
         self._log.debug(f"delta time since last boot: {current_delta}")
         while current_delta < timedelta(minutes=1):
+            if current_delta < timedelta(0):
+                # The boot time is in the future, likely because it was recorded
+                # before the guest clock was synchronized. Waiting cannot help.
+                self._log.debug(
+                    "last boot time is later than current time, "
+                    "skip waiting before rebooting"
+                )
+                break
             # wait until one minute
-            wait_seconds = 60 - current_delta.seconds + 1
+            wait_seconds = 60 - int(current_delta.total_seconds()) + 1
             self._log.debug(f"waiting {wait_seconds} seconds before rebooting")
             sleep(wait_seconds)
             # Reconnect because the SSH session may become inactive during the wait.
