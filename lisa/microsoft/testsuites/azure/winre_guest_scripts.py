@@ -106,6 +106,11 @@ def winre_configuration_script(operation_id: str) -> str:
         "'(?im)^\\s*Windows RE status:\\s*(.+?)\\s*$')\n"
         "$locationMatch = [regex]::Match($text, "
         "'(?im)^\\s*Windows RE location:\\s*(.+?)\\s*$')\n"
+        "if (-not $statusMatch.Success -or "
+        "$statusMatch.Groups[1].Value.Trim() -notin @('Enabled', 'Disabled')) {\n"
+        "    throw 'Unsupported reagentc status output. "
+        "Inspect the guest output and Windows display language.'\n"
+        "}\n"
         "$status = if ($statusMatch.Success) { "
         "$statusMatch.Groups[1].Value.Trim() } else { '' }\n"
         "$location = if ($locationMatch.Success) { "
@@ -143,8 +148,14 @@ def parse_winre_configuration_receipt(
             raise SkippedException(
                 "Inconclusive: reagentc returned a mismatched operation receipt."
             )
+        status = str(receipt.get("status") or "").strip()
+        if status.casefold() not in ("enabled", "disabled"):
+            raise SkippedException(
+                "Inconclusive: reagentc returned unsupported or localized "
+                "status output."
+            )
         return (
-            str(receipt.get("status") or "").strip(),
+            status,
             str(receipt.get("location") or "").strip(),
             receipt.get("wimExists") is True,
         )

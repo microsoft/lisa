@@ -78,6 +78,11 @@ _RUN_COMMAND_API_VERSION = "2025-11-01"
 _RECOVERY_OS = "windows preinstallation environment"
 _STATE_POLL_INTERVAL = 15
 _RELIABLE_STATE_OBSERVATIONS = 6
+_FAILED_DEPLOYMENT_STATES = frozenset(("canceled", "cancelled", "failed"))
+
+
+class _ArmDeploymentTimeout(LisaTimeoutException):
+    pass
 
 
 def _attach_artifact_managed_identity(
@@ -138,6 +143,61 @@ def _attach_artifact_managed_identity(
     )
 
 
+def _reconcile_arm_deployment(
+    client: ResourceManagementClient,
+    group: str,
+    deployment_name: str,
+    deadline: float,
+    timeout: int,
+    log: Logger,
+) -> bool:
+    observed = False
+    active_state_logged = False
+    while True:
+        check_cancelled()
+        try:
+            existing = client.deployments.get(group, deployment_name)
+        except ResourceNotFoundError:
+            if not observed:
+                return False
+        except Exception as error:
+            if _is_access_error(error):
+                status_code = cast(HttpResponseError, error).status_code
+                raise SkippedException(
+                    "Inconclusive: ARM deployment reconciliation was denied "
+                    f"with status={status_code}."
+                ) from error
+            if not _is_transient_operation_error(error):
+                raise
+        else:
+            observed = True
+            state = str(
+                getattr(existing.properties, "provisioning_state", "") or ""
+            ).casefold()
+            if state == "succeeded":
+                return True
+            if state in _FAILED_DEPLOYMENT_STATES:
+                raise LisaException(
+                    f"ARM deployment '{deployment_name}' reached terminal "
+                    f"state '{state}'."
+                )
+            if not active_state_logged:
+                log.info(
+                    f"ARM deployment '{deployment_name}' was accepted and is "
+                    f"still active with state '{state or 'unknown'}'; waiting "
+                    "for its terminal state instead of resubmitting it."
+                )
+                active_state_logged = True
+
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise _ArmDeploymentTimeout(
+                f"ARM deployment '{deployment_name}' did not reach a terminal "
+                f"state within {timeout} seconds."
+            )
+        _sleep_with_cancellation(min(_STATE_POLL_INTERVAL, remaining))
+
+
 def _arm_deploy(
     client: ResourceManagementClient,
     group: str,
@@ -167,25 +227,30 @@ def _arm_deploy(
 
     def deploy() -> None:
         remaining = _remaining_timeout(deadline, timeout)
-        wait_operation(
-            client.deployments.begin_create_or_update(
-                group,
-                deployment_name,
-                deployment,
-            ),
-            time_out=remaining,
-            failure_identity=f"WinRE deployment '{deployment_name}'",
-        )
+        try:
+            wait_operation(
+                client.deployments.begin_create_or_update(
+                    group,
+                    deployment_name,
+                    deployment,
+                ),
+                time_out=remaining,
+                failure_identity=f"WinRE deployment '{deployment_name}'",
+            )
+        except LisaTimeoutException as error:
+            raise _ArmDeploymentTimeout(
+                f"ARM deployment '{deployment_name}' polling timed out: {error}"
+            ) from error
 
     def deployment_succeeded() -> bool:
-        try:
-            existing = client.deployments.get(group, deployment_name)
-        except ResourceNotFoundError:
-            return False
-        state = str(
-            getattr(existing.properties, "provisioning_state", "") or ""
-        ).casefold()
-        return state == "succeeded"
+        return _reconcile_arm_deployment(
+            client,
+            group,
+            deployment_name,
+            deadline,
+            timeout,
+            log,
+        )
 
     _retry_transient_operation(
         deploy,
@@ -257,6 +322,17 @@ def _raise_azure_operation_failure(error: Exception, log: Logger) -> NoReturn:
             f"details={details}."
         )
         raise LisaException(f"WinRE Azure operation failed: {details}.") from error
+    if isinstance(error, _ArmDeploymentTimeout):
+        _log_event(
+            log,
+            "azure_operation_inconclusive",
+            details=str(error),
+            reason="arm_deployment_timeout",
+        )
+        log.warning(f"WinRE ARM deployment polling timed out: {error}.")
+        raise SkippedException(
+            f"Inconclusive: WinRE ARM deployment polling timed out: {error}."
+        ) from error
     if isinstance(error, LisaTimeoutException):
         _log_event(
             log,
@@ -853,6 +929,7 @@ def _run_test_signing_command(
     vm_name: str,
     enable_test_signing: bool,
     log: Logger,
+    timeout: int = 900,
 ) -> datetime:
     operation_id = str(uuid4())
     action = "enable" if enable_test_signing else "verify"
@@ -864,6 +941,7 @@ def _run_test_signing_command(
             _test_signing_script(operation_id, enable_test_signing),
             f"{action} test-signing",
             log,
+            timeout=timeout,
         )
     except LisaTimeoutException:
         raise
@@ -936,13 +1014,33 @@ def _wait_for_new_boot(
     while monotonic() < deadline:
         check_cancelled()
         attempt += 1
-        current_boot = _run_test_signing_command(
-            compute,
-            group,
-            vm_name,
-            False,
-            log,
-        )
+        command_timeout = _remaining_timeout(deadline, timeout)
+        try:
+            current_boot = _run_test_signing_command(
+                compute,
+                group,
+                vm_name,
+                False,
+                log,
+                timeout=command_timeout,
+            )
+        except LisaTimeoutException:
+            if monotonic() >= deadline:
+                break
+            raise
+        if monotonic() >= deadline:
+            _log_event(
+                log,
+                "boot_wait_observation_rejected",
+                attempt=attempt,
+                current_boot=current_boot.isoformat(),
+                reason="deadline_exceeded",
+            )
+            log.warning(
+                "Rejected a Windows boot-time observation returned after the "
+                f"shared {timeout}s deadline."
+            )
+            break
         elapsed = int(monotonic() - started)
         log.info(
             f"Observed Windows boot time after test-signing restart: "
@@ -1141,25 +1239,15 @@ def _submit_recovery_run_command(
             }
         ],
     }
-    try:
-        _arm_deploy(
-            arm,
-            group,
-            f"winre-{command_name}",
-            template,
-            {"script": {"value": script}},
-            log,
-            timeout=3600,
-        )
-    except SkippedException as error:
-        if isinstance(error.__cause__, Exception) and _is_transient_operation_error(
-            error.__cause__
-        ):
-            raise LisaException(
-                f"Recovery remediation {remediation_name} could not be submitted "
-                "after transient retries."
-            ) from error
-        raise
+    _arm_deploy(
+        arm,
+        group,
+        f"winre-{command_name}",
+        template,
+        {"script": {"value": script}},
+        log,
+        timeout=3600,
+    )
     log.info(
         f"Recovery run command deployment completed: command={command_name}, "
         f"remediation={remediation_name}."

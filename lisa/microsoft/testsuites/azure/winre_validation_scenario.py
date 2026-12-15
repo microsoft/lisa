@@ -36,7 +36,7 @@ from lisa.sut_orchestrator.azure.common import (
     get_node_context,
     get_resource_management_client,
 )
-from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
+from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
 from lisa.util import LisaException, SkippedException
 
 
@@ -51,7 +51,19 @@ class WinREValidationScenario:
         self.node = node
         self.log = log
         self.artifact_configuration = artifact_configuration
-        self.platform = cast(AzurePlatform, environment.platform)
+        platform = environment.platform
+        if not isinstance(platform, AzurePlatform):
+            raise SkippedException(
+                "Inconclusive: WinRE validation requires the Azure platform."
+            )
+        self.platform = platform
+        azure_runbook = self.platform.runbook.get_extended_runbook(AzurePlatformSchema)
+        if not azure_runbook.deploy or azure_runbook.dry_run:
+            raise SkippedException(
+                "Inconclusive: WinRE validation mutates the VM by attaching a managed "
+                "identity and enabling test-signing, so it requires a disposable "
+                "LISA-deployed Azure environment with deploy=true and dry_run=false."
+            )
         context = get_node_context(node)
         self.group = context.resource_group_name
         self.vm_name = context.vm_name
