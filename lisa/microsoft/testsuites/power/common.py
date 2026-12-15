@@ -122,7 +122,8 @@ def hibernation_before_case(node: Node, log: Logger) -> None:
     if isinstance(node.os, BSD) or isinstance(node.os, Windows):
         raise SkippedException(f"{node.os} is not supported.")
 
-    # Expand OS partition first (needed for RHEL/LVM before checking disk space)
+    is_distro_supported(node)
+
     _prepare_hibernation_environment(node)
 
     check_hibernation_disk_requirements(node)
