@@ -6,7 +6,19 @@ import random
 from typing import Dict, List, cast
 
 from assertpy import assert_that
-from microsoft.testsuites.cpu.common import (
+
+from lisa import (
+    Logger,
+    Node,
+    TestCaseMetadata,
+    TestSuite,
+    TestSuiteMetadata,
+    schema,
+    search_space,
+    simple_requirement,
+)
+from lisa.environment import Environment
+from lisa.microsoft.testsuites.cpu.common import (
     CPUState,
     check_runnable,
     get_data_disk_mount_point,
@@ -22,18 +34,6 @@ from microsoft.testsuites.cpu.common import (
     set_interrupts_assigned_cpu,
     verify_cpu_hot_plug,
 )
-
-from lisa import (
-    Logger,
-    Node,
-    TestCaseMetadata,
-    TestSuite,
-    TestSuiteMetadata,
-    schema,
-    search_space,
-    simple_requirement,
-)
-from lisa.environment import Environment
 from lisa.node import RemoteNode
 from lisa.operating_system import CoreOs
 from lisa.tools import (

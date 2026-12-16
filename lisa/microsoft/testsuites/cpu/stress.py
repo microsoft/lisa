@@ -2,8 +2,6 @@
 # Licensed under the MIT license.
 from __future__ import annotations
 
-from microsoft.testsuites.cpu.common import verify_cpu_hot_plug
-
 from lisa import (
     Logger,
     Node,
@@ -12,6 +10,7 @@ from lisa import (
     TestSuiteMetadata,
     simple_requirement,
 )
+from lisa.microsoft.testsuites.cpu.common import verify_cpu_hot_plug
 
 # 10 offline-online passes over every idle cpu. On a 372 vCPU size the passes
 # took about 50 minutes, close to the default case timeout of 1 hour.

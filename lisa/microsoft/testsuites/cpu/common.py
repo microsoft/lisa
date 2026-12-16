@@ -532,7 +532,13 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, str]:
             checked.append(f"{name} has partitions or a filesystem, not formatted")
             continue
         mount_point = str(node.working_path / disk.name)
-        node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
+        try:
+            node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
+        except (AssertionError, LisaException):
+            # mkfs may have written a filesystem before the mount failed, so the
+            # caller can't clean it up. Remove it, so the disk isn't left changed.
+            release_data_disk(node.log, node, "", disk.device_name)
+            raise
         return mount_point, disk.device_name
     raise LisaException(
         f"no data disk can be used for the {size_in_gb} GB storage workload: "
@@ -550,12 +556,13 @@ def unmount_with_retry(node: Node, mount_point: str) -> None:
 
 
 def release_data_disk(log: Logger, node: Node, mount_point: str, disk: str) -> None:
-    # Unmount the disk the case formatted and remove the filesystem it made, so
-    # later cases on the environment get the disk blank, and a later run selects
-    # it the same way. When that fails, mark the node dirty so it isn't reused,
-    # instead of failing a case that already completed.
+    # Unmount the disk the case formatted, when it's mounted, and remove the
+    # filesystem it made, so later cases on the environment get the disk blank,
+    # and a later run selects it the same way. When that fails, mark the node
+    # dirty so it isn't reused, instead of failing a case that already completed.
     try:
-        unmount_with_retry(node, mount_point)
+        if mount_point:
+            unmount_with_retry(node, mount_point)
         node.execute(
             f"wipefs -a {disk}",
             sudo=True,
@@ -566,8 +573,8 @@ def release_data_disk(log: Logger, node: Node, mount_point: str, disk: str) -> N
         )
     except (AssertionError, LisaException) as identifier:
         log.info(
-            f"failed to release {disk} mounted at {mount_point}, the node is "
-            f"marked dirty so it isn't reused: {identifier}"
+            f"failed to release {disk}, the node is marked dirty so it isn't "
+            f"reused: {identifier}"
         )
         node.mark_dirty()
 
