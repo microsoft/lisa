@@ -86,6 +86,8 @@ platform:
     requirement:
       core_count:
         min: 2
+      disk:
+        os_disk_type: StandardSSDLRS
       azure:
         marketplace: $(marketplace_image)
         shared_gallery: $(shared_gallery)
