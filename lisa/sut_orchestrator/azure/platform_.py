@@ -175,11 +175,17 @@ OSDISK_SIZE_TOO_SMALL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Azure rejects Standard HDD OS disks on v8 and newer VM sizes, e.g.
-# Standard_DH256alds_v8. Ref:
-# https://learn.microsoft.com/en-us/azure/virtual-machines/disks-hdd-os-retirement
-VM_SIZE_VERSION_PATTERN = re.compile(r"_v(?P<version>\d+)(?:_|$)", re.IGNORECASE)
-HDD_OS_DISK_UNSUPPORTED_MIN_VM_SIZE_VERSION = 8
+# Matches ARM error when the VM size doesn't accept the requested OS disk
+# storage account type, e.g.
+#   "VM size 'Standard_DH256alds_v8' does not support the following OS disk
+#    storage account types: 'Standard_LRS'."
+# The Resource SKU API doesn't expose supported OS disk types, so it can only
+# be discovered at deploy time.
+OSDISK_TYPE_NOT_SUPPORTED_PATTERN = re.compile(
+    r"VM size '(?P<vm_size>[^']+)' does not support the following OS disk "
+    r"storage account types: (?P<types>'[^.]*')",
+    re.IGNORECASE,
+)
 
 VM_SIZE_FALLBACK_PATTERNS = [
     # First priority: Standard_D series with single digit
@@ -624,6 +630,10 @@ class AzurePlatform(Platform):
         # subsequent environments using the same image deploy with the right
         # size on the first try instead of failing once and retrying.
         self._osdisk_size_cache: Dict[str, int] = {}
+        # Lower-cased VM sizes that rejected a Standard HDD OS disk at deploy
+        # time. Consulted in ``_get_capabilities`` so later environments pick a
+        # supported OS disk type on the first try.
+        self._hdd_os_disk_rejected_vm_sizes: Set[str] = set()
 
     @classmethod
     def type_name(cls) -> str:
@@ -743,6 +753,13 @@ class AzurePlatform(Platform):
 
         # resolve Latest to specified version
         if is_success:
+            get_environment_context(environment).standard_ssd_os_disk_allowed = [
+                search_space.check_setspace(
+                    req.disk.os_disk_type if req.disk else None,
+                    schema.DiskType.StandardSSDLRS,
+                ).result
+                for req in nodes_requirement
+            ]
             self._resolve_marketplace_image_version(
                 environment.runbook.nodes_requirement
             )
@@ -2287,6 +2304,13 @@ class AzurePlatform(Platform):
                     log,
                     environment,
                     _attempt,
+                ) or self._maybe_retry_with_supported_os_disk_type(
+                    error_message,
+                    location,
+                    deployment_parameters,
+                    log,
+                    environment,
+                    _attempt,
                 ):
                     return
                 plugin_manager.hook.azure_deploy_failed(error_message=error_message)
@@ -2330,6 +2354,96 @@ class AzurePlatform(Platform):
             _attempt=attempt + 1,
         )
         return True
+
+    def _maybe_retry_with_supported_os_disk_type(
+        self,
+        error_message: str,
+        location: str,
+        deployment_parameters: Dict[str, Any],
+        log: Logger,
+        environment: Environment,
+        attempt: int,
+    ) -> bool:
+        """Retry deployment with a Standard SSD OS disk when ARM rejects the
+        Standard HDD OS disk for the VM size.
+
+        Returns True if a retry was performed (caller should not raise).
+        """
+        match = OSDISK_TYPE_NOT_SUPPORTED_PATTERN.search(error_message)
+        if not match:
+            return False
+        rejected_types = {
+            x.strip().lower()
+            for quoted in re.findall(r"'([^']*)'", match.group("types"))
+            for x in quoted.split(",")
+        }
+        hdd_type = features.get_azure_disk_type(schema.DiskType.StandardHDDLRS)
+        if hdd_type.lower() not in rejected_types:
+            return False
+        vm_size = match.group("vm_size")
+        self._hdd_os_disk_rejected_vm_sizes.add(vm_size.lower())
+        if not self._switch_hdd_os_disk_to_ssd(
+            deployment_parameters, vm_size, environment, log
+        ):
+            return False
+        log.info(
+            f"VM size '{vm_size}' doesn't support {hdd_type} OS disk. "
+            f"Retrying deployment with "
+            f"{features.get_azure_disk_type(schema.DiskType.StandardSSDLRS)}."
+        )
+        self._deploy(
+            location,
+            deployment_parameters,
+            log,
+            environment,
+            _attempt=attempt + 1,
+        )
+        return True
+
+    def _switch_hdd_os_disk_to_ssd(
+        self,
+        deployment_parameters: Dict[str, Any],
+        vm_size: str,
+        environment: Environment,
+        log: Logger,
+    ) -> bool:
+        """Switch Standard HDD OS disks of ``vm_size`` nodes to Standard SSD,
+        unless the node requirement doesn't accept Standard SSD.
+
+        Returns True if any node parameter was actually changed.
+        """
+        deployment = deployment_parameters["parameters"]
+        try:
+            nodes_param = deployment.properties.parameters["nodes"]["value"]
+        except (AttributeError, KeyError, TypeError):
+            log.debug(
+                "could not locate 'nodes' parameter in deployment_parameters; "
+                "skip OS disk type switch"
+            )
+            return False
+        ssd_allowed = get_environment_context(environment).standard_ssd_os_disk_allowed
+        hdd_type = features.get_azure_disk_type(schema.DiskType.StandardHDDLRS)
+        ssd_type = features.get_azure_disk_type(schema.DiskType.StandardSSDLRS)
+        changed = False
+        for index, node in enumerate(nodes_param):
+            if (
+                str(node.get("vm_size", "")).lower() != vm_size.lower()
+                or node.get("os_disk_type") != hdd_type
+            ):
+                continue
+            if index >= len(ssd_allowed) or not ssd_allowed[index]:
+                log.info(
+                    f"node {index} requires {hdd_type} OS disk, which VM size "
+                    f"'{vm_size}' doesn't support. Skip OS disk type switch."
+                )
+                continue
+            node["os_disk_type"] = ssd_type
+            if index < len(environment.nodes):
+                node_disk = environment.nodes[index].capability.disk
+                if node_disk:
+                    node_disk.os_disk_type = schema.DiskType.StandardSSDLRS
+            changed = True
+        return changed
 
     def _bump_osdisk_size_in_parameters(
         self,
@@ -2854,9 +2968,8 @@ class AzurePlatform(Platform):
             if feature_setting:
                 node_space.features.add(feature_setting)
 
+        node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.StandardSSDLRS)
-        if _is_hdd_os_disk_supported(resource_sku.name):
-            node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.data_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.data_disk_type.add(schema.DiskType.StandardSSDLRS)
         node_space.network_interface.data_path.add(schema.NetworkDataPath.Synthetic)
@@ -2985,8 +3098,7 @@ class AzurePlatform(Platform):
         )
         node_space.disk.os_disk_type.add(schema.DiskType.PremiumSSDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.Ephemeral)
-        if _is_hdd_os_disk_supported(vm_size):
-            node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
+        node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.StandardSSDLRS)
         node_space.disk.data_disk_type = search_space.SetSpace[schema.DiskType](
             is_allow_set=True, items=[]
@@ -3406,7 +3518,11 @@ class AzurePlatform(Platform):
             # force to use max capability to run test cases as much as possible,
             # or force to support non-exists vm size.
             if use_max_capability:
-                candidate_caps.append(self._generate_max_capability(vm_size, location))
+                candidate_caps.append(
+                    self._exclude_rejected_hdd_os_disk(
+                        self._generate_max_capability(vm_size, location)
+                    )
+                )
                 continue
 
             if vm_size in caps:
@@ -3421,9 +3537,30 @@ class AzurePlatform(Platform):
                     cap_features
                     and [x for x in cap_features if features.IaaS.name() == x.type]
                 ):
-                    candidate_caps.append(caps[vm_size])
+                    candidate_caps.append(
+                        self._exclude_rejected_hdd_os_disk(caps[vm_size])
+                    )
 
         return candidate_caps
+
+    def _exclude_rejected_hdd_os_disk(
+        self, azure_cap: AzureCapability
+    ) -> AzureCapability:
+        if azure_cap.vm_size.lower() not in self._hdd_os_disk_rejected_vm_sizes:
+            return azure_cap
+        disk = azure_cap.capability.disk
+        if (
+            disk
+            and isinstance(disk.os_disk_type, search_space.SetSpace)
+            and schema.DiskType.StandardHDDLRS in disk.os_disk_type
+        ):
+            disk.os_disk_type = search_space.SetSpace[schema.DiskType](
+                is_allow_set=True,
+                items=[
+                    x for x in disk.os_disk_type if x != schema.DiskType.StandardHDDLRS
+                ],
+            )
+        return azure_cap
 
     def _get_meet_capabilities(
         self, item: Any
@@ -4065,13 +4202,6 @@ def _get_allowed_locations(nodes_requirement: List[schema.NodeSpace]) -> List[st
         existing_locations = LOCATIONS[:]
 
     return existing_locations
-
-
-def _is_hdd_os_disk_supported(vm_size: str) -> bool:
-    match = VM_SIZE_VERSION_PATTERN.search(vm_size)
-    if not match:
-        return True
-    return int(match.group("version")) < HDD_OS_DISK_UNSUPPORTED_MIN_VM_SIZE_VERSION
 
 
 def _get_vhd_generation(image_info: VirtualMachineImage) -> int:
