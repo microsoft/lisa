@@ -232,6 +232,8 @@ class Stress(TestSuite):
         5. Repeat step 3 and 4 for 10 times.
         """,
         priority=2,
+        # Ten stop/start cycles with max NICs can exceed the default one-hour limit.
+        timeout=7200,
         requirement=simple_requirement(
             network_interface=schema.NetworkInterfaceOptionSettings(
                 nic_count=IntRange(min=2, choose_max_value=True),
