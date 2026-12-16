@@ -35,6 +35,18 @@ from lisa.util.process import Process
 IRQ_AFFINITY_PATTERN = re.compile(
     r"^/proc/irq/(?P<irq>\d+)/smp_affinity_list:(?P<affinity>[\d,-]+)", re.M
 )
+# tee: /proc/irq/25/smp_affinity_list: Input/output error
+IRQ_AFFINITY_WRITE_ERROR_PATTERN = re.compile(
+    r"/proc/irq/(?P<irq>\d+)/smp_affinity_list: (?P<error>.+?)\s*$", re.M
+)
+# The kernel refuses a user space affinity with EIO when it manages the
+# affinity of the irq itself, e.g. a managed nvme queue interrupt, and
+# restores it when its cpus come back online. ENOENT is an irq freed since it
+# was read, e.g. a driver re-created its queues. glibc and musl name EIO
+# differently.
+IRQ_AFFINITY_KERNEL_OWNED_PATTERN = re.compile(
+    r"Input/output error|I/O error|No such file or directory"
+)
 # errno returned when the remaining online cpus can't absorb the irq vectors
 # of the cpu being offlined, e.g. "CPU 371 has 192 vectors, 2 available."
 CPU_OFFLINE_NO_VECTOR_ERROR = "No space left on device"
@@ -212,15 +224,24 @@ def restore_irq_affinity(log: Logger, node: Node, irq_affinity: Dict[str, str]) 
 
     log.debug(f"restoring smp_affinity_list of {len(changed)} irqs.")
     batch_size = 100
+    kernel_owned: List[str] = []
+    failures: List[str] = []
     for index in range(0, len(changed), batch_size):
+        # tee reports errno on every distro, the echo builtin of dash doesn't.
         command = "; ".join(
-            f"echo {affinity} > /proc/irq/{irq}/smp_affinity_list 2>/dev/null"
-            f" || echo {irq}"
+            f"echo {affinity} | tee /proc/irq/{irq}/smp_affinity_list 2>&1 >/dev/null"
             for irq, affinity in changed[index : index + batch_size]
         )
-        failed_irqs = node.execute(command, shell=True, sudo=True).stdout.split()
-        if failed_irqs:
-            log.debug(f"failed to restore smp_affinity_list of irqs: {failed_irqs}")
+        output = node.execute(command, shell=True, sudo=True).stdout
+        for match in IRQ_AFFINITY_WRITE_ERROR_PATTERN.finditer(output):
+            if IRQ_AFFINITY_KERNEL_OWNED_PATTERN.search(match.group("error")):
+                kernel_owned.append(match.group("irq"))
+            else:
+                failures.append(f"{match.group('irq')}: {match.group('error')}")
+    if kernel_owned:
+        log.debug(f"the kernel owns the affinity of irqs: {kernel_owned}")
+    if failures:
+        raise LisaException(f"failed to restore smp_affinity_list of irqs: {failures}")
 
 
 def restore_interrupts(
