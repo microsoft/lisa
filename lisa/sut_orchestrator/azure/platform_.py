@@ -175,6 +175,12 @@ OSDISK_SIZE_TOO_SMALL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Azure rejects Standard HDD OS disks on v8 and newer VM sizes, e.g.
+# Standard_DH256alds_v8. Ref:
+# https://learn.microsoft.com/en-us/azure/virtual-machines/disks-hdd-os-retirement
+VM_SIZE_VERSION_PATTERN = re.compile(r"_v(?P<version>\d+)(?:_|$)", re.IGNORECASE)
+HDD_OS_DISK_UNSUPPORTED_MIN_VM_SIZE_VERSION = 8
+
 VM_SIZE_FALLBACK_PATTERNS = [
     # First priority: Standard_D series with single digit
     # (excluding D1) because one core is too slow, and doesn't work in some distro
@@ -2848,8 +2854,9 @@ class AzurePlatform(Platform):
             if feature_setting:
                 node_space.features.add(feature_setting)
 
-        node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.StandardSSDLRS)
+        if _is_hdd_os_disk_supported(resource_sku.name):
+            node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.data_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.data_disk_type.add(schema.DiskType.StandardSSDLRS)
         node_space.network_interface.data_path.add(schema.NetworkDataPath.Synthetic)
@@ -2978,7 +2985,8 @@ class AzurePlatform(Platform):
         )
         node_space.disk.os_disk_type.add(schema.DiskType.PremiumSSDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.Ephemeral)
-        node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
+        if _is_hdd_os_disk_supported(vm_size):
+            node_space.disk.os_disk_type.add(schema.DiskType.StandardHDDLRS)
         node_space.disk.os_disk_type.add(schema.DiskType.StandardSSDLRS)
         node_space.disk.data_disk_type = search_space.SetSpace[schema.DiskType](
             is_allow_set=True, items=[]
@@ -4057,6 +4065,13 @@ def _get_allowed_locations(nodes_requirement: List[schema.NodeSpace]) -> List[st
         existing_locations = LOCATIONS[:]
 
     return existing_locations
+
+
+def _is_hdd_os_disk_supported(vm_size: str) -> bool:
+    match = VM_SIZE_VERSION_PATTERN.search(vm_size)
+    if not match:
+        return True
+    return int(match.group("version")) < HDD_OS_DISK_UNSUPPORTED_MIN_VM_SIZE_VERSION
 
 
 def _get_vhd_generation(image_info: VirtualMachineImage) -> int:
