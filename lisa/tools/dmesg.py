@@ -44,8 +44,9 @@ class Dmesg(Tool):
     )
     # journalctl -k prints the syslog prefix instead of the dmesg timestamp
     # Sep 20 01:22:59 node-0 kernel: hv_vmbus: Vmbus version:5.3
+    __major_minor = r"(?P<major>\d+)\.(?P<minor>\d+)"
     __journal_vmbus_version_pattern = re.compile(
-        r"kernel: hv_vmbus:.*Vmbus version:(?P<major>\d+)\.(?P<minor>\d+)"
+        r"kernel: hv_vmbus:.*Vmbus version:" + __major_minor
     )
 
     @property

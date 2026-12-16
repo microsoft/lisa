@@ -2,6 +2,7 @@
 # Licensed under the MIT license.
 from __future__ import annotations
 
+import random
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -17,9 +18,11 @@ from lisa.tools import (
     Lsblk,
     Lscpu,
     Lsvmbus,
+    Modprobe,
     Mount,
     Pgrep,
     Pidof,
+    Reboot,
     Uname,
 )
 from lisa.tools.lsblk import DiskInfo
@@ -277,6 +280,48 @@ def restore_device_channels(node: Node, nic_name: str, channel_count: int) -> No
             f"{channel_count}: {identifier}",
             f"the test failed leaving the channels of {nic_name} in a bad state.",
         ) from identifier
+
+
+def add_channels_with_offline_cpus(
+    log: Logger, node: Node, nic_name: str, channel_limit: int
+) -> int:
+    # The channels added while cpus are offline are the ones the kernel has to
+    # place on online cpus. When the adapter already uses as many channels as
+    # the online cpus allow, drop to one channel first. With a limit of one,
+    # e.g. only cpu 0 online, no channel can be added.
+    ethtool = node.tools[Ethtool]
+    current = ethtool.get_device_channels_info(nic_name, True).current_channels
+    if current >= channel_limit > 1:
+        current = ethtool.change_device_channels_info(nic_name, 1).current_channels
+    if current >= channel_limit:
+        log.info(
+            f"{nic_name} can't get more than {channel_limit} channel(s), "
+            "no channel is added while cpus are offline."
+        )
+        return current
+    channel_count = random.randint(current + 1, channel_limit)
+    current = ethtool.change_device_channels_info(
+        nic_name, channel_count
+    ).current_channels
+    log.debug(
+        f"current channels count: {current} after changing channel "
+        f"into {channel_count}"
+    )
+    return current
+
+
+def reload_netvsc_or_reboot(log: Logger, node: Node, nic_name: str) -> bool:
+    # Resets the channel count of the adapter, returns True when it rebooted.
+    # Modprobe.reload recovers DHCP on each distro, and skips before the reload
+    # when it can't, e.g. on a CoreOS image without a DHCP client.
+    if node.tools[KernelConfig].is_built_as_module("CONFIG_HYPERV_NET"):
+        try:
+            node.tools[Modprobe].reload("hv_netvsc", interface=nic_name)
+            return False
+        except SkippedException as identifier:
+            log.info(f"rebooting, hv_netvsc can't be reloaded: {identifier}")
+    node.tools[Reboot].reboot()
+    return True
 
 
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:

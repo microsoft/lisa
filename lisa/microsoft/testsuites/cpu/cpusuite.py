@@ -20,6 +20,7 @@ from lisa import (
 from lisa.environment import Environment
 from lisa.microsoft.testsuites.cpu.common import (
     CPUState,
+    add_channels_with_offline_cpus,
     check_runnable,
     get_data_disk_mount_point,
     get_idle_cpus,
@@ -27,6 +28,7 @@ from lisa.microsoft.testsuites.cpu.common import (
     get_synthetic_nic_name,
     is_workload_running,
     release_data_disk,
+    reload_netvsc_or_reboot,
     restore_device_channels,
     restore_interrupts,
     set_cpu_state_serial,
@@ -35,18 +37,7 @@ from lisa.microsoft.testsuites.cpu.common import (
     verify_cpu_hot_plug,
 )
 from lisa.node import RemoteNode
-from lisa.operating_system import CoreOs
-from lisa.tools import (
-    Ethtool,
-    Fio,
-    Iperf3,
-    KernelConfig,
-    Kill,
-    Lscpu,
-    Lsvmbus,
-    Modprobe,
-    Reboot,
-)
+from lisa.tools import Ethtool, Fio, Iperf3, Kill, Lscpu, Lsvmbus
 from lisa.util import SkippedException
 
 
@@ -197,8 +188,11 @@ class CPUSuite(TestSuite):
             Steps:
             1. Take idle CPUs offline serially. On high vCPU count VMs stop early
                when the kernel refuses an offline with ENOSPC because the
-               remaining online CPUs run out of interrupt vectors.
-            2. Add channels to synthetic network adapter.
+               remaining online CPUs run out of interrupt vectors. Skip when the
+               first idle CPU is refused.
+            2. Add channels to synthetic network adapter while the CPUs are
+               offline. When it already uses as many channels as the online CPUs
+               allow, set it to one channel first.
             3. Verify that the channels were added to synthetic network adapter.
             4. Verify that the added channels do not handle interrupts on offline cpu.
             5. Restore CPUs, channel count, vmbus channel CPUs and irq affinity.
@@ -253,9 +247,13 @@ class CPUSuite(TestSuite):
             # current max channel will be cpu_count - len(offline_cpus)
             # check synthetic network adapter channels align with current setting
             offline_cpus = set_cpus_offline_best_effort(log, node, idle_cpus)
-            assert_that(offline_cpus).described_as(
-                "no idle cpu could be taken offline"
-            ).is_not_empty()
+            if not offline_cpus:
+                # any other failure to take a cpu offline raises above
+                raise SkippedException(
+                    "the kernel refused to take the first idle cpu offline with "
+                    "ENOSPC, the online cpus can't absorb its interrupt vectors, "
+                    "so no channel can be checked against an offline cpu."
+                )
 
             # get vmbus channels of synthetic network adapter. the synthetic network
             # drivers have class id "f8615163-df3e-46c5-913f-f2d2f965ed0e"
@@ -265,38 +263,13 @@ class CPUSuite(TestSuite):
             # current max channel count need minus count of offline cpus
             max_channel_count = thread_count - len(offline_cpus)
 
-            first_current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info(nic_name, True)
-            ).current_channels
-            log.debug(
-                f"current channels count: {first_current_device_channel} "
-                "after taking idle cpu to offline"
+            # add channels while cpus are offline
+            first_current_device_channel = add_channels_with_offline_cpus(
+                log,
+                node,
+                nic_name,
+                min(max_channel_count, 64, max_device_channel),
             )
-
-            # if all cpus besides cpu 0 are changed into offline
-            # skip change the channel, since current channel is 1
-            first_channel_count = random.randint(
-                1, min(max_channel_count, 64, max_device_channel)
-            )
-            log.debug(f"first channel count to change: {first_channel_count}")
-            if first_current_device_channel > 1:
-                while True:
-                    if first_channel_count != first_current_device_channel:
-                        break
-                    first_channel_count = random.randint(
-                        1, min(max_channel_count, 64, max_device_channel)
-                    )
-                log.debug(f"first final channel count: {first_channel_count}")
-                node.tools[Ethtool].change_device_channels_info(
-                    nic_name, first_channel_count
-                )
-                first_current_device_channel = (
-                    node.tools[Ethtool].get_device_channels_info(nic_name, True)
-                ).current_channels
-                log.debug(
-                    f"current channels count: {first_current_device_channel} "
-                    f"after changing channel into {first_channel_count}"
-                )
 
             # verify that the added channels do not handle interrupts on offline cpu
             lsvmbus_channels = node.tools[Lsvmbus].get_device_channels(force_run=True)
@@ -318,14 +291,7 @@ class CPUSuite(TestSuite):
             # reset max and current channel count into original ones
             # by reloading hv_netvsc driver if hv_netvsc can be reload
             # otherwise reboot vm.
-            # Flatcar(CoreOs) lacks the DHCP clients required by Modprobe.reload,
-            # therefore, for CoreOs, we reboot the VM.
-            if not isinstance(node.os, CoreOs) and node.tools[
-                KernelConfig
-            ].is_built_as_module("CONFIG_HYPERV_NET"):
-                node.tools[Modprobe].reload("hv_netvsc", interface=nic_name)
-            else:
-                node.tools[Reboot].reboot()
+            if reload_netvsc_or_reboot(log, node, nic_name):
                 # reboot resets interrupt placement, irq numbers may change too
                 irq_affinity = {}
                 vmbus_channel_cpus = {}
