@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from lisa import BadEnvironmentStateException, Logger, Node
 from lisa.features import Disk
@@ -470,22 +470,29 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
             data_disks = node.features[Disk].get_raw_data_disks()
         except NotImplementedError:
             node.log.debug("the platform can't list the data disks of the node.")
-    if not data_disks:
-        mounted = {x for disk in disks for x in get_mount_points(disk)}
-        mount_point = node.find_partition_with_freespace(size_in_gb, use_os_drive=False)
-        return mount_point, mount_point not in mounted
+    if data_disks:
+        disks_by_name = {x.device_name: x for x in disks}
+        candidates: List[Tuple[str, Optional[DiskInfo]]] = [
+            (x, disks_by_name.get(x)) for x in data_disks
+        ]
+    else:
+        # Every disk that isn't the OS disk is selected like a data disk.
+        candidates = [(x.device_name, x) for x in disks if not x.is_os_disk]
+        if not candidates:
+            raise SkippedException(
+                "the node has no disk other than the OS disk, the storage "
+                "workload needs a data disk."
+            )
 
-    disks_by_name = {x.device_name: x for x in disks}
     df = node.tools[Df]
     checked: List[str] = []
-    for data_disk in data_disks:
-        disk = disks_by_name.get(data_disk)
+    for name, disk in candidates:
         if disk is None:
-            checked.append(f"{data_disk} isn't listed by lsblk")
+            checked.append(f"{name} isn't listed by lsblk")
             continue
-        # An earlier case on this environment may have mounted the data disk,
-        # its partitions or logical devices, use one with enough free space. A
-        # disk in use is never formatted.
+        # An earlier case on this environment may have mounted the disk, its
+        # partitions or logical devices, use one with enough free space. A disk
+        # backing a mounted filesystem is never formatted.
         mount_points = get_mount_points(disk)
         for mount_point in mount_points:
             free_space = df.get_filesystem_available_space(mount_point, force_run=True)
@@ -495,7 +502,7 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
         if mount_points:
             continue
         if disk.size_in_gb < size_in_gb:
-            checked.append(f"{data_disk} has {disk.size_in_gb} GB")
+            checked.append(f"{name} has {disk.size_in_gb} GB")
             continue
         mount_point = str(node.working_path / disk.name)
         node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
