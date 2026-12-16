@@ -14,12 +14,12 @@ from microsoft.testsuites.cpu.common import (
     get_irq_affinity,
     get_synthetic_nic_name,
     is_workload_running,
+    release_data_disk,
     restore_device_channels,
     restore_interrupts,
     set_cpu_state_serial,
     set_cpus_offline_best_effort,
     set_interrupts_assigned_cpu,
-    unmount_data_disk,
     verify_cpu_hot_plug,
 )
 
@@ -95,7 +95,11 @@ class CPUSuite(TestSuite):
             This test will check cpu hotplug with storage workload.
             The cpu hotplug steps are same as `verify_cpu_hot_plug` test case.
             fio runs on a data disk, so the workload doesn't slow down the
-            commands LISA runs from the OS disk during the hotplug.
+            commands LISA runs from the OS disk during the hotplug. A mounted
+            filesystem with free space on the data disk is reused, otherwise the
+            data disk is formatted, and released after the test. When the
+            platform can't list the data disks, only a blank disk other than the
+            OS disk is formatted.
             """,
         priority=4,
         requirement=simple_requirement(
@@ -107,12 +111,14 @@ class CPUSuite(TestSuite):
         ),
     )
     def verify_cpu_offline_storage_workload(self, log: Logger, node: Node) -> None:
+        # skip test if kernel doesn't support cpu hotplug, before using a disk
+        check_runnable(node)
         # run fio process asynchronously on the node
         fio_data_size_in_gb = 1
         image_folder_path = ""
-        mounted_by_case = False
+        formatted_disk = ""
         try:
-            image_folder_path, mounted_by_case = get_data_disk_mount_point(
+            image_folder_path, formatted_disk = get_data_disk_mount_point(
                 node, fio_data_size_in_gb
             )
             # Each CPU takes ~10 seconds to toggle offline-online
@@ -144,8 +150,8 @@ class CPUSuite(TestSuite):
                 # kill fio process
                 node.tools[Kill].by_name("fio", ignore_not_exist=True)
             finally:
-                if mounted_by_case:
-                    unmount_data_disk(log, node, image_folder_path)
+                if formatted_disk:
+                    release_data_disk(log, node, image_folder_path, formatted_disk)
 
     @TestCaseMetadata(
         description="""

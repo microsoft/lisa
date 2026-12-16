@@ -478,12 +478,12 @@ def get_mount_points(disk: DiskInfo) -> List[str]:
     return list(dict.fromkeys(x for x in mount_points if x))
 
 
-def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
+def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, str]:
     # Run the storage workload on the data disk the case requests. On the OS
     # disk it starves every command LISA runs, and the first non OS disk may be
     # a local temp disk on some sizes, which makes the workload differ by size.
-    # Returns the mount point and whether this call mounted it, so the caller
-    # unmounts only what it mounted.
+    # Returns the mount point, and the disk formatted for it, or "" when an
+    # existing filesystem is reused, so the caller cleans up only what it made.
     disks = node.tools[Lsblk].get_disks(force_run=True)
     data_disks: List[str] = []
     if node.features.is_supported(Disk):
@@ -497,7 +497,10 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
             (x, disks_by_name.get(x)) for x in data_disks
         ]
     else:
-        # Every disk that isn't the OS disk is selected like a data disk.
+        # Every disk that isn't the OS disk is selected like a data disk. The
+        # platform can't tell which disks it attached for the case, so only a
+        # blank disk is formatted, one with partitions or a filesystem may hold
+        # data.
         candidates = [(x.device_name, x) for x in disks if not x.is_os_disk]
         if not candidates:
             raise SkippedException(
@@ -518,18 +521,22 @@ def get_data_disk_mount_point(node: Node, size_in_gb: int) -> Tuple[str, bool]:
         for mount_point in mount_points:
             free_space = df.get_filesystem_available_space(mount_point, force_run=True)
             if free_space >= size_in_gb:
-                return mount_point, False
+                return mount_point, ""
             checked.append(f"{mount_point} has {free_space:.1f} GB free")
         if mount_points:
             continue
         if disk.size_in_gb < size_in_gb:
             checked.append(f"{name} has {disk.size_in_gb} GB")
             continue
+        if not data_disks and (disk.partitions or disk.fstype or disk.uuid):
+            checked.append(f"{name} has partitions or a filesystem, not formatted")
+            continue
         mount_point = str(node.working_path / disk.name)
         node.tools[Mount].mount(disk.device_name, mount_point, format_=True)
-        return mount_point, True
+        return mount_point, disk.device_name
     raise LisaException(
-        f"no data disk has {size_in_gb} GB free for the storage workload: {checked}"
+        f"no data disk can be used for the {size_in_gb} GB storage workload: "
+        f"{checked}"
     )
 
 
@@ -542,16 +549,25 @@ def unmount_with_retry(node: Node, mount_point: str) -> None:
     node.tools[Mount].umount(disk_name="", point=mount_point, erase=False)
 
 
-def unmount_data_disk(log: Logger, node: Node, mount_point: str) -> None:
-    # Unmount the disk the case mounted, later cases on the environment may
-    # format or partition it. When it stays busy, mark the node dirty so it
-    # isn't reused, instead of failing a case that already completed.
+def release_data_disk(log: Logger, node: Node, mount_point: str, disk: str) -> None:
+    # Unmount the disk the case formatted and remove the filesystem it made, so
+    # later cases on the environment get the disk blank, and a later run selects
+    # it the same way. When that fails, mark the node dirty so it isn't reused,
+    # instead of failing a case that already completed.
     try:
         unmount_with_retry(node, mount_point)
+        node.execute(
+            f"wipefs -a {disk}",
+            sudo=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"failed to remove the filesystem on {disk}"
+            ),
+        )
     except (AssertionError, LisaException) as identifier:
         log.info(
-            f"failed to unmount {mount_point}, the node is marked dirty so it "
-            f"isn't reused: {identifier}"
+            f"failed to release {disk} mounted at {mount_point}, the node is "
+            f"marked dirty so it isn't reused: {identifier}"
         )
         node.mark_dirty()
 
