@@ -252,7 +252,9 @@ class Fio(Tool):
                 iops_value = Decimal(iops)
         except InvalidOperation as error:
             raise LisaException(
-                f"Invalid IOPS value in fio output: {iops!r}"
+                f"Invalid IOPS value in fio output: {iops!r}. Expected a number "
+                "with an optional case-insensitive k, M, or G suffix. "
+                "Inspect the raw fio output for unsupported formats."
             ) from error
         latency = matched_results.group("latency")
 
