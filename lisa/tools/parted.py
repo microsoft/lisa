@@ -29,6 +29,21 @@ class Parted(Tool):
         )
         cmd_result.assert_exit_code()
 
+    def check_optimal_alignment(self, disk_name: str, number: int) -> None:
+        result = self.run(
+            f"-s -- {disk_name} align-check optimal {number}",
+            sudo=True,
+            force_run=True,
+        )
+        if result.exit_code != 0:
+            layout = self.run(
+                f"-s -- {disk_name} unit s print", sudo=True, force_run=True
+            )
+            result.assert_exit_code(
+                message=f"Alignment check failed for {disk_name} partition "
+                f"{number}:\n{layout.stdout}"
+            )
+
     def make_label(self, disk_name: str, disk_type: str = "gpt") -> None:
         cmd_result = self.run(
             f"-s -- {disk_name} mklabel {disk_type}",
