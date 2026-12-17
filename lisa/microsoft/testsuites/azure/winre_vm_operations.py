@@ -303,7 +303,7 @@ def _raise_azure_operation_failure(error: Exception, log: Logger) -> NoReturn:
                 reason="access_denied",
                 status_code=error.status_code,
             )
-            log.warning(
+            log.info(
                 f"WinRE Azure operation was denied: status={error.status_code}, "
                 f"details={details}."
             )
@@ -329,7 +329,7 @@ def _raise_azure_operation_failure(error: Exception, log: Logger) -> NoReturn:
             details=str(error),
             reason="arm_deployment_timeout",
         )
-        log.warning(f"WinRE ARM deployment polling timed out: {error}.")
+        log.info(f"WinRE ARM deployment polling timed out: {error}.")
         raise SkippedException(
             f"Inconclusive: WinRE ARM deployment polling timed out: {error}."
         ) from error
@@ -349,7 +349,7 @@ def _raise_azure_operation_failure(error: Exception, log: Logger) -> NoReturn:
             error_type=type(error).__name__,
             reason="transport_failure",
         )
-        log.warning(
+        log.info(
             "WinRE Azure operation could not be observed because of a transport "
             f"failure: type={type(error).__name__}."
         )
@@ -593,7 +593,7 @@ def _wait_for(
             consecutive_successful_observations = 0
             consecutive_transient_failures += 1
             elapsed = int(monotonic() - started)
-            log.warning(
+            log.info(
                 f"WinRE poll could not read instance view: label='{label}', "
                 f"attempt={attempt}, elapsed={elapsed}s, "
                 f"errorType={type(error).__name__}, consecutiveFailures="
@@ -665,7 +665,7 @@ def _wait_for(
         if remaining <= 0:
             break
         _sleep_with_cancellation(min(_STATE_POLL_INTERVAL, remaining))
-    log.warning(
+    log.info(
         f"Timed out waiting for WinRE state: label='{label}', "
         f"resourceGroup={group}, vm={vm_name}, timeout={timeout}s."
     )
@@ -976,7 +976,7 @@ def _submit_restart(
     except (HttpResponseError, ServiceRequestError, ServiceResponseError) as error:
         if not _is_transient_operation_error(error):
             raise
-        log.warning(
+        log.info(
             "WinRE restart submission returned a transient ambiguous response; "
             f"resourceGroup={group}, vm={vm_name}, "
             f"errorType={type(error).__name__}. The VM state will be observed "
@@ -1036,7 +1036,7 @@ def _wait_for_new_boot(
                 current_boot=current_boot.isoformat(),
                 reason="deadline_exceeded",
             )
-            log.warning(
+            log.info(
                 "Rejected a Windows boot-time observation returned after the "
                 f"shared {timeout}s deadline."
             )

@@ -131,7 +131,7 @@ def retry_transient_operation(
                         label=label,
                         max_attempts=TRANSIENT_OPERATION_ATTEMPTS,
                     )
-                    log.warning(
+                    log.info(
                         f"WinRE operation cannot continue transient retries: "
                         f"label='{label}', attempts={attempt}, "
                         f"errorType={type(error).__name__}."
@@ -148,7 +148,7 @@ def retry_transient_operation(
                     label=label,
                     max_attempts=TRANSIENT_OPERATION_ATTEMPTS,
                 )
-                log.warning(
+                log.info(
                     f"WinRE operation encountered a transient failure: "
                     f"label='{label}', attempt={attempt}/"
                     f"{TRANSIENT_OPERATION_ATTEMPTS}, "
