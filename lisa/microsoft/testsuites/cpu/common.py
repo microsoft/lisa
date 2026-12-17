@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, List
 
 from lisa import BadEnvironmentStateException, Logger, Node
+from lisa.features import Disk
 from lisa.tools import Cat, Dmesg, Echo, KernelConfig, Lscpu, Lsvmbus, Uname
 from lisa.util import SkippedException
 
@@ -190,3 +191,19 @@ def set_cpu_state(node: Node, cpu: str, online: bool = False) -> bool:
     node.tools[Echo].write_to_file(state, node.get_pure_path(file_path), sudo=True)
     result = node.tools[Cat].read(file_path, force_run=True, sudo=True)
     return result == state
+
+
+def get_fio_filename(node: Node, size_in_gb: int) -> str:
+    # Run the storage workload on the data disk the case requests. On the OS
+    # disk, the workload slows down every command LISA runs on the node, so the
+    # cpu offline and online commands time out.
+    data_disks: List[str] = []
+    if node.features.is_supported(Disk):
+        try:
+            data_disks = node.features[Disk].get_raw_data_disks()
+        except NotImplementedError:
+            node.log.debug("the platform can't list the data disks of the node.")
+    if data_disks:
+        return data_disks[0]
+    # without the data disks, use a partition with free space as before.
+    return f"{node.find_partition_with_freespace(size_in_gb)}/fiodata"

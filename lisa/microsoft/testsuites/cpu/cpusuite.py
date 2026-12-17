@@ -10,6 +10,7 @@ from assertpy import assert_that
 from microsoft.testsuites.cpu.common import (
     CPUState,
     check_runnable,
+    get_fio_filename,
     get_idle_cpus,
     set_cpu_state_serial,
     set_interrupts_assigned_cpu,
@@ -87,6 +88,8 @@ class CPUSuite(TestSuite):
         description="""
             This test will check cpu hotplug with storage workload.
             The cpu hotplug steps are same as `verify_cpu_hot_plug` test case.
+            fio runs on the data disk the case requests, so the workload doesn't
+            slow down the commands LISA runs from the OS disk.
             """,
         priority=4,
         requirement=simple_requirement(
@@ -101,12 +104,12 @@ class CPUSuite(TestSuite):
         # run fio process asynchronously on the node
         fio_data_size_in_gb = 1
         try:
-            image_folder_path = node.find_partition_with_freespace(fio_data_size_in_gb)
+            fio_file = get_fio_filename(node, fio_data_size_in_gb)
             # Each CPU takes ~10 seconds to toggle offline-online
             fio_run_time = 300 + (node.tools[Lscpu].get_thread_count() * 10)
             fio_process = node.tools[Fio].launch_async(
                 name="workload",
-                filename=f"{image_folder_path}/fiodata",
+                filename=fio_file,
                 mode="readwrite",
                 iodepth=128,
                 numjob=10,
