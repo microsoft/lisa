@@ -12,6 +12,7 @@ from microsoft.testsuites.cpu.common import (
     check_runnable,
     get_idle_cpus,
     set_cpu_state_serial,
+    set_cpus_offline_best_effort,
     set_interrupts_assigned_cpu,
     verify_cpu_hot_plug,
 )
@@ -178,7 +179,8 @@ class CPUSuite(TestSuite):
             This test will check that the added channels to synthetic network
             adapter do not handle interrupts on offline cpu.
             Steps:
-            1. Get list of offline CPUs.
+            1. Take idle CPUs offline. Stop at the first CPU the kernel refuses with
+               ENOSPC, the online CPUs can't take over its interrupt vectors.
             2. Add channels to synthetic network adapter.
             3. Verify that the channels were added to synthetic network adapter.
             4. Verify that the added channels do not handle interrupts on offline cpu.
@@ -223,19 +225,19 @@ class CPUSuite(TestSuite):
             )
 
         # set idle cpu state offline and change channels
-        # current max channel will be cpu_count - len(idle_cpus)
+        # current max channel will be cpu_count - len(offline_cpus)
         # check channels of synthetic network adapter align with current setting channel
         try:
-            # take idle cpu to offline
-            set_cpu_state_serial(log, node, idle_cpus, CPUState.OFFLINE)
+            # take idle cpus offline, until the kernel can't move their interrupts
+            offline_cpus = set_cpus_offline_best_effort(log, node, idle_cpus)
 
             # get vmbus channels of synthetic network adapter. the synthetic network
             # drivers have class id "f8615163-df3e-46c5-913f-f2d2f965ed0e"
             node.tools[Lsvmbus].get_device_channels(force_run=True)
             thread_count = node.tools[Lscpu].get_thread_count()
 
-            # current max channel count need minus count of idle cpus
-            max_channel_count = thread_count - len(idle_cpus)
+            # current max channel count need minus count of offline cpus
+            max_channel_count = thread_count - len(offline_cpus)
 
             first_current_device_channel = (
                 node.tools[Ethtool].get_device_channels_info("eth0", True)
@@ -282,7 +284,7 @@ class CPUSuite(TestSuite):
 
                 # verify that devices do not handle interrupts on offline cpu
                 for channel_vp in channel.channel_vp_map:
-                    assert_that(channel_vp.target_cpu).is_not_in(idle_cpus)
+                    assert_that(channel_vp.target_cpu).is_not_in(offline_cpus)
 
             # reset idle cpu to online
             set_cpu_state_serial(log, node, idle_cpus, CPUState.ONLINE)

@@ -98,6 +98,44 @@ def set_cpu_state_serial(
             )
 
 
+def set_cpus_offline_best_effort(log: Logger, node: Node, cpus: List[str]) -> List[str]:
+    # On vms with many vcpus, the kernel refuses to take a cpu offline when the
+    # online cpus can't take over its interrupt vectors. The write fails with
+    # ENOSPC, and dmesg shows "CPU N has X vectors, Y available. Cannot disable
+    # CPU". That's by design, so stop there and return the cpus taken offline,
+    # or skip when none can be.
+    offline_cpus: List[str] = []
+    for target_cpu in cpus:
+        log.debug(f"setting cpu{target_cpu} to {CPUState.OFFLINE}.")
+        file_path = get_cpu_state_file(target_cpu)
+        # tee reports the errno, the echo builtin of some shells doesn't.
+        result = node.execute(
+            f"echo {CPUState.OFFLINE} | tee {file_path}", shell=True, sudo=True
+        )
+        if "No space left on device" in f"{result.stdout}\n{result.stderr}":
+            log.info(
+                f"the kernel can't take cpu{target_cpu} offline, the online cpus "
+                "can't take over its interrupt vectors. Continue with "
+                f"{len(offline_cpus)} offline cpu(s)."
+            )
+            break
+        state = node.tools[Cat].read(file_path, force_run=True, sudo=True)
+        if state != CPUState.OFFLINE:
+            raise BadEnvironmentStateException(
+                (
+                    f"Expected cpu{target_cpu} state: {CPUState.OFFLINE}."
+                    f"The test failed leaving cpu{target_cpu} in a bad state."
+                ),
+            )
+        offline_cpus.append(target_cpu)
+    if not offline_cpus:
+        raise SkippedException(
+            "the kernel can't take any idle cpu offline, the online cpus can't "
+            "take over their interrupt vectors."
+        )
+    return offline_cpus
+
+
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:
     for target_cpu in idle_cpu:
         set_offline = set_cpu_state(node, target_cpu, False)
