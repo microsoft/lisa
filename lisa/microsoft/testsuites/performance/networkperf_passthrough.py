@@ -934,11 +934,13 @@ class NetworkPerformance(TestSuite):
         device = route["dev"]
         if device == interface_name:
             raise LisaException(f"Cannot use management NIC {device} for passthrough")
-        if "gateway" not in route or str(route.get("table")) == "10333":
+        if str(route.get("table")) == "10333":
             return
-        gateway = ip_address(route["gateway"])
+        gateway = (
+            f" via {ip_address(route['gateway'])}" if "gateway" in route else ""
+        )
         node.execute(
-            f"ip -4 route add {peer}/32 via {gateway} dev {shlex.quote(device)}"
+            f"ip -4 route add {peer}/32{gateway} dev {shlex.quote(device)}"
             " table 10333 && "
             f"ip -4 rule add from {local}/32 to {peer}/32 lookup 10333",
             shell=True,
