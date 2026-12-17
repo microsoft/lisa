@@ -437,6 +437,7 @@ class AzureImageStandard(TestSuite):
         network manager is not installed.
         """,
         priority=3,
+        maturity="preview",
         requirement=simple_requirement(
             supported_os=[Fedora],
             supported_platform_type=[AZURE, READY, HYPERV],
@@ -715,6 +716,7 @@ class AzureImageStandard(TestSuite):
         present in the file.
         """,
         priority=2,
+        maturity="preview",
         requirement=simple_requirement(
             supported_os=[Fedora],
             supported_platform_type=[AZURE, READY, HYPERV],

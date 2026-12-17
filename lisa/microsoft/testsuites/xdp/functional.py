@@ -28,6 +28,7 @@ from lisa import (
 from lisa.executable import ExecutableResult
 from lisa.features import NetworkInterface, Sriov, Synthetic
 from lisa.operating_system import BSD, Linux, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.tools import Cat, Dmesg, Ethtool, Firewall, Ip, Kill, Ping, TcpDump
 from lisa.tools.ping import INTERNET_PING_ADDRESS
 from lisa.util import UnsupportedOperationException, check_till_timeout, get_matched_str
@@ -92,7 +93,11 @@ class XdpFunctional(TestSuite):
         3. Test in Synthetic mode.
         """,
         priority=2,
-        requirement=simple_requirement(min_count=2, network_interface=Sriov()),
+        requirement=simple_requirement(
+            min_count=2,
+            network_interface=Sriov(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_xdp_sriov_failsafe(self, environment: Environment) -> None:
         xdp_node = environment.nodes[0]
@@ -130,7 +135,10 @@ class XdpFunctional(TestSuite):
         The test step is the same as verify_xdp_basic, but it run once only.
         """,
         priority=2,
-        requirement=simple_requirement(network_interface=Synthetic()),
+        requirement=simple_requirement(
+            network_interface=Synthetic(),
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_xdp_synthetic(self, node: Node) -> None:
         xdpdump = get_xdpdump(node)
@@ -180,6 +188,7 @@ class XdpFunctional(TestSuite):
             min_nic_count=2,
             min_count=2,
             network_interface=Sriov(),
+            unsupported_platform_type=[BAREMETAL],
         ),
         tags=["ai-generated"],
     )
@@ -307,7 +316,10 @@ class XdpFunctional(TestSuite):
         4. check tcpdump with 5 packets.
         """,
         priority=2,
-        requirement=simple_requirement(min_count=2),
+        requirement=simple_requirement(
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_xdp_action_drop(
         self, environment: Environment, case_name: str, log: Logger
@@ -380,7 +392,10 @@ class XdpFunctional(TestSuite):
            level.
         """,
         priority=2,
-        requirement=simple_requirement(min_count=2),
+        requirement=simple_requirement(
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
     )
     def verify_xdp_action_tx(self, environment: Environment, case_name: str) -> None:
         # tx has response packet from ping source side

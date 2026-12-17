@@ -17,6 +17,7 @@ from lisa import (
 )
 from lisa.features import Nvme, NvmeSettings, Sriov
 from lisa.search_space import IntRange
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.tools import Df, Echo, Fdisk, Lspci, Mkfs, Mount, Nvmecli
 from lisa.tools.fdisk import FileSystem
@@ -146,6 +147,7 @@ class NvmeTestSuite(TestSuite):
             supported_features=[
                 NvmeSettings(disk_count=IntRange(min=8, choose_max_value=True))
             ],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_nvme_max_disk(self, environment: Environment, node: Node) -> None:
@@ -165,6 +167,7 @@ class NvmeTestSuite(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[Nvme],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_nvme_function(self, node: Node) -> None:
@@ -186,6 +189,7 @@ class NvmeTestSuite(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[Nvme],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_nvme_function_unpartitioned(self, node: Node) -> None:
@@ -399,6 +403,7 @@ class NvmeTestSuite(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[Nvme],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_nvme_rescind(self, node: Node) -> None:
@@ -428,6 +433,7 @@ class NvmeTestSuite(TestSuite):
         requirement=simple_requirement(
             network_interface=Sriov(),
             supported_features=[Nvme],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_nvme_sriov_rescind(self, node: Node) -> None:

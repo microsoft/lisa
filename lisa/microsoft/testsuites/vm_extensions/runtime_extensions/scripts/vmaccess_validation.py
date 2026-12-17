@@ -72,6 +72,28 @@ def _validate_sshd_config() -> None:
     )
 
 
+def _restart_ssh_service() -> None:
+    service = subprocess.run(
+        ["systemctl", "list-unit-files", "--no-legend"],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    units = {line.split()[0] for line in service.stdout.splitlines() if line.strip()}
+    _require(
+        "ssh.service" in units or "sshd.service" in units,
+        "No ssh.service or sshd.service unit found during VMAccess cleanup",
+    )
+    subprocess.run(
+        ["systemctl", "restart", "ssh" if "ssh.service" in units else "sshd"],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+
+
 def _snapshot_state() -> Dict[str, Any]:
     import grp
     import pwd
@@ -172,20 +194,7 @@ def _restore_state(request: Dict[str, Any]) -> Dict[str, Any]:
             destination.unlink()
     _validate_sshd_config()
     # Restore the service's effective configuration, not just its files.
-    service = subprocess.run(
-        ["systemctl", "list-unit-files", "ssh.service", "--no-legend"],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        universal_newlines=True,
-    )
-    subprocess.run(
-        ["systemctl", "restart", "ssh" if "ssh.service" in service.stdout else "sshd"],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        universal_newlines=True,
-    )
+    _restart_ssh_service()
     _require(
         hmac.compare_digest(
             _account_fingerprint(state["users"], state["groups"]),

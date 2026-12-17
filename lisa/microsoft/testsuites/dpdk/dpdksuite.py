@@ -51,6 +51,7 @@ from lisa import (
 )
 from lisa.features import Gpu, Infiniband, IsolatedResource, Sriov
 from lisa.operating_system import BSD, CBLMariner, Ubuntu, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.testsuite import TestResult, simple_requirement
 from lisa.tools import Echo, Git, Hugepages, Ip, Kill, Lscpu, Lsmod, Make, Modprobe
 from lisa.tools.hugepages import HugePageSize
@@ -98,6 +99,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_netvsc(
@@ -134,6 +136,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_mana(
@@ -169,6 +172,7 @@ class Dpdk(TestSuite):
             min_nic_count=3,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_symmetric_mp(
@@ -196,6 +200,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_gb_hugepages_netvsc(
@@ -231,6 +236,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_failsafe(
@@ -266,6 +272,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_gb_hugepages_failsafe(
@@ -473,6 +480,7 @@ class Dpdk(TestSuite):
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_receiver_failsafe_pmd(
@@ -498,6 +506,7 @@ class Dpdk(TestSuite):
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_receiver_netvsc_pmd(
@@ -520,6 +529,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_sender_failsafe_pmd(
@@ -539,6 +549,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_sender_netvsc_pmd(
@@ -863,6 +874,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_1_queue_failsafe(
@@ -893,6 +905,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_2_queue_failsafe(
@@ -923,6 +936,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_4_queue_failsafe(
@@ -953,6 +967,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_8_queue_failsafe(
@@ -983,6 +998,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_16_queue_failsafe(
@@ -1014,6 +1030,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_4_queue_max_mtu_netvsc(
@@ -1056,6 +1073,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_4_queue_1500_mtu_netvsc(
@@ -1098,6 +1116,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_4_queue_4k_mtu_netvsc(
@@ -1126,6 +1145,51 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
+            Provision two VMs with their maximum supported NIC count and run
+            netvsc testpmd on every NIC except NIC0, reserved for SSH.
+            Use one queue and one forwarding core per data port, and verify
+            that every sender port transmits and every receiver port receives.
+            Requires testpmd support for --tx-ip=[port:]src,dst.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=3,
+            min_count=2,
+            network_interface=schema.NetworkInterfaceOptionSettings(
+                data_path=schema.NetworkDataPath.Sriov,
+                nic_count=search_space.IntRange(min=2, choose_max_value=True),
+            ),
+            unsupported_features=[Gpu, Infiniband],
+        ),
+    )
+    def verify_dpdk_send_receive_max_ports_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        # multi-port txonly needs per-port --tx-ip, added in DPDK 26.11
+        variables = {**variables}
+        variables.setdefault("dpdk_branch", "v26.11")
+        try:
+            verify_dpdk_send_receive(
+                environment,
+                log,
+                variables,
+                Pmd.NETVSC,
+                HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
+                result=result,
+                use_all_ports=True,
+                grading_metric=DpdkGradeMetric.BPS,
+            )
+        except UnsupportedPackageVersionException as err:
+            raise SkippedException(err)
+
+    @TestCaseMetadata(
+        description="""
             Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of
             8k, using 4 rx/tx queues backed by 4 dedicated forwarding cores.
             Sender sends the packets, receiver receives them.
@@ -1140,6 +1204,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_4_queue_8k_mtu_netvsc(
@@ -1183,6 +1248,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
         timeout=900,
     )
@@ -1214,6 +1280,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
         timeout=900,
     )
@@ -1245,6 +1312,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
         timeout=900,
     )
@@ -1276,6 +1344,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
         timeout=900,
     )
@@ -1307,6 +1376,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
         timeout=900,
     )
@@ -1338,6 +1408,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_failsafe(
@@ -1378,6 +1449,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             min_count=2,
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_gb_hugepages_failsafe(
@@ -1416,6 +1488,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_netvsc(
@@ -1455,6 +1528,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             min_count=2,
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_gb_hugepages_netvsc(
@@ -1621,6 +1695,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_uio_binding(

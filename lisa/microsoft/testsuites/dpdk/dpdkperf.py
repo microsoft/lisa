@@ -288,7 +288,11 @@ class DpdkPerformance(TestSuite):
         ),
     )
     def perf_dpdk_l3fwd_ntttcp_tcp(
-        self, environment: Environment, log: Logger, variables: Dict[str, Any]
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
     ) -> None:
         force_dpdk_default_source(variables)
         verify_dpdk_l3fwd_ntttcp_tcp(
@@ -297,6 +301,7 @@ class DpdkPerformance(TestSuite):
             variables,
             HugePageSize.HUGE_2MB,
             self._dpdk_cleanup,
+            result=result,
             pmd=Pmd.NETVSC,
             is_perf_test=True,
         )
