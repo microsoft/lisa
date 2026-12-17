@@ -618,17 +618,7 @@ class Provisioning(TestSuite):
             "One or more SRIOV devices are expected to be discovered.",
         ).is_greater_than(0)
 
-        all_mana_devices = False
-        for pci_device in pci_devices:
-            if (
-                "Device 00ba" in pci_device.device_info
-                and pci_device.vendor == "Microsoft Corporation"
-            ):
-                all_mana_devices = True
-            else:
-                all_mana_devices = False
-                break
-        return all_mana_devices
+        return all(device.is_mana for device in pci_devices)
 
     def check_sriov(self, log: Logger, node: RemoteNode) -> None:
         node_nic_info = node.nics

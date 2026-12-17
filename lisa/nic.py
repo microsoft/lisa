@@ -678,17 +678,7 @@ class Nics(InitializableMixin):
         pci_devices = lspci.get_devices_by_type(
             constants.DEVICE_TYPE_SRIOV, force_run=True
         )
-        all_mana_devices = False
-        for pci_device in pci_devices:
-            if (
-                "Device 00ba" in pci_device.device_info
-                and pci_device.vendor == "Microsoft Corporation"
-            ):
-                all_mana_devices = True
-                break
-            else:
-                all_mana_devices = False
-        return all_mana_devices
+        return any(device.is_mana for device in pci_devices)
 
     def is_mana_driver_enabled(self) -> bool:
         return self._node.tools[KernelConfig].is_enabled("CONFIG_MICROSOFT_MANA")
