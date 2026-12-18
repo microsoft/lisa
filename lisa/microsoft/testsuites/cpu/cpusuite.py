@@ -11,6 +11,7 @@ from microsoft.testsuites.cpu.common import (
     CPUState,
     check_runnable,
     get_idle_cpus,
+    get_synthetic_nic_name,
     set_cpu_state_serial,
     set_interrupts_assigned_cpu,
     verify_cpu_hot_plug,
@@ -182,6 +183,8 @@ class CPUSuite(TestSuite):
             2. Add channels to synthetic network adapter.
             3. Verify that the channels were added to synthetic network adapter.
             4. Verify that the added channels do not handle interrupts on offline cpu.
+            The case is skipped when the node has no synthetic network adapter, e.g.
+            on MANA Direct VMs, where the MANA VF is the only network interface.
             """,
         priority=4,
         requirement=simple_requirement(
@@ -191,6 +194,10 @@ class CPUSuite(TestSuite):
     def verify_cpu_offline_channel_add(self, log: Logger, node: Node) -> None:
         # skip test if kernel doesn't support cpu hotplug
         check_runnable(node)
+
+        # the case changes the channels of the synthetic network adapter
+        nic_name = get_synthetic_nic_name(node)
+        log.debug(f"synthetic network adapter under test: {nic_name}")
 
         # set vmbus channels target cpu into 0 if kernel supports this feature.
         set_interrupts_assigned_cpu(log, node)
@@ -202,18 +209,18 @@ class CPUSuite(TestSuite):
 
         # save origin current channel
         origin_device_channel = (
-            node.tools[Ethtool].get_device_channels_info("eth0", True)
+            node.tools[Ethtool].get_device_channels_info(nic_name, True)
         ).current_channels
         log.debug(f"origin current channels count: {origin_device_channel}")
 
         max_device_channel = (
-            node.tools[Ethtool].get_device_channels_info("eth0", True)
+            node.tools[Ethtool].get_device_channels_info(nic_name, True)
         ).max_channels
         log.debug(f"max device channel count: {max_device_channel}")
 
         # set channel count into 1 to get idle cpus
         if len(idle_cpus) == 0:
-            node.tools[Ethtool].change_device_channels_info("eth0", 1)
+            node.tools[Ethtool].change_device_channels_info(nic_name, 1)
             idle_cpus = get_idle_cpus(node)
             log.debug(f"idle cpus: {idle_cpus}")
         if len(idle_cpus) == 0:
@@ -238,7 +245,7 @@ class CPUSuite(TestSuite):
             max_channel_count = thread_count - len(idle_cpus)
 
             first_current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             log.debug(
                 f"current channels count: {first_current_device_channel} "
@@ -260,10 +267,10 @@ class CPUSuite(TestSuite):
                     )
                 log.debug(f"first final channel count: {first_channel_count}")
                 node.tools[Ethtool].change_device_channels_info(
-                    "eth0", first_channel_count
+                    nic_name, first_channel_count
                 )
                 first_current_device_channel = (
-                    node.tools[Ethtool].get_device_channels_info("eth0", True)
+                    node.tools[Ethtool].get_device_channels_info(nic_name, True)
                 ).current_channels
                 log.debug(
                     f"current channels count: {first_current_device_channel} "
@@ -295,7 +302,7 @@ class CPUSuite(TestSuite):
             if not isinstance(node.os, CoreOs) and node.tools[
                 KernelConfig
             ].is_built_as_module("CONFIG_HYPERV_NET"):
-                node.tools[Modprobe].reload("hv_netvsc")
+                node.tools[Modprobe].reload("hv_netvsc", interface=nic_name)
             else:
                 node.tools[Reboot].reboot()
 
@@ -312,10 +319,10 @@ class CPUSuite(TestSuite):
                 )
             log.debug(f"second final channel count: {second_channel_count}")
             node.tools[Ethtool].change_device_channels_info(
-                "eth0", second_channel_count
+                nic_name, second_channel_count
             )
             second_current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             log.debug(
                 f"current channels count: {second_current_device_channel} "
@@ -335,9 +342,9 @@ class CPUSuite(TestSuite):
             set_cpu_state_serial(log, node, idle_cpus, CPUState.ONLINE)
             # restore channel count into origin value
             current_device_channel = (
-                node.tools[Ethtool].get_device_channels_info("eth0", True)
+                node.tools[Ethtool].get_device_channels_info(nic_name, True)
             ).current_channels
             if current_device_channel != origin_device_channel:
                 node.tools[Ethtool].change_device_channels_info(
-                    "eth0", origin_device_channel
+                    nic_name, origin_device_channel
                 )
