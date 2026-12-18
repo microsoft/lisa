@@ -86,9 +86,9 @@ def set_cpu_state_serial(
     for target_cpu in idle_cpu:
         log.debug(f"setting cpu{target_cpu} to {state}.")
         if state == CPUState.ONLINE:
-            set_state = set_cpu_state(node, target_cpu, True)
+            set_state = set_cpu_state(log, node, target_cpu, True)
         else:
-            set_state = set_cpu_state(node, target_cpu, False)
+            set_state = set_cpu_state(log, node, target_cpu, False)
         if not set_state:
             raise BadEnvironmentStateException(
                 (
@@ -100,7 +100,7 @@ def set_cpu_state_serial(
 
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:
     for target_cpu in idle_cpu:
-        set_offline = set_cpu_state(node, target_cpu, False)
+        set_offline = set_cpu_state(log, node, target_cpu, False)
         log.debug(f"set cpu{target_cpu} from online to offline.")
         exception_message = (
             f"expected cpu{target_cpu} state: {CPUState.OFFLINE}(offline), "
@@ -112,7 +112,7 @@ def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) ->
                 f"the test failed leaving cpu{target_cpu} in a bad state.",
             )
 
-        set_online = set_cpu_state(node, target_cpu, True)
+        set_online = set_cpu_state(log, node, target_cpu, True)
         log.debug(f"set cpu{target_cpu} from offline to online.")
         exception_message = (
             f"expected cpu{target_cpu} state: {CPUState.ONLINE}(online), "
@@ -182,11 +182,18 @@ def restore_interrupts_assignment(
             )
 
 
-def set_cpu_state(node: Node, cpu: str, online: bool = False) -> bool:
+def set_cpu_state(log: Logger, node: Node, cpu: str, online: bool = False) -> bool:
     file_path = get_cpu_state_file(cpu)
     state = CPUState.OFFLINE
     if online:
         state = CPUState.ONLINE
+    log.debug(f"writing CPU{cpu} state {state!r} to {file_path}")
     node.tools[Echo].write_to_file(state, node.get_pure_path(file_path), sudo=True)
     result = node.tools[Cat].read(file_path, force_run=True, sudo=True)
-    return result == state
+    matched = result == state
+    log.debug(
+        f"CPU{cpu} state readback: expected={state!r} "
+        f"(type={type(state).__name__}), actual={result!r} "
+        f"(type={type(result).__name__}), matched={matched}"
+    )
+    return matched
