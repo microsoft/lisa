@@ -507,7 +507,7 @@ class XdpFunctional(TestSuite):
         ),
         priority=3,
         maturity="preview",
-        timeout=1800,
+        timeout=1800,  # Allow XDP dependency installation and source compilation.
         use_new_environment=True,
         requirement=simple_requirement(
             min_nic_count=2, network_interface=Sriov(), supported_os=[Linux]
@@ -643,6 +643,8 @@ class XdpFunctional(TestSuite):
         self, xdpdump: XdpDump, ip: Ip, vf: str
     ) -> Tuple[bool, ExecutableResult]:
         assert_that(self._vf_xdp_state(ip, vf).get("mode", 0)).is_zero()
+        # The loader lives 15s: the 10s attach poll leaves time for the native
+        # check while attached; the 20s wait covers GNU timeout plus unload.
         process = xdpdump.start_async(vf, timeout=15)
         try:
             check_till_timeout(
