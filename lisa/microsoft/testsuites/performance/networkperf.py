@@ -175,6 +175,7 @@ class NetworkPerformace(TestSuite):
         This test case uses ntttcp to test sriov tcp network throughput.
         On MANA NICs, it uses the max supported queues and turns adaptive
         interrupt moderation off before the run, and restores them after.
+        Restoration failures fail the test and prevent reuse of affected nodes.
         Set the variable perf_ntttcp_mana_tuning to false to keep the defaults.
         """,
         priority=3,
@@ -214,6 +215,7 @@ class NetworkPerformace(TestSuite):
         This test case uses ntttcp to test sriov udp network throughput.
         On MANA NICs, it uses the max supported queues and turns adaptive
         interrupt moderation off before the run, and restores them after.
+        Restoration failures fail the test and prevent reuse of affected nodes.
         Set the variable perf_ntttcp_mana_tuning to false to keep the defaults.
         """,
         priority=3,
