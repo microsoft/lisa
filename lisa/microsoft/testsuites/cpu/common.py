@@ -204,16 +204,23 @@ def get_fio_filename(node: Node, size_in_gb: int) -> str:
         except NotImplementedError:
             node.log.debug("the platform can't list the data disks of the node.")
     if data_disks:
-        disks = {x.device_name: x for x in node.tools[Lsblk].get_disks(force_run=True)}
+        lsblk = node.tools[Lsblk]
         for name in data_disks:
-            disk = disks.get(name)
             # fio writes the whole device, so use a data disk only when it holds
             # no partition, volume or filesystem. On a reused node an earlier
-            # case may have formatted and mounted it.
-            if disk and not (
-                disk.mountpoint or disk.partitions or disk.fstype or disk.uuid
+            # case may have formatted and mounted it. lsblk lists the disk and
+            # every device on it, so a blank disk is a single line without a
+            # filesystem or mount point.
+            result = lsblk.run(
+                f"{name} -P -o NAME,FSTYPE,MOUNTPOINT", sudo=True, force_run=True
+            )
+            lines = result.stdout.splitlines()
+            if (
+                result.exit_code == 0
+                and len(lines) == 1
+                and lines[0].endswith('FSTYPE="" MOUNTPOINT=""')
             ):
-                return disk.device_name
+                return name
         node.log.debug(f"no blank data disk in {data_disks}.")
     # without a blank data disk, use a partition with free space as before.
     return f"{node.find_partition_with_freespace(size_in_gb)}/fiodata"
