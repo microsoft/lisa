@@ -960,8 +960,21 @@ class TlbStress(Tool):
         return duration
 
     def _get_proc_interrupts(self) -> Dict[str, int]:
-        """Get current interrupt counts from /proc/interrupts."""
-        output = self.node.tools[Cat].read("/proc/interrupts", force_run=True)
+        """Get current IPI counts from /proc/interrupts."""
+        # Filter on the node. On large VMs /proc/interrupts has a row per
+        # device queue and a column per CPU (megabytes of output), which can
+        # take longer than the command timeout to stream back over SSH.
+        result = self.node.execute(
+            "grep -iE 'resched|call_function|function_call|function call' "
+            "/proc/interrupts",
+            shell=True,
+        )
+        if result.exit_code not in (0, 1):
+            raise LisaException(
+                f"Failed to read /proc/interrupts (exit {result.exit_code}): "
+                f"{result.stdout}"
+            )
+        output = result.stdout
         interrupts = {}
         for line in output.splitlines():
             description = line.lower()
