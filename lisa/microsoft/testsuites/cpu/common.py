@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Dict, List
 
 from lisa import BadEnvironmentStateException, Logger, Node
-from lisa.tools import Cat, Dmesg, Echo, KernelConfig, Lscpu, Lsvmbus, Uname
+from lisa.features import Disk
+from lisa.tools import Cat, Dmesg, Echo, KernelConfig, Lsblk, Lscpu, Lsvmbus, Uname
 from lisa.util import SkippedException
 
 
@@ -190,3 +191,36 @@ def set_cpu_state(node: Node, cpu: str, online: bool = False) -> bool:
     node.tools[Echo].write_to_file(state, node.get_pure_path(file_path), sudo=True)
     result = node.tools[Cat].read(file_path, force_run=True, sudo=True)
     return result == state
+
+
+def get_fio_filename(node: Node, size_in_gb: int) -> str:
+    # Run the storage workload on the data disk the case requests. On the OS
+    # disk, the workload slows down every command LISA runs on the node, so the
+    # cpu offline and online commands time out.
+    data_disks: List[str] = []
+    if node.features.is_supported(Disk):
+        try:
+            data_disks = node.features[Disk].get_raw_data_disks()
+        except NotImplementedError:
+            node.log.debug("the platform can't list the data disks of the node.")
+    if data_disks:
+        lsblk = node.tools[Lsblk]
+        for name in data_disks:
+            # fio writes the whole device, so use a data disk only when it holds
+            # no partition, volume or filesystem. On a reused node an earlier
+            # case may have formatted and mounted it. lsblk lists the disk and
+            # every device on it, so a blank disk is a single line without a
+            # filesystem or mount point.
+            result = lsblk.run(
+                f"{name} -P -o NAME,FSTYPE,MOUNTPOINT", sudo=True, force_run=True
+            )
+            lines = result.stdout.splitlines()
+            if (
+                result.exit_code == 0
+                and len(lines) == 1
+                and lines[0].endswith('FSTYPE="" MOUNTPOINT=""')
+            ):
+                return name
+        node.log.debug(f"no blank data disk in {data_disks}.")
+    # without a blank data disk, use a partition with free space as before.
+    return f"{node.find_partition_with_freespace(size_in_gb)}/fiodata"
