@@ -190,10 +190,12 @@ def set_cpu_state(log: Logger, node: Node, cpu: str, online: bool = False) -> bo
     log.debug(f"writing CPU{cpu} state {state!r} to {file_path}")
     node.tools[Echo].write_to_file(state, node.get_pure_path(file_path), sudo=True)
     result = node.tools[Cat].read(file_path, force_run=True, sudo=True)
-    matched = result == state
+    actual_state = result.strip()
+    matched = actual_state == state
     log.debug(
         f"CPU{cpu} state readback: expected={state!r} "
         f"(type={type(state).__name__}), actual={result!r} "
-        f"(type={type(result).__name__}), matched={matched}"
+        f"(type={type(result).__name__}), normalized={actual_state!r}, "
+        f"matched={matched}"
     )
     return matched
