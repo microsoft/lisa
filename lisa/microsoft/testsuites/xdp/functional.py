@@ -562,6 +562,9 @@ class XdpFunctional(TestSuite):
                 assert_that(probe.is_timeout, diagnostic).is_false()
                 probe.assert_exit_code(1, diagnostic)
                 assert_that(
+                    re.search(r"\b0 received\b", probe.stdout), diagnostic
+                ).is_not_none()
+                assert_that(
                     loader_running and post_probe_state == (1, program_id),
                     f"Native XDP program {program_id} was not live on {vf} "
                     f"after the probe: {post_probe_state}\n{diagnostic}",
