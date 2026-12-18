@@ -88,8 +88,10 @@ class CPUSuite(TestSuite):
         description="""
             This test will check cpu hotplug with storage workload.
             The cpu hotplug steps are same as `verify_cpu_hot_plug` test case.
-            fio runs on the data disk the case requests, so the workload doesn't
-            slow down the commands LISA runs from the OS disk.
+            fio runs on a blank data disk the case requests, so the workload
+            doesn't slow down the commands LISA runs from the OS disk. When no
+            data disk is blank, e.g. on a reused node, it uses a partition with
+            free space as before.
             """,
         priority=4,
         requirement=simple_requirement(
