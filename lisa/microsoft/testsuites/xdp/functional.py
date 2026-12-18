@@ -527,7 +527,10 @@ class XdpFunctional(TestSuite):
         run(f"mkdir {trace_path}")
         try:
             run(f"echo 0 > {trace_path}/tracing_on")
-            process = xdpdump.start_async(nic_name=vf, timeout=30)
+            process = xdpdump.start_async(
+                nic_name=vf,
+                timeout=0,  # Keep XDP attached until bounded SIGINT cleanup.
+            )
             try:
                 check_till_timeout(
                     lambda: not process.is_running()
@@ -557,7 +560,7 @@ class XdpFunctional(TestSuite):
                     f"{probe.stdout}\n{probe.stderr}\nFiltered trace:\n{output}"
                 )
                 assert_that(probe.is_timeout, diagnostic).is_false()
-                probe.assert_exit_code([0, 1], diagnostic)
+                probe.assert_exit_code(1, diagnostic)
                 assert_that(
                     loader_running and post_probe_state == (1, program_id),
                     f"Native XDP program {program_id} was not live on {vf} "
@@ -565,13 +568,20 @@ class XdpFunctional(TestSuite):
                 ).is_true()
                 assert_that(output, diagnostic).contains("xdp_exception:")
             finally:
-                loader_result = xdpdump.wait_result(
-                    nic_name=vf, process=process, timeout=38
-                )
+                try:
+                    receiver.tools[Kill].by_name(
+                        "xdpdump", signum=SIGINT, ignore_not_exist=True
+                    )
+                finally:
+                    loader_result = xdpdump.wait_result(
+                        nic_name=vf,
+                        process=process,
+                        timeout=self.XDP_PROCESS_STOP_TIMEOUT,
+                    )
         finally:
             run(f"rmdir {trace_path}")
         assert_that(loader_result.is_timeout, "XdpDump cleanup timed out").is_false()
-        loader_result.assert_exit_code(124, include_output=True)
+        loader_result.assert_exit_code(0, include_output=True)
         self._verify_xdpdump_result(loader_result.stdout)
         assert_that(
             self._abort_xdp_state(ip, vf), f"XDP is still attached to {vf}"
