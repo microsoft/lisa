@@ -12,6 +12,8 @@ from lisa.util import SkippedException
 CPU_STATE_CHANGE_TIMEOUT = 180
 CPU_STATE_POLL_TIMEOUT = 5
 CPU_STATE_POLL_INTERVAL = 1
+VMBUS_ASSIGNMENT_WRITE_TIMEOUT = 60
+VMBUS_ASSIGNMENT_READ_TIMEOUT = 10
 
 
 class CPUState:
@@ -51,7 +53,14 @@ def set_interrupts_assigned_cpu(
                     )
                 ] = current_target_cpu
         # set all vmbus channel interrupts go into cpu target_cpu.
-        assign_interrupts(file_path_list, node, target_cpu)
+        assignment_errors = assign_interrupts(log, file_path_list, node, target_cpu)
+        if assignment_errors:
+            rollback_errors = restore_interrupts_assignment(log, file_path_list, node)
+            raise BadEnvironmentStateException(
+                f"Failed to assign VMBus channel interrupts to CPU {target_cpu}. "
+                f"Readback errors: {assignment_errors}. "
+                f"Rollback errors: {rollback_errors or 'none'}."
+            )
     else:
         # if current distro doesn't support this feature, the backup dict will be empty,
         # there is nothing we can restore later, the case will rely on actual cpu usage
@@ -133,11 +142,11 @@ def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) ->
 def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
     check_runnable(node)
     file_path_list: Dict[str, str] = {}
-    restore_state = False
+    restore_attempted = False
     try:
         for iteration in range(1, run_times + 1):
             log.debug(f"start the {iteration} time(s) testing.")
-            restore_state = False
+            restore_attempted = False
             # set vmbus channels target cpu into 0 if kernel supports this feature.
             file_path_list = set_interrupts_assigned_cpu(log, node)
             # when kernel doesn't support above feature, we have to rely on current vm's
@@ -152,11 +161,14 @@ def verify_cpu_hot_plug(log: Logger, node: Node, run_times: int = 1) -> None:
             set_idle_cpu_offline_online(log, node, idle_cpu)
             # when kernel doesn't support set vmbus channels target cpu feature, the
             # dict which stores original status is empty, nothing need to be restored.
-            restore_interrupts_assignment(file_path_list, node)
-            restore_state = True
+            restore_attempted = True
+            restore_interrupts_assignment(
+                log, file_path_list, node, raise_on_error=True
+            )
     finally:
-        if not restore_state:
-            restore_interrupts_assignment(file_path_list, node)
+        if not restore_attempted:
+            restore_attempted = True
+            restore_interrupts_assignment(log, file_path_list, node)
 
 
 def get_cpu_state_file(cpu_id: str) -> str:
@@ -168,23 +180,115 @@ def get_interrupts_assigned_cpu(device_id: str, channel_id: str) -> str:
 
 
 def assign_interrupts(
+    log: Logger,
     path_cpu: Dict[str, str],
     node: Node,
     target_cpu: str = "0",
-) -> None:
-    for path, _ in path_cpu.items():
-        node.tools[Echo].write_to_file(target_cpu, node.get_pure_path(path), sudo=True)
+) -> List[str]:
+    target_cpu_by_path = {path: target_cpu for path in path_cpu}
+    return _set_and_verify_interrupt_assignments(
+        log, target_cpu_by_path, node, "assign"
+    )
 
 
 def restore_interrupts_assignment(
+    log: Logger,
     path_cpu: Dict[str, str],
     node: Node,
-) -> None:
-    if path_cpu:
-        for path, target_cpu in path_cpu.items():
-            node.tools[Echo].write_to_file(
-                target_cpu, node.get_pure_path(path), sudo=True
-            )
+    raise_on_error: bool = False,
+) -> List[str]:
+    readback_errors = _set_and_verify_interrupt_assignments(
+        log, path_cpu, node, "restore"
+    )
+    if readback_errors and raise_on_error:
+        raise BadEnvironmentStateException(
+            f"Failed to restore VMBus channel CPU assignments: " f"{readback_errors}."
+        )
+    return readback_errors
+
+
+def _set_and_verify_interrupt_assignments(
+    log: Logger,
+    path_cpu: Dict[str, str],
+    node: Node,
+    operation: str,
+) -> List[str]:
+    write_errors: Dict[str, bool] = {}
+    for path, target_cpu in path_cpu.items():
+        if not _write_interrupt_assignment(log, node, path, target_cpu, operation):
+            write_errors[path] = True
+
+    readback_errors: List[str] = []
+    for path, expected_cpu in path_cpu.items():
+        error = _verify_interrupt_assignment(
+            log, node, path, expected_cpu, path in write_errors
+        )
+        if error:
+            readback_errors.append(error)
+
+    return readback_errors
+
+
+def _write_interrupt_assignment(
+    log: Logger, node: Node, path: str, target_cpu: str, operation: str
+) -> bool:
+    cpu_path = node.get_pure_path(path)
+    write_process = node.tools[Echo].run_async(
+        parameters=f'"{target_cpu}" > "{cpu_path}"',
+        force_run=True,
+        shell=True,
+        sudo=True,
+    )
+    write_result = write_process.wait_result(
+        timeout=VMBUS_ASSIGNMENT_WRITE_TIMEOUT,
+        raise_on_timeout=False,
+    )
+    if write_result.is_timeout or write_result.exit_code != 0:
+        log.warning(
+            f"Failed to {operation} VMBus channel CPU assignment at {path} "
+            f"to {target_cpu}: exit_code={write_result.exit_code}, "
+            f"timed_out={write_result.is_timeout}, "
+            f"stdout={write_result.stdout!r}, stderr={write_result.stderr!r}"
+        )
+        return False
+    return True
+
+
+def _verify_interrupt_assignment(
+    log: Logger,
+    node: Node,
+    path: str,
+    expected_cpu: str,
+    write_failed: bool,
+) -> Optional[str]:
+    read_result = node.tools[Cat].run(
+        path,
+        force_run=True,
+        sudo=True,
+        shell=True,
+        timeout=VMBUS_ASSIGNMENT_READ_TIMEOUT,
+    )
+    if read_result.is_timeout or read_result.exit_code != 0:
+        error = (
+            f"path={path}, expected={expected_cpu!r}, "
+            f"read_exit_code={read_result.exit_code}, "
+            f"read_timed_out={read_result.is_timeout}, "
+            f"stdout={read_result.stdout!r}, stderr={read_result.stderr!r}"
+        )
+        log.error(f"Could not verify VMBus channel CPU assignment: {error}")
+        return error
+
+    actual_cpu = read_result.stdout.strip()
+    if actual_cpu != expected_cpu:
+        error = f"path={path}, expected={expected_cpu!r}, actual={actual_cpu!r}"
+        log.error(f"VMBus channel CPU assignment mismatch: {error}")
+        return error
+    if write_failed:
+        log.warning(
+            f"VMBus channel CPU assignment write reported an error, but "
+            f"readback matches expected CPU {expected_cpu} at {path}"
+        )
+    return None
 
 
 def set_cpu_state(log: Logger, node: Node, cpu: str, online: bool = False) -> bool:
