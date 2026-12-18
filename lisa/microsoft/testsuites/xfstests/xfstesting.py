@@ -5,11 +5,25 @@ Xfstesting test suite: validates filesystems with the xfstests benchmark on
 data disks, NVMe disks, and Azure Files (SMB/CIFS and NFSv4.1).
 
 The Azure Files tests (verify_azure_file_share, verify_azure_file_share_nfsv4)
-run in parallel across `_default_worker_count` workers, each with its own
+run in parallel across `xfstests_workers` workers (default 4), each with its own
 xfstests copy and test/scratch share pair. Data-disk and NVMe tests remain
 sequential via _execute_xfstests() and are unaffected by the worker count.
 Tests are distributed round-robin (by count, not runtime), so slow cases can
 imbalance workers; runtime-aware distribution is future work.
+
+`smb_excluded_tests`: unset/null keeps the built-in SMB exclude list; "" (or
+whitespace) excludes nothing; any other value replaces the default list.
+Declare it in the runbook with `is_case_visible: true` and `value: null`: an
+empty or missing `value` means every run that doesn't override it excludes
+nothing. Exclude nothing for one run with `-v smb_excluded_tests:` (needs that
+declaration) or an empty `CV_LISA_smb_excluded_tests` environment variable.
+
+Runbook overrides are resolved per case in before_case() and stored on the
+suite instance (one per case), so concurrent cases (runbook concurrency > 1)
+never share them. User-provided `file_share_urls` are real Azure shares that
+each case wipes and mounts: every concurrently running case needs its own share
+list (e.g. a distinct value per combinator iteration), otherwise they corrupt
+each other's results.
 """
 
 import string
@@ -45,16 +59,26 @@ from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.testsuite import TestResult
 from lisa.tools import (
     AzNfs,
+    Chmod,
     Echo,
     FileSystem,
+    Find,
     KernelConfig,
     Mkfs,
     Mount,
     NFSClient,
     Parted,
+    Rm,
     Ssh,
+    Whoami,
 )
-from lisa.util import BadEnvironmentStateException, constants, generate_random_chars
+from lisa.util import (
+    BadEnvironmentStateException,
+    LisaException,
+    check_till_timeout,
+    constants,
+    generate_random_chars,
+)
 
 # =============================================================================
 # Global Configuration Variables
@@ -258,6 +282,12 @@ _default_smb_testcases: str = (
 _scratch_folder = "/mnt/scratch"
 _test_folder = "/mnt/test"
 
+# Defaults below are read-only; per-case overrides live on the suite instance
+# (see Xfstesting.before_case).
+
+# Azure File Share configuration
+_default_storage_account_name: str = ""
+
 # Parallel workers for the Azure Files tests only (data-disk/NVMe are sequential).
 # 3 workers ~24 min, 4 workers ~18-20 min. Each worker adds an xfstests copy,
 # a test+scratch share pair, and two mount points.
@@ -281,6 +311,8 @@ class AzureFileShareContext:
         xfstests_mount_opts: options for local.config (NFS includes -o prefix)
         nfs_server: NFS server host (NFS only, e.g. account.file.core.windows.net)
         test_failed: whether the test failed (affects cleanup)
+        user_provided_file_share_urls: True when shares come from user-provided
+            URLs
     """
 
     runner: XfstestsParallelRunner
@@ -292,6 +324,7 @@ class AzureFileShareContext:
     xfstests_mount_opts: str = ""  # Used by NFS, same as mount_opts for SMB
     nfs_server: str = ""  # NFS only
     test_failed: bool = False
+    user_provided_file_share_urls: bool = False  # True when using provided URLs
 
 
 def _prepare_data_disk(
@@ -454,10 +487,64 @@ class Xfstesting(TestSuite):
         + " generic/680"
     )
 
+    # Per-case settings; before_case() overrides them on the instance. Class
+    # values are read-only fallbacks (e.g. for after_case if before_case fails).
+    _smb_mount: str = _default_smb_mount
+    _smb_excluded_tests: str = _default_smb_excluded_tests
+    _smb_testcases: str = _default_smb_testcases
+    _storage_account_name: str = _default_storage_account_name
+    # User-provided test/scratch share URL pairs; when set, reused instead of
+    # provisioning new shares.
+    _file_share_urls: Tuple[str, ...] = ()
+    _worker_count: int = _default_worker_count
+    _xfstests_repo: str = ""
+    _xfstests_branch: str = ""
+
     def before_case(self, log: Logger, **kwargs: Any) -> None:
         node = kwargs["node"]
         if isinstance(node.os, Oracle) and (node.os.information.version <= "9.0.0"):
             self.excluded_tests = self.excluded_tests + " btrfs/299"
+        # check for user provided SMB mount options, excluded and included test cases
+        # for azure file share
+        variables: Dict[str, Any] = kwargs["variables"]
+        # check for overrides. pass variables with property case_visible: True
+        # in runbook
+        self._smb_mount = variables.get("smb_mount_opts") or _default_smb_mount
+        # Unlike the other overrides, an explicit "" is meaningful here: it
+        # disables exclusions. Only unset/None falls back to the default list.
+        smb_excluded_tests = variables.get("smb_excluded_tests")
+        if smb_excluded_tests is None:
+            smb_excluded_tests = _default_smb_excluded_tests
+        elif not str(smb_excluded_tests).strip():
+            log.info("smb_excluded_tests is empty: SMB test exclusions disabled")
+        self._smb_excluded_tests = str(smb_excluded_tests)
+        self._smb_testcases = variables.get("smb_testcases") or _default_smb_testcases
+
+        addition_mount_opts = variables.get("addition_mount_opts", "")
+        if addition_mount_opts:
+            self._smb_mount = f"{self._smb_mount},{addition_mount_opts}"
+
+        # check if the file endpoints are already provided
+        self._storage_account_name = variables.get(
+            "storage_account_name", _default_storage_account_name
+        )
+
+        # checking if user has specified a custom xfstests repo
+        self._xfstests_repo = variables.get("xfstests_repo", "")
+        self._xfstests_branch = variables.get("xfstests_branch", "")
+
+        # allowing the user to set number of worker threads
+        worker_count = variables.get("xfstests_workers")
+        if worker_count is not None and str(worker_count).strip():
+            self._worker_count = int(worker_count)
+
+        # User-provided share URLs (test/scratch pairs per worker). When set,
+        # the worker count is derived from them, overriding xfstests_workers.
+        # Concurrent cases must not share the same URLs (see module docstring).
+        file_share_urls = variables.get("file_share_urls", "")
+        if file_share_urls:
+            self._file_share_urls = tuple(file_share_urls.split())
+            self._worker_count = len(self._file_share_urls) // 2
 
     @TestCaseMetadata(
         description="""
@@ -935,7 +1022,15 @@ class Xfstesting(TestSuite):
         # Step 2: Remove worker xfstests directory copies
         runner.cleanup_workers()
 
-        # Step 3: Delete Azure file shares (respects keep_environment setting)
+        # Step 3: Delete Azure file shares (respects keep_environment setting).
+        # User-provided shares are never deleted (LISA doesn't own them).
+        if ctx.user_provided_file_share_urls:
+            log.info(
+                f"Skipping Azure {ctx.protocol.upper()} file share deletion "
+                "(user-provided shares)"
+            )
+            return
+
         should_cleanup = True
         if environment.platform:
             keep_environment = environment.platform.runbook.keep_environment
@@ -988,10 +1083,21 @@ class Xfstesting(TestSuite):
                 None,
             )
 
-        # NFS export path format: /storageaccount/sharename
-        account = azure_file_share.storage_account_name
-        test_export = f"/{account}/{test_share_name}"
-        scratch_export = f"/{account}/{scratch_share_name}"
+        if ctx.user_provided_file_share_urls:
+            # User-provided device is already in server:/export form.
+            test_dev = ctx.fs_url_dict[test_share_name]
+            scratch_dev = ctx.fs_url_dict[scratch_share_name]
+            server, _, test_export = test_dev.partition(":")
+            _, _, scratch_export = scratch_dev.partition(":")
+        else:
+            # NFS export path format: /storageaccount/sharename
+            account = azure_file_share.storage_account_name
+            test_export = f"/{account}/{test_share_name}"
+            scratch_export = f"/{account}/{scratch_share_name}"
+            server = ctx.nfs_server
+            test_dev = f"{server}:{test_export}"
+            scratch_dev = f"{server}:{scratch_export}"
+
         log.debug(
             f"Worker {worker_id}: Mounting NFS shares "
             f"(test={test_share_name}, scratch={scratch_share_name})"
@@ -1048,62 +1154,85 @@ class Xfstesting(TestSuite):
         is_nfs = protocol == FileShareProtocol.NFS
         proto_label = "nfs" if is_nfs else "cifs"
 
-        # Initialize context and create share mappings using helper
+        # Initialize context; populate from user-provided URLs or by
+        # provisioning fresh Azure shares.
         ctx = AzureFileShareContext(runner=runner, protocol=proto_label)
-        (
-            share_names,
-            all_share_names,
-            names_dict,
-            per_share_quota,
-        ) = self._create_worker_shares(runner, random_str)
-        ctx.share_names = share_names
-        ctx.all_share_names = all_share_names
 
-        share_desc = "NFS shares" if is_nfs else "file shares"
-        log.info(f"Creating {len(ctx.all_share_names)} Azure {share_desc} for workers")
+        if self._file_share_urls:
+            self._setup_provided_shares(log, node, ctx, runner, is_nfs)
+        else:
+            (
+                share_names,
+                all_share_names,
+                names_dict,
+                per_share_quota,
+            ) = self._create_worker_shares(runner, random_str)
+            ctx.share_names = share_names
+            ctx.all_share_names = all_share_names
 
-        # NFS requires:
-        # - allow_shared_key_access=False (NFS uses network-based auth)
-        # - enable_https_traffic_only=False (NFS doesn't use HTTPS)
-        # - skip_mount=True (NFS mounting is done separately with NFSClient)
-        deploy_kwargs: Dict[str, Any] = {
-            "node": node,
-            "environment": environment,
-            "names": names_dict,
-            "azure_file_share": azure_file_share,
-            "file_share_quota_in_gb": per_share_quota,
-            "provisioned_bandwidth_mibps": 110,
-            "provisioned_iops": 3110,
-        }
-        if is_nfs:
-            deploy_kwargs.update(
-                protocol=FileShareProtocol.NFS,
-                allow_shared_key_access=False,
-                enable_private_endpoint=True,
-                enable_https_traffic_only=False,
-                skip_mount=True,
+            share_desc = "NFS shares" if is_nfs else "file shares"
+            log.info(
+                f"Creating {len(ctx.all_share_names)} Azure {share_desc} for workers"
             )
-        ctx.fs_url_dict = _deploy_azure_file_share(**deploy_kwargs)
 
-        # Configure protocol-specific mount options
-        if is_nfs:
-            ctx.nfs_server = (
+            # NFS requires:
+            # - allow_shared_key_access=False (NFS uses network-based auth)
+            # - enable_https_traffic_only=False (NFS doesn't use HTTPS)
+            # - skip_mount=True (NFS mounting is done separately with NFSClient)
+            deploy_kwargs: Dict[str, Any] = {
+                "node": node,
+                "environment": environment,
+                "names": names_dict,
+                "azure_file_share": azure_file_share,
+                "file_share_quota_in_gb": per_share_quota,
+                "provisioned_bandwidth_mibps": 110,
+                "provisioned_iops": 3110,
+            }
+            if is_nfs:
+                deploy_kwargs.update(
+                    protocol=FileShareProtocol.NFS,
+                    allow_shared_key_access=False,
+                    enable_private_endpoint=True,
+                    enable_https_traffic_only=False,
+                    skip_mount=True,
+                )
+            ctx.fs_url_dict = _deploy_azure_file_share(**deploy_kwargs)
+
+            # Private endpoint DNS can lag its creation
+            # Wait until the VM resolves the share host so worker mounts don't fail.
+            share_host = (
                 f"{azure_file_share.storage_account_name}.file.core.windows.net"
             )
-            ctx.mount_opts = _default_nfs_mount_opts
-            ctx.xfstests_mount_opts = _default_nfs_mount
-        else:
-            ctx.mount_opts = (
-                f"-o {_default_smb_mount},"
-                f"credentials={azure_file_share.credential_file}"
+            log.info(f"Waiting for private DNS resolution of {share_host}")
+            check_till_timeout(
+                lambda: node.execute(
+                    f"getent hosts {share_host}", shell=True, sudo=True
+                ).exit_code
+                == 0,
+                timeout_message=f"private DNS resolution for {share_host}",
+                timeout=300,  # PE DNS propagation can take a few minutes
+                interval=10,
             )
-            ctx.xfstests_mount_opts = ctx.mount_opts  # Same for SMB
+
+            # Configure protocol-specific mount options
+            if is_nfs:
+                ctx.nfs_server = (
+                    f"{azure_file_share.storage_account_name}.file.core.windows.net"
+                )
+                ctx.mount_opts = _default_nfs_mount_opts
+                ctx.xfstests_mount_opts = _default_nfs_mount
+            else:
+                ctx.mount_opts = (
+                    f"-o {self._smb_mount},"
+                    f"credentials={azure_file_share.credential_file}"
+                )
+                ctx.xfstests_mount_opts = ctx.mount_opts  # Same for SMB
 
         # Create worker mount points on the VM
         self._create_worker_mount_points(node, runner)
 
         excluded_tests = (
-            _default_nfs_excluded_tests if is_nfs else _default_smb_excluded_tests
+            _default_nfs_excluded_tests if is_nfs else self._smb_excluded_tests
         )
 
         # Configure each worker's local.config with worker-specific paths
@@ -1144,7 +1273,136 @@ class Xfstesting(TestSuite):
                 xfstests_path=worker_path,
             )
 
+        # User-provided shares persist across runs; wipe stale contents so this
+        # run starts clean even if a prior run crashed before cleanup.
+        if self._file_share_urls:
+            self._wipe_user_supplied_shares(log, node, ctx)
+
         return ctx
+
+    def _setup_provided_shares(
+        self,
+        log: Logger,
+        node: RemoteNode,
+        ctx: AzureFileShareContext,
+        runner: XfstestsParallelRunner,
+        is_nfs: bool,
+    ) -> None:
+        """
+        Populate the context from user-provided share URLs instead of
+        provisioning new Azure shares. URLs are given as test/scratch pairs per
+        worker: SMB as //host/share, NFS as host:/account/share. All shares
+        must live in the same storage account.
+        """
+        account_name = ""
+        for worker_id, pair_start in enumerate(
+            range(0, len(self._file_share_urls), 2), start=1
+        ):
+            for share_url, key in (
+                (self._file_share_urls[pair_start], f"test_{worker_id}"),
+                (self._file_share_urls[pair_start + 1], f"scratch_{worker_id}"),
+            ):
+                if is_nfs:
+                    # host:/account/share -> server, export, share name, account
+                    server, _, export = share_url.partition(":")
+                    share_name = export.rstrip("/").rsplit("/", 1)[-1]
+                    share_account = server.split(".")[0]
+                    ctx.nfs_server = server
+                else:
+                    # //host/share -> share name, account
+                    parts = share_url.lstrip("/").split("/")
+                    share_name = parts[-1]
+                    share_account = parts[0].split(".")[0]
+                if account_name and share_account != account_name:
+                    raise LisaException(
+                        f"Provided share '{share_url}' is in storage account "
+                        f"'{share_account}', but expected '{account_name}'. All "
+                        "shares must be in the same storage account."
+                    )
+                account_name = share_account
+                ctx.share_names[key] = share_name
+                ctx.all_share_names.append(share_name)
+                ctx.fs_url_dict[share_name] = share_url
+
+        if is_nfs:
+            ctx.mount_opts = _default_nfs_mount_opts
+            ctx.xfstests_mount_opts = _default_nfs_mount
+        elif "sec=krb5" in self._smb_mount:
+            # Kerberos mounts authenticate without a credentials file.
+            ctx.mount_opts = f"-o {self._smb_mount}"
+            ctx.xfstests_mount_opts = ctx.mount_opts
+        else:
+            # User SCPs the credentials file into the VM home directory.
+            username = node.tools[Whoami].get_username()
+            cred_file = f"/home/{username}/smbcredentials/{account_name}.cred"
+            if not node.shell.exists(node.get_pure_path(cred_file)):
+                raise LisaException(
+                    f"SMB credentials file '{cred_file}' not found. Upload the "
+                    f"credentials file for storage account '{account_name}' to "
+                    "the VM home directory before running with file_share_urls."
+                )
+            node.tools[Chmod].chmod(cred_file, "0600", sudo=True)
+            ctx.mount_opts = f"-o {self._smb_mount},credentials={cred_file}"
+            ctx.xfstests_mount_opts = ctx.mount_opts
+
+        ctx.user_provided_file_share_urls = True
+        log.info(
+            f"Using {len(ctx.all_share_names)} user-provided "
+            f"{ctx.protocol.upper()} shares from storage account '{account_name}'"
+        )
+
+    def _wipe_user_supplied_shares(
+        self,
+        log: Logger,
+        node: RemoteNode,
+        ctx: AzureFileShareContext,
+    ) -> None:
+        """
+        Wipe the contents of user-provided shares before a run so leftover
+        state from a prior run (including one that crashed before cleanup)
+        cannot pollute results. The shares themselves are preserved.
+        """
+        # Same helper as the worker mounts, so the wipe honours aznfs TLS.
+        nfs_helper = (
+            self._get_nfs_mount_helper(node, log) if ctx.protocol == "nfs" else None
+        )
+        for share_name in ctx.all_share_names:
+            device = ctx.fs_url_dict[share_name]
+            wipe_mount = f"/mnt/xfs_wipe_{share_name}"
+            log.info(f"Wiping user-provided share {share_name} for clean state")
+
+            # A mount failure here means a bad URL/credentials; fail clearly.
+            if nfs_helper:
+                server, _, export = device.partition(":")
+                nfs_helper.setup(server, export, wipe_mount, options=ctx.mount_opts)
+            else:
+                # SMB mount_opts carry a leading "-o"; Mount.mount adds its own.
+                node.tools[Mount].mount(
+                    device,
+                    wipe_mount,
+                    fs_type=FileSystem.cifs,
+                    options=ctx.mount_opts.removeprefix("-o "),
+                )
+
+            try:
+                wipe_result = node.tools[Find].delete_files(
+                    node.get_pure_path(wipe_mount),
+                    min_depth=1,
+                    sudo=True,
+                    expected_exit_code=None,
+                )
+                if wipe_result.exit_code != 0:
+                    log.info(
+                        f"Could not fully wipe share {share_name}; proceeding "
+                        f"with possibly stale contents: {wipe_result.stdout} "
+                        f"{wipe_result.stderr}"
+                    )
+            finally:
+                if nfs_helper:
+                    nfs_helper.stop(wipe_mount)
+                else:
+                    node.tools[Mount].umount("", wipe_mount, erase=False)
+                    node.tools[Rm].remove_directory(wipe_mount, sudo=True)
 
     def _run_azure_file_share_xfstests(
         self,
@@ -1155,7 +1413,7 @@ class Xfstesting(TestSuite):
     ) -> None:
         is_nfs = protocol == FileShareProtocol.NFS
         proto_label = "nfs" if is_nfs else "cifs"
-        testcases = _default_nfs_testcases if is_nfs else _default_smb_testcases
+        testcases = _default_nfs_testcases if is_nfs else self._smb_testcases
 
         environment = result.environment
         assert environment, "fail to get environment from testresult"
@@ -1172,10 +1430,20 @@ class Xfstesting(TestSuite):
         azure_file_share = node.features[AzureFileShare]
         random_str = generate_random_chars(string.ascii_lowercase + string.digits, 10)
 
+        if self._storage_account_name:
+            azure_file_share.set_storage_account_name(self._storage_account_name)
+
+        # Provided shares come in test/scratch pairs; an odd count is an
+        # invalid config that would mispair shares, so fail.
+        if self._file_share_urls and len(self._file_share_urls) % 2 != 0:
+            raise LisaException(
+                "file_share_urls must list a test and scratch share per worker "
+                f"(even count); got {len(self._file_share_urls)} URLs."
+            )
         runner = XfstestsParallelRunner(
             xfstests=xfstests,
             log=log,
-            worker_count=_default_worker_count,
+            worker_count=self._worker_count,
         )
         log.info(
             f"Using {runner.worker_count} parallel workers for {proto_label} xfstests"
@@ -1332,7 +1600,7 @@ class Xfstesting(TestSuite):
                 node.tools[Mount].umount("", mount_point, erase=False)
 
             # Best-effort cleanup of per-worker mounts (parallel Azure Files only).
-            for worker_id in range(1, _default_worker_count + 1):
+            for worker_id in range(1, self._worker_count + 1):
                 for base_mount in [_test_folder, _scratch_folder]:
                     worker_mount = f"{base_mount}_worker_{worker_id}"
                     try:
@@ -1342,7 +1610,7 @@ class Xfstesting(TestSuite):
 
             # Best-effort removal of per-worker xfstests copies.
             xfstests: Xfstests = node.tools[Xfstests]
-            for worker_id in range(1, _default_worker_count + 1):
+            for worker_id in range(1, self._worker_count + 1):
                 try:
                     xfstests.cleanup_worker_copy(
                         worker_id, base_dir=DEFAULT_WORKER_BASE_DIR
@@ -1446,7 +1714,9 @@ class Xfstesting(TestSuite):
 
     def _install_xfstests(self, node: Node) -> Xfstests:
         try:
-            xfstests: Xfstests = node.tools[Xfstests]
+            xfstests: Xfstests = node.tools.get(
+                Xfstests, repo=self._xfstests_repo, branch=self._xfstests_branch
+            )
             return xfstests
         except UnsupportedDistroException as e:
             raise SkippedException(e)
