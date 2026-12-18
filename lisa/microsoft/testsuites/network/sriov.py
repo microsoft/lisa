@@ -163,21 +163,7 @@ class Sriov(TestSuite):
         re.M,
     )
 
-    def before_case(self, log: Logger, **kwargs: Any) -> None:
-        environment: Environment = kwargs.pop("environment")
-        result = cast(TestResult, kwargs["result"])
-        if result.runtime_data.name == "verify_network_servicing_validation":
-            # Validate every VM before changing any firewall or AN setting.
-            for node in environment.nodes.list():
-                nic_count = len(
-                    node.features[NetworkInterface].get_all_primary_nics_ip_info()
-                )
-                if nic_count != 1:
-                    raise SkippedException(
-                        "Network servicing requires exactly one Azure NIC per VM; "
-                        f"{node.name} has {nic_count}. Use a single-NIC environment "
-                        "to avoid changing unrelated NIC settings."
-                    )
+    def _initialize_sriov(self, environment: Environment) -> None:
         for node in environment.nodes.list():
             node.tools[Firewall].stop()
             node.features[NetworkInterface].switch_sriov(
@@ -198,7 +184,8 @@ class Sriov(TestSuite):
             network_interface=features.Sriov(),
         ),
     )
-    def verify_services_state(self, node: Node) -> None:
+    def verify_services_state(self, node: Node, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         try:
             check_till_timeout(
                 lambda: node.tools[Systemctl].state() == "running",
@@ -234,6 +221,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_basic(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         initialize_nic_info(environment)
         sriov_basic_test(environment)
 
@@ -259,6 +247,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_single_vf_connection(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
         sriov_vf_connection_test(environment, vm_nics)
@@ -290,6 +279,7 @@ class Sriov(TestSuite):
     def verify_sriov_single_vf_connection_max_cpu(
         self, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
         sriov_vf_connection_test(environment, vm_nics)
@@ -321,6 +311,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_max_vf_connection(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
         sriov_vf_connection_test(environment, vm_nics)
@@ -353,6 +344,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_max_vf_connection_max_cpu(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
         sriov_vf_connection_test(environment, vm_nics)
@@ -376,6 +368,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_disable_enable(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         skip_if_pci_only_nics(environment)
 
         sriov_disable_enable(environment)
@@ -422,6 +415,18 @@ class Sriov(TestSuite):
     def verify_network_servicing_validation(
         self, environment: Environment, log: Logger, log_path: Path
     ) -> None:
+        # Validate every VM before changing any firewall or AN setting.
+        for node in environment.nodes.list():
+            nic_count = len(
+                node.features[NetworkInterface].get_all_primary_nics_ip_info()
+            )
+            if nic_count != 1:
+                raise SkippedException(
+                    "Network servicing requires exactly one Azure NIC per VM; "
+                    f"{node.name} has {nic_count}. Use a single-NIC environment "
+                    "to avoid changing unrelated NIC settings."
+                )
+        self._initialize_sriov(environment)
         receiver = cast(RemoteNode, environment.nodes[0])
         sender = cast(RemoteNode, environment.nodes[1])
         nodes = [receiver, sender]
@@ -1056,6 +1061,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_disable_enable_pci(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         skip_if_pci_only_nics(environment)
 
         disable_enable_devices(environment)
@@ -1083,11 +1089,204 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_disable_enable_on_guest(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         skip_if_pci_only_nics(environment)
 
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
         sriov_vf_connection_test(environment, vm_nics, turn_off_lower=True)
+
+    @TestCaseMetadata(
+        description=(
+            "Verify VF ethtool private flags.\n\n"
+            "Steps:\n"
+            "1. Discover UP VFs; private flags and MTU.\n"
+            "2. Test same-value writes and toggles with fresh readback.\n"
+            "3. Restore each tested flag in finally; verify all flags, MTU and UP.\n"
+            "4. Continue after rejected writes or unchanged target readback.\n"
+            "5. Report completed and uncompleted toggle-and-restore cycles.\n"
+            "6. Fail unrelated changes or unverifiable restoration; skip if none "
+            "complete.\n\n"
+            "Leave mlx5_core rx_striding_rq unchanged when initially OFF, "
+            "because enabling it can make restoration fail due to LRO/HW-GRO "
+            "dependencies.\n\n"
+            "This test is generated by the lisa_test_writer prompt."
+        ),
+        priority=2,
+        timeout=600,
+        maturity="preview",
+        requirement=simple_requirement(
+            network_interface=features.Sriov(),
+            unsupported_os=[BSD, Windows],
+        ),
+        tags=["ai-generated"],
+    )
+    def verify_vf_ethtool_private_flags(self, node: Node, log: Logger) -> None:
+        deadline = monotonic() + 600
+        # Six private-flag commands, six state probes, and 30s of headroom,
+        # including the worst-case restoration and verification path.
+        cycle_budget = 6 * 30 + 6 * 10 + 30
+        vf_nics = self._get_vf_nics(node, log, "private flags")
+        ethtool = node.tools[Ethtool]
+        ip = node.tools[Ip]
+        toggled_flags: List[str] = []
+        not_toggled_flags: List[str] = []
+        unattempted: List[str] = []
+        for interface_index, interface in enumerate(vf_nics):
+            if deadline - monotonic() < cycle_budget:
+                unattempted.extend(
+                    f"{remaining}: flags not discovered (time budget)"
+                    for remaining in vf_nics[interface_index:]
+                )
+                break
+            if not ip.is_device_up(interface, timeout=10):
+                log.debug(f"Skipping non-UP VF {interface}")
+                continue
+            driver = ethtool.get_device_driver(interface).strip()
+            try:
+                original_flags = ethtool.get_device_private_flags(interface)
+            except UnsupportedOperationException as error:
+                log.debug(f"Skipping {interface}: {error}")
+                continue
+            if not original_flags:
+                log.debug(f"{interface}, driver={driver}, advertises no private flags")
+                continue
+            original_mtu = int(ip.get_detail(interface, "mtu", timeout=10))
+            if original_mtu <= 0:
+                raise LisaException(
+                    f"Couldn't read a valid MTU for {interface}: {original_mtu}"
+                )
+            log.info(
+                f"Testing {interface}, driver={driver}, UP=True, MTU={original_mtu}, "
+                f"private flags={original_flags}"
+            )
+            node.mark_dirty()
+            for flag, original_value in original_flags.items():
+                outcome = (
+                    f"{interface} {flag} "
+                    f"(original={'on' if original_value else 'off'}, "
+                    f"requested={'off' if original_value else 'on'})"
+                )
+                if (
+                    driver == "mlx5_core"
+                    and flag == "rx_striding_rq"
+                    and not original_value
+                ):
+                    reason = (
+                        f"{outcome}: enabling mlx5_core rx_striding_rq can prevent "
+                        "restoring OFF due to LRO/HW-GRO dependencies"
+                    )
+                    log.info(f"Leaving private flag unchanged: {reason}")
+                    unattempted.append(reason)
+                    continue
+                if deadline - monotonic() < cycle_budget:
+                    unattempted.append(f"{outcome}: time budget")
+                    continue
+                if self._verify_vf_private_flag(
+                    node, log, interface, flag, original_flags, original_mtu
+                ):
+                    toggled_flags.append(outcome)
+                else:
+                    not_toggled_flags.append(outcome)
+        log.info(
+            f"Toggled and restored ({len(toggled_flags)}): "
+            f"{'; '.join(toggled_flags) or 'none'}"
+        )
+        log.info(
+            f"Did not complete a toggle-and-restore cycle ({len(not_toggled_flags)}): "
+            f"{'; '.join(not_toggled_flags) or 'none'}"
+        )
+        log.info(
+            f"Unattempted flags or VFs ({len(unattempted)}): "
+            f"{'; '.join(unattempted) or 'none'}"
+        )
+        if not toggled_flags:
+            raise SkippedException(
+                "No UP VF completed a verified private-flag toggle-and-restore cycle. "
+                "No flags were advertised, all attempts were rejected or unchanged, "
+                "or safety checks or the time budget prevented further attempts."
+            )
+
+    def _verify_vf_private_flag(
+        self,
+        node: Node,
+        log: Logger,
+        interface: str,
+        flag: str,
+        original_flags: Dict[str, bool],
+        original_mtu: int,
+    ) -> bool:
+        ethtool = node.tools[Ethtool]
+        ip = node.tools[Ip]
+        original_value = original_flags[flag]
+        restore_required = False
+        try:
+            for value in (original_value, not original_value):
+                log.info(
+                    f"Setting {interface} {flag}={'on' if value else 'off'}, "
+                    f"original={'on' if original_value else 'off'}"
+                )
+                write_succeeded = True
+                restore_required = True
+                try:
+                    ethtool.set_device_private_flag(interface, flag, value)
+                except (AssertionError, UnsupportedOperationException) as error:
+                    log.info(
+                        f"Write did not succeed on {interface} {flag}={value}: {error}"
+                    )
+                    write_succeeded = False
+                current_flags = ethtool.get_device_private_flags(interface)
+                restore_required = current_flags.get(flag) != original_value
+                expected_flags = dict(original_flags)
+                expected_flags[flag] = current_flags.get(flag, original_value)
+                assert_that(current_flags).described_as(
+                    f"Unrelated private flags must remain unchanged on {interface}"
+                ).is_equal_to(expected_flags)
+                assert_that(
+                    int(ip.get_detail(interface, "mtu", timeout=10))
+                ).described_as(f"MTU must remain unchanged on {interface}").is_equal_to(
+                    original_mtu
+                )
+                assert_that(ip.is_device_up(interface, timeout=10)).described_as(
+                    f"{interface} must remain UP after setting private flag {flag}"
+                ).is_true()
+                if write_succeeded and value == original_value:
+                    assert_that(current_flags[flag]).described_as(
+                        f"Same-value write must preserve {interface} {flag}"
+                    ).is_equal_to(original_value)
+                if not write_succeeded or current_flags[flag] != value:
+                    log.info(
+                        f"Did not complete {interface} {flag}: requested={value}, "
+                        f"readback={current_flags[flag]}, "
+                        f"write_succeeded={write_succeeded}"
+                    )
+                    return False
+            return True
+        finally:
+            test_failed = sys.exc_info()[0] is not None
+            try:
+                if restore_required:
+                    ethtool.set_device_private_flag(interface, flag, original_value)
+                assert_that(ethtool.get_device_private_flags(interface)).described_as(
+                    f"Original private flags must be restored on {interface}"
+                ).is_equal_to(original_flags)
+                assert_that(
+                    int(ip.get_detail(interface, "mtu", timeout=10))
+                ).described_as(f"MTU must remain unchanged on {interface}").is_equal_to(
+                    original_mtu
+                )
+                assert_that(ip.is_device_up(interface, timeout=10)).described_as(
+                    f"{interface} is not UP after restoring private flag {flag}"
+                ).is_true()
+                log.info(f"Verified {interface} {flag} restored and settings unchanged")
+            except Exception as error:
+                log.error(
+                    f"Restoration failed after testing {interface} {flag}: {error}. "
+                    f"Expected flags={original_flags}, UP=True, MTU={original_mtu}. "
+                    "Restore the VF configuration before reusing this node."
+                )
+                if not test_failed:
+                    raise
 
     @TestCaseMetadata(
         description="""
@@ -1117,8 +1316,9 @@ class Sriov(TestSuite):
         tags=["ai-generated"],
     )
     def verify_sriov_ethtool_ring_buffer_settings(
-        self, node: Node, log: Logger
+        self, node: Node, log: Logger, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         ethtool = node.tools[Ethtool]
         vf_nics = self._get_vf_nics(node, log, "ring buffer settings")
 
@@ -1327,7 +1527,10 @@ class Sriov(TestSuite):
         ),
         tags=["ai-generated"],
     )
-    def verify_sriov_ethtool_rss_hash_key(self, node: Node, log: Logger) -> None:
+    def verify_sriov_ethtool_rss_hash_key(
+        self, node: Node, log: Logger, environment: Environment
+    ) -> None:
+        self._initialize_sriov(environment)
         ethtool = node.tools[Ethtool]
         ip = node.tools[Ip]
 
@@ -1438,8 +1641,9 @@ class Sriov(TestSuite):
         tags=["ai-generated"],
     )
     def verify_sriov_ethtool_rss_indirection_table(
-        self, node: Node, log: Logger
+        self, node: Node, log: Logger, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         ethtool = node.tools[Ethtool]
         ip = node.tools[Ip]
 
@@ -1600,6 +1804,7 @@ class Sriov(TestSuite):
     def verify_vf_ethtool_adaptive_moderation(
         self, environment: Environment, log: Logger
     ) -> None:
+        self._initialize_sriov(environment)
         node, peer = environment.nodes[0], environment.nodes[1]
         vfs = self._get_vf_nics(node, log, "adaptive moderation")
         self._get_vf_nics(peer, log, "adaptive moderation peer")
@@ -1864,7 +2069,10 @@ class Sriov(TestSuite):
         ),
         tags=["ai-generated"],
     )
-    def verify_sriov_ethtool_coalesce_settings(self, node: Node, log: Logger) -> None:
+    def verify_sriov_ethtool_coalesce_settings(
+        self, node: Node, log: Logger, environment: Environment
+    ) -> None:
+        self._initialize_sriov(environment)
         ethtool = node.tools[Ethtool]
         ip = node.tools[Ip]
         vf_nics = self._get_vf_nics(node, log, "receive CQE coalescing settings")
@@ -2055,6 +2263,7 @@ class Sriov(TestSuite):
     def verify_sriov_ethtool_channels(
         self, environment: Environment, log: Logger
     ) -> None:
+        self._initialize_sriov(environment)
         node = cast(RemoteNode, environment.nodes[0])
         ethtool = node.tools[Ethtool]
 
@@ -2193,6 +2402,7 @@ class Sriov(TestSuite):
     def verify_sriov_ethtool_statistics(
         self, environment: Environment, log: Logger
     ) -> None:
+        self._initialize_sriov(environment)
         node = cast(RemoteNode, environment.nodes[0])
         ethtool = node.tools[Ethtool]
 
@@ -2423,7 +2633,10 @@ class Sriov(TestSuite):
         ),
         tags=["ai-generated"],
     )
-    def verify_sriov_debugfs_diagnostics(self, node: Node, log: Logger) -> None:
+    def verify_sriov_debugfs_diagnostics(
+        self, node: Node, log: Logger, environment: Environment
+    ) -> None:
+        self._initialize_sriov(environment)
         mount = node.tools[Mount]
         if not mount.check_mount_point_exist(self.DEBUGFS_PATH):
             log.info("mounting debugfs for SR-IOV diagnostics")
@@ -2606,7 +2819,10 @@ class Sriov(TestSuite):
         ),
         tags=["ai-generated"],
     )
-    def verify_sriov_netshaper_bandwidth_clamp(self, node: Node, log: Logger) -> None:
+    def verify_sriov_netshaper_bandwidth_clamp(
+        self, node: Node, log: Logger, environment: Environment
+    ) -> None:
+        self._initialize_sriov(environment)
         scope = "netdev"
         shaper_id = 1
         metric = "bps"
@@ -2753,6 +2969,7 @@ class Sriov(TestSuite):
     def verify_sriov_add_max_nics(
         self, log_path: Path, log: Logger, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         remove_extra_nics(environment)
         try:
             node = cast(RemoteNode, environment.nodes[0])
@@ -2799,6 +3016,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_provision_with_max_nics(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         initialize_nic_info(environment)
         sriov_basic_test(environment)
 
@@ -2824,6 +3042,7 @@ class Sriov(TestSuite):
     def verify_sriov_provision_with_max_nics_reboot(
         self, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         initialize_nic_info(environment)
         sriov_basic_test(environment)
         for node in environment.nodes.list():
@@ -2853,6 +3072,7 @@ class Sriov(TestSuite):
     def verify_sriov_provision_with_max_nics_reboot_from_platform(
         self, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         initialize_nic_info(environment)
         sriov_basic_test(environment)
         for node in environment.nodes.list():
@@ -2883,6 +3103,7 @@ class Sriov(TestSuite):
     def verify_sriov_provision_with_max_nics_stop_start_from_platform(
         self, environment: Environment
     ) -> None:
+        self._initialize_sriov(environment)
         initialize_nic_info(environment)
         sriov_basic_test(environment)
         for node in environment.nodes.list():
@@ -2913,6 +3134,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_reload_modules(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         vm_nics = initialize_nic_info(environment)
         sriov_basic_test(environment)
 
@@ -2966,6 +3188,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_ethtool_offload_setting(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         client_iperf3_log = "iperfResults.log"
         server_node = cast(RemoteNode, environment.nodes[0])
         client_node = cast(RemoteNode, environment.nodes[1])
@@ -3125,6 +3348,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_irqbalance(self, environment: Environment, log: Logger) -> None:
+        self._initialize_sriov(environment)
         err_msg: str = ""
 
         server_node = cast(RemoteNode, environment.nodes[0])
@@ -3238,6 +3462,7 @@ class Sriov(TestSuite):
         ),
     )
     def verify_sriov_interrupts_change(self, environment: Environment) -> None:
+        self._initialize_sriov(environment)
         server_node = cast(RemoteNode, environment.nodes[0])
         client_node = cast(RemoteNode, environment.nodes[1])
         client_lscpu = client_node.tools[Lscpu]
