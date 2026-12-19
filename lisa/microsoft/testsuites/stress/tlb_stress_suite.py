@@ -15,7 +15,7 @@ from lisa import (
 )
 from lisa.features import SerialConsole
 from lisa.tools import Lscpu, StressNg
-from lisa.util import SkippedException, UnsupportedDistroException
+from lisa.util import LisaException, SkippedException, UnsupportedDistroException
 
 from .tlb_stress import TlbStress
 
@@ -147,6 +147,20 @@ class TlbStressTestSuite(TestSuite):
             raise SkippedException(e)
 
         try:
+            # Limit the kernel health scan to messages logged by this test, so
+            # boot-time traces are not reported as stress failures.
+            start_time = (
+                nodes[0]
+                .execute(
+                    "date +%s",
+                    expected_exit_code=0,
+                    expected_exit_code_failure_message="Failed to get node time.",
+                )
+                .stdout.strip()
+            )
+            if not start_time.isdigit():
+                raise LisaException(f"Unexpected node time output: '{start_time}'")
+
             stress_ng.run(
                 "--matrix 1 --matrix-size 128 --timeout 30 --metrics-brief",
                 force_run=True,
@@ -212,7 +226,10 @@ class TlbStressTestSuite(TestSuite):
             )
 
             analysis_result = tlb_tool.analyze_performance_degradation(
-                baseline_metrics, stress_metrics, test_result=result
+                baseline_metrics,
+                stress_metrics,
+                test_result=result,
+                start_time=start_time,
             )
 
             # Report comprehensive results

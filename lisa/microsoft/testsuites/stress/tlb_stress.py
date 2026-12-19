@@ -1025,50 +1025,54 @@ class TlbStress(Tool):
         Returns:
             List of critical kernel issues found
         """
-        issues = []
         try:
             if start_time:
                 # Use journalctl with time window to eliminate historical noise
-                scan_cmd = (
-                    f"journalctl -k --since '@{start_time}' | "
-                    "grep -E -i 'oom|rcu|softlockup|watchdog|hung|stall|panic|"
-                    "bug:|oops|call trace' || true"
+                result = self.node.execute(
+                    f"journalctl -k --no-pager --since '@{start_time}'",
+                    shell=True,
+                    sudo=True,
+                    timeout=30,
                 )
-            else:
-                # Fallback to LISA's built-in dmesg tool
-                dmesg = self.node.tools[Dmesg]
-                kernel_errors = dmesg.check_kernel_errors(
-                    force_run=True, throw_error=False
-                )
-
-                if kernel_errors:
-                    error_lines = kernel_errors.strip().split("\n")
-                    self._log.debug(f"Found {len(error_lines)} kernel errors in dmesg")
-                    return [
-                        f"Kernel error: {line.strip()}"
-                        for line in error_lines
-                        if line.strip()
+                if result.exit_code == 0:
+                    pattern = re.compile(
+                        r"oom|rcu|softlockup|watchdog|hung|stall|panic|"
+                        r"bug:|oops|call trace",
+                        re.IGNORECASE,
+                    )
+                    error_lines = [
+                        line.strip()
+                        for line in result.stdout.splitlines()
+                        if line.strip() and pattern.search(line)
                     ]
-                return []
-
-            # Execute time-windowed scan
-            result = self.node.execute(scan_cmd, timeout=30)
-
-            if result.stdout.strip():
-                error_lines = result.stdout.strip().split("\n")
+                    self._log.debug(
+                        f"Found {len(error_lines)} kernel issues since start time"
+                    )
+                    return [f"Critical kernel error: {line}" for line in error_lines]
                 self._log.debug(
-                    f"Found {len(error_lines)} kernel issues since start time"
+                    "journalctl time-windowed scan failed with exit code "
+                    f"{result.exit_code}: {result.stderr or result.stdout}. "
+                    "Falling back to dmesg."
                 )
 
-                # Add all found issues (grep already filtered for critical patterns)
-                for error_line in error_lines:
-                    if error_line.strip():
-                        issues.append(f"Critical kernel error: {error_line.strip()}")
+            # Fallback to LISA's built-in dmesg tool
+            dmesg = self.node.tools[Dmesg]
+            kernel_errors = dmesg.check_kernel_errors(force_run=True, throw_error=False)
+
+            if kernel_errors:
+                error_lines = kernel_errors.strip().split("\n")
+                self._log.debug(f"Found {len(error_lines)} kernel errors in dmesg")
+                return [
+                    f"Kernel error: {line.strip()}"
+                    for line in error_lines
+                    if line.strip()
+                ]
+            return []
 
         except Exception as e:
             self._log.debug(f"Failed to check kernel health: {e}")
 
-        return issues
+        return []
 
     def _capture_current_metrics(
         self, log: Optional[str] = None
