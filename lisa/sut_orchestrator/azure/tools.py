@@ -12,7 +12,7 @@ from lisa.base_tools import Cat, Wget
 from lisa.executable import Tool
 from lisa.operating_system import BSD, CBLMariner, CoreOs, Debian
 from lisa.sut_orchestrator.azure.common import download_blob, list_blobs
-from lisa.tools import Gcc, Git, Ln, PowerShell, Sed, Service, Uname
+from lisa.tools import Gcc, Git, Ln, Pip, PowerShell, Sed, Service, Uname
 from lisa.tools.ls import Ls
 from lisa.util import LisaException, constants, find_patterns_in_lines, get_matched_str
 
@@ -103,6 +103,7 @@ class Waagent(Tool):
         for package in list(["python-setuptools", "python3-setuptools"]):
             if self.node.os.is_package_in_repo(package):  # type: ignore
                 self.node.os.install_packages(package)  # type: ignore
+        self._ensure_pip(python_cmd)
 
         # Downgrading setuptools is required because:
         # 1. Old WALinuxAgent versions have compatibility issues with pip's build
@@ -161,6 +162,21 @@ class Waagent(Tool):
             service.restart_service("walinuxagent")
         else:
             service.restart_service("waagent")
+
+    def _ensure_pip(self, python_cmd: str) -> None:
+        # Some images, such as Azure Linux 4, don't ship pip by default, but the
+        # source upgrade relies on "python -m pip".
+        if self.node.execute(f"{python_cmd} -m pip --version", sudo=True).exit_code:
+            self._log.debug(f"pip is not available for {python_cmd}, installing it")
+            _ = self.node.tools[Pip]
+            self.node.execute(
+                f"{python_cmd} -m pip --version",
+                sudo=True,
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    f"pip is still unavailable for {python_cmd} after installing it"
+                ),
+            )
 
     def _get_configuration(self, force_run: bool = False) -> Dict[str, str]:
         waagent_conf_file = self._get_waagent_conf_path()
