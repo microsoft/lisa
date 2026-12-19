@@ -65,10 +65,13 @@ class Ip(Tool):
         inet6 fe80::215:5dff:fd33:ff17/64 scope link
         valid_lft forever preferred_lft forever
     """
+    # The link line may be followed by any number of indented lines, such as a
+    # wrapped infiniband broadcast address or several "altname" lines, before
+    # the first IPv4 address.
     __ip_addr_show_regex = re.compile(
         (
             r"\d+: (?P<name>\w+): \<.+\> .+\n\s+link\/(?:ether|infiniband|loopback)"
-            r" (?P<mac>[0-9a-z:]+)( .+\n(?:(?:.+\n\s+|.*)altname \w+))?"
+            r" (?P<mac>[0-9a-z:]+)(?: .*\n(?:[ \t]+(?!inet )\S.*\n)*)?"
             r"(.*(?:\s+inet (?P<ip_addr>[\d.]+)\/(?P<subnet_mask>\d+).*\n))?"
         )
     )
