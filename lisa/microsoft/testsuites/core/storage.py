@@ -398,11 +398,13 @@ class Storage(TestSuite):
                 f"One of root={os_partition_info.name} or "
                 f"root=UUID={os_partition_info.uuid} or "
                 f"root=PARTUUID={os_partition_info.part_uuid} or "
+                f"root=LABEL={os_partition_info.label} or "
                 f"snapd_recovery_mode={os_partition_info.label} "
                 "should be present in dmesg/journalctl output"
             )
 
-        # verify that "<uuid> /" or "<name> /"or "<part_uuid> /" present in /etc/fstab
+        # verify that "<uuid> /" or "<name> /" or "<part_uuid> /" or "<label> /"
+        # present in /etc/fstab
         fstab = node.tools[Cat].run("/etc/fstab", sudo=True).stdout
         if (
             not get_matched_str(
@@ -419,11 +421,21 @@ class Storage(TestSuite):
                 fstab,
                 re.compile(rf".*PARTUUID={os_partition_info.part_uuid}\s+/"),
             )
+            and not (
+                os_partition_info.label
+                and get_matched_str(
+                    fstab,
+                    re.compile(
+                        rf".*LABEL={re.escape(os_partition_info.label)}\s+/\s",
+                    ),
+                )
+            )
         ):
             raise LisaException(
                 f"One of '{os_partition_info.name} /' or "
-                "'UUID={os_partition_info.uuid} /' or "
-                "'PARTUUID={os_partition_info.part_uuid} /' should be present in fstab"
+                f"'UUID={os_partition_info.uuid} /' or "
+                f"'PARTUUID={os_partition_info.part_uuid} /' or "
+                f"'LABEL={os_partition_info.label} /' should be present in fstab"
             )
 
     @TestCaseMetadata(
@@ -1259,6 +1271,18 @@ class Storage(TestSuite):
                 re.compile(
                     rf".*BOOT_IMAGE=.*root=PARTUUID={os_partition_info.part_uuid}"
                 ),
+            )
+            and not (
+                # Some images, such as SLES, identify the root by filesystem label.
+                os_partition_info.label
+                and get_matched_str(
+                    log,
+                    re.compile(
+                        r".*BOOT_IMAGE=.*root=LABEL="
+                        rf"{re.escape(os_partition_info.label)}(?:\s|$)",
+                        re.M,
+                    ),
+                )
             )
         ):
             return False
