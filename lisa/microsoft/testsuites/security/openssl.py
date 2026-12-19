@@ -2,7 +2,8 @@
 # Licensed under the MIT license.
 
 import json
-from typing import cast
+import re
+from typing import Dict, cast
 
 from assertpy import assert_that
 
@@ -16,7 +17,7 @@ from lisa import (
 )
 from lisa.operating_system import CBLMariner, Posix
 from lisa.tools import OpenSSL
-from lisa.util import SkippedException
+from lisa.util import LisaException, SkippedException
 
 
 @TestSuiteMetadata(
@@ -79,12 +80,27 @@ class OpenSSLTestSuite(TestSuite):
             expected_exit_code_failure_message=("Go clean up failed."),
             shell=True,
         )
+        # Microsoft Go 1.27 selects systemcrypto automatically and rejects
+        # GOEXPERIMENT=systemcrypto, so only set it for older toolchains.
+        go_version = node.execute(
+            "go env GOVERSION",
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Failed to get Go version.",
+        ).stdout.strip()
+        version_match = re.match(r"go(?P<major>\d+)\.(?P<minor>\d+)", go_version)
+        if not version_match:
+            raise LisaException(f"Unable to parse Go version: '{go_version}'")
+        go_major_minor = (
+            int(version_match.group("major")),
+            int(version_match.group("minor")),
+        )
+        go_envs: Dict[str, str] = {}
+        if go_major_minor < (1, 27):
+            go_envs["GOEXPERIMENT"] = "systemcrypto"
         node.execute(
             "go test -short ./crypto/...",
             cwd=node.get_pure_path("/usr/lib/golang/src"),
-            update_envs={
-                "GOEXPERIMENT": "systemcrypto",
-            },
+            update_envs=go_envs,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 "Setting up Go system crypto environment failed."
