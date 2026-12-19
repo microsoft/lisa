@@ -197,14 +197,67 @@ def restore_interrupts_assignment(
     node: Node,
     raise_on_error: bool = False,
 ) -> List[str]:
+    cpu_paths: Dict[str, List[str]] = {}
+    for path, target_cpu in path_cpu.items():
+        cpu_paths.setdefault(target_cpu, []).append(path)
+
+    offline_cpus: List[str] = []
+    for target_cpu, paths in cpu_paths.items():
+        if not _ensure_cpu_online(log, node, target_cpu):
+            offline_cpus.append(target_cpu)
+            log.error(
+                f"Cannot restore VMBus channel assignments to CPU{target_cpu}; "
+                f"it could not be brought online. Paths: {paths}"
+            )
+
+    restorable_assignments = {
+        path: target_cpu
+        for path, target_cpu in path_cpu.items()
+        if target_cpu not in offline_cpus
+    }
     readback_errors = _set_and_verify_interrupt_assignments(
-        log, path_cpu, node, "restore"
+        log, restorable_assignments, node, "restore"
     )
+    for target_cpu in offline_cpus:
+        readback_errors.append(
+            f"target CPU{target_cpu} remained offline; "
+            f"skipped paths: {cpu_paths[target_cpu]}"
+        )
     if readback_errors and raise_on_error:
         raise BadEnvironmentStateException(
             f"Failed to restore VMBus channel CPU assignments: " f"{readback_errors}."
         )
     return readback_errors
+
+
+def _ensure_cpu_online(log: Logger, node: Node, cpu: str) -> bool:
+    file_path = get_cpu_state_file(cpu)
+    result = node.tools[Cat].run(
+        file_path,
+        force_run=True,
+        sudo=True,
+        shell=True,
+        timeout=CPU_STATE_POLL_TIMEOUT,
+    )
+    if result.is_timeout or result.exit_code != 0:
+        log.error(
+            f"Could not read CPU{cpu} state before restoring VMBus assignments: "
+            f"exit_code={result.exit_code}, timed_out={result.is_timeout}, "
+            f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+        )
+        return False
+
+    actual_state = result.stdout.strip()
+    if actual_state == CPUState.ONLINE:
+        return True
+    if actual_state != CPUState.OFFLINE:
+        log.error(
+            f"Unexpected CPU{cpu} state before restoring VMBus assignments: "
+            f"{actual_state!r}"
+        )
+        return False
+
+    return set_cpu_state(log, node, cpu, online=True)
 
 
 def _set_and_verify_interrupt_assignments(
