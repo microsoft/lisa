@@ -316,9 +316,9 @@ class StressSynthetic(TestSuite):
         5. Repeat step 3 and 4 for 10 times.
         """,
         priority=2,
-        # Each of the 10 restart cycles can take several minutes on large VMs
-        # (e.g. GB200-class SKUs), so the default 3600s timeout is insufficient.
-        timeout=7200,
+        # Each of the 10 restart cycles can take close to 10 minutes on very large
+        # VMs with many NICs, so allow up to 3 hours for all cycles to complete.
+        timeout=10800,
         requirement=simple_requirement(
             network_interface=schema.NetworkInterfaceOptionSettings(
                 nic_count=IntRange(min=2, choose_max_value=True),
