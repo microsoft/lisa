@@ -114,7 +114,11 @@ class Fdisk(Tool):
         return matched[0]
 
     def _get_partition_pattern(self, disk_name: str) -> Pattern[str]:
-        return re.compile(rf"({disk_name}p[0-9]|{disk_name}[0-9])+")
+        # Match whole device names only, so /dev/nvme1n2 does not match sibling
+        # namespaces like /dev/nvme1n23. Disk names ending in a digit use a "p"
+        # separator before the partition number, e.g. /dev/nvme0n1p1.
+        separator = "p" if disk_name[-1:].isdigit() else ""
+        return re.compile(rf"(?<!\S){re.escape(disk_name)}{separator}[0-9]+(?!\S)")
 
 
 class BSDFdisk(Fdisk):
