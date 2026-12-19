@@ -232,12 +232,15 @@ def restore_interrupts_assignment(
 
 def _ensure_cpu_online(log: Logger, node: Node, cpu: str) -> bool:
     file_path = get_cpu_state_file(cpu)
-    result = node.tools[Cat].run(
-        file_path,
-        force_run=True,
-        sudo=True,
-        shell=True,
-        timeout=CPU_STATE_POLL_TIMEOUT,
+    result = (
+        node.tools[Cat]
+        .run_async(
+            parameters=file_path,
+            force_run=True,
+            sudo=True,
+            shell=True,
+        )
+        .wait_result(timeout=CPU_STATE_POLL_TIMEOUT, raise_on_timeout=False)
     )
     if result.is_timeout or result.exit_code != 0:
         log.error(
@@ -314,12 +317,15 @@ def _verify_interrupt_assignment(
     expected_cpu: str,
     write_failed: bool,
 ) -> Optional[str]:
-    read_result = node.tools[Cat].run(
-        path,
-        force_run=True,
-        sudo=True,
-        shell=True,
-        timeout=VMBUS_ASSIGNMENT_READ_TIMEOUT,
+    read_result = (
+        node.tools[Cat]
+        .run_async(
+            parameters=path,
+            force_run=True,
+            sudo=True,
+            shell=True,
+        )
+        .wait_result(timeout=VMBUS_ASSIGNMENT_READ_TIMEOUT, raise_on_timeout=False)
     )
     if read_result.is_timeout or read_result.exit_code != 0:
         error = (
@@ -362,53 +368,7 @@ def set_cpu_state(log: Logger, node: Node, cpu: str, online: bool = False) -> bo
     )
 
     deadline = time.monotonic() + CPU_STATE_CHANGE_TIMEOUT
-    actual_state: Optional[str] = None
-    write_succeeded = False
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        read_timeout = min(CPU_STATE_POLL_TIMEOUT, max(1, int(remaining)))
-        read_result = node.tools[Cat].run(
-            str(cpu_state_path),
-            force_run=True,
-            sudo=True,
-            shell=True,
-            timeout=read_timeout,
-        )
-        if read_result.is_timeout:
-            log.debug(f"timed out reading CPU{cpu} state during transition")
-        elif read_result.exit_code != 0:
-            log.debug(
-                f"failed to read CPU{cpu} state: exit_code={read_result.exit_code}, "
-                f"stdout={read_result.stdout!r}, stderr={read_result.stderr!r}"
-            )
-        else:
-            actual_state = read_result.stdout.strip()
-            if actual_state != state:
-                log.debug(
-                    f"CPU{cpu} state transition pending: "
-                    f"expected={state!r}, actual={actual_state!r}"
-                )
-
-        if not write_succeeded and not write_process.is_running():
-            write_result = write_process.wait_result(timeout=1, raise_on_timeout=False)
-            if write_result.is_timeout or write_result.exit_code != 0:
-                log.error(
-                    f"CPU{cpu} state write failed: "
-                    f"exit_code={write_result.exit_code}, "
-                    f"timed_out={write_result.is_timeout}, "
-                    f"stdout={write_result.stdout!r}, "
-                    f"stderr={write_result.stderr!r}"
-                )
-                return False
-            write_succeeded = True
-
-        if write_succeeded and actual_state == state:
-            log.debug(
-                f"CPU{cpu} state transition completed: "
-                f"expected={state!r}, actual={actual_state!r}"
-            )
-            return True
-
+    while write_process.is_running() and time.monotonic() < deadline:
         time.sleep(min(CPU_STATE_POLL_INTERVAL, max(0, deadline - time.monotonic())))
 
     if write_process.is_running():
@@ -418,10 +378,45 @@ def set_cpu_state(log: Logger, node: Node, cpu: str, online: bool = False) -> bo
         )
         write_process.kill()
     write_result = write_process.wait_result(timeout=1, raise_on_timeout=False)
-    log.error(
-        f"CPU{cpu} state transition timed out: "
-        f"expected={state!r}, last_readback={actual_state!r}, "
-        f"write_exit_code={write_result.exit_code}, "
-        f"write_timed_out={write_result.is_timeout}"
+    if write_result.is_timeout:
+        log.error(f"CPU{cpu} state write process did not stop after termination")
+        return False
+
+    if write_result.exit_code != 0:
+        log.warning(
+            f"CPU{cpu} state write returned exit_code={write_result.exit_code}: "
+            f"stdout={write_result.stdout!r}, stderr={write_result.stderr!r}; "
+            "checking the resulting state"
+        )
+
+    read_result = (
+        node.tools[Cat]
+        .run_async(
+            parameters=str(cpu_state_path),
+            force_run=True,
+            sudo=True,
+            shell=True,
+        )
+        .wait_result(timeout=CPU_STATE_POLL_TIMEOUT, raise_on_timeout=False)
     )
-    return False
+    if read_result.is_timeout or read_result.exit_code != 0:
+        log.error(
+            f"Could not verify CPU{cpu} state after write: "
+            f"exit_code={read_result.exit_code}, "
+            f"timed_out={read_result.is_timeout}, "
+            f"stdout={read_result.stdout!r}, stderr={read_result.stderr!r}"
+        )
+        return False
+
+    actual_state = read_result.stdout.strip()
+    matched = actual_state == state
+    log.debug(
+        f"CPU{cpu} state readback: expected={state!r}, actual={actual_state!r}, "
+        f"matched={matched}"
+    )
+    if not matched:
+        log.error(
+            f"CPU{cpu} state transition finished with unexpected state: "
+            f"expected={state!r}, actual={actual_state!r}"
+        )
+    return matched
