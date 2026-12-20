@@ -37,6 +37,7 @@ class KernelConfig(Tool):
         return False
 
     def _grep_config(self, pattern: str) -> bool:
+        self._refresh_config_path()
         # /proc/config.gz is gzip-compressed and must be read with zcat, while
         # the /boot/config-* files are plain text and can be grepped directly.
         if self.config_path.endswith(".gz"):
@@ -60,14 +61,24 @@ class KernelConfig(Tool):
         return self.is_built_as_module(config_name) or self.is_built_in(config_name)
 
     def _check_exists(self) -> bool:
+        self._refresh_config_path()
         return (
             self.node.execute(f"ls -lt {self.config_path}", sudo=True)
         ).exit_code == 0
 
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         self.config_path: str = ""
+        self._kernel_version_raw: str = ""
+
+    def _refresh_config_path(self) -> None:
+        # The node may have rebooted into another kernel since the last lookup
+        # (for example, after an earlier case installed a kernel), so always
+        # use the running kernel instead of a cached uname result.
         uname_tool = self.node.tools[Uname]
-        kernel_ver = uname_tool.get_linux_information().kernel_version_raw
+        kernel_ver = uname_tool.get_linux_information(force_run=True).kernel_version_raw
+        if self.config_path and kernel_ver == self._kernel_version_raw:
+            return
+        self._kernel_version_raw = kernel_ver
         if isinstance(self.node.os, CoreOs):
             boot_config_path = f"/usr/boot/config-{kernel_ver}"
         else:
@@ -99,6 +110,10 @@ class KernelConfigFreeBSD(KernelConfig):
 
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         self.config_path = "/boot/loader.conf"
+
+    def _refresh_config_path(self) -> None:
+        # loader.conf does not depend on the running kernel version.
+        return
 
 
 class KLDStat(Tool):
