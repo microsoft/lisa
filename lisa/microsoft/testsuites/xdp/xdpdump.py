@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from assertpy import assert_that
 from microsoft.testsuites.xdp.xdptools import can_install
@@ -10,8 +10,9 @@ from lisa import LisaException, Node, UnsupportedDistroException
 from lisa.executable import ExecutableResult, Tool
 from lisa.nic import NicInfo
 from lisa.operating_system import CBLMariner, Fedora, Ubuntu
-from lisa.tools import Cat, Ethtool, Git, Make, Ping, Sed
+from lisa.tools import Cat, Ethtool, Git, Kill, Make, Ping, Sed
 from lisa.tools.ethtool import DeviceGroLroSettings
+from lisa.util.constants import SIGINT
 from lisa.util.process import Process
 
 
@@ -33,6 +34,9 @@ class XdpDump(Tool):
     """
 
     _bpf_samples_repo = "https://github.com/LIS/bpf-samples.git"
+    _xdpdump_name = "xdpdump"
+    # long enough for a ping without replies plus reading the counters.
+    _before_unload_timeout = 60
 
     @property
     def command(self) -> str:
@@ -167,6 +171,8 @@ class XdpDump(Tool):
         ping_package_size: Optional[int] = None,
         # the ping command can be triggered from different node
         ping_source_node: Optional[Node] = None,
+        # called after the ping, while the XDP program is still attached.
+        before_unload: Optional[Callable[[], None]] = None,
     ) -> str:
         """
         Test with ICMP ping packets
@@ -184,18 +190,37 @@ class XdpDump(Tool):
         if remote_address:
             ping = ping_source_node.tools[Ping]
 
+        if before_unload:
+            # Some drivers, like MANA, rebuild their queues and reset the XDP
+            # counters when the program is detached. Keep the program attached
+            # until before_unload is done, and stop xdpdump after it.
+            timeout = max(timeout, self._before_unload_timeout)
         xdpdump_process = self.start_async(nic_name=nic_name, timeout=timeout)
 
-        if remote_address:
-            is_success = ping.ping(
-                remote_address,
-                nic_name=nic_name,
-                ignore_error=True,
-                package_size=ping_package_size,
-            )
-            assert_that(is_success).described_as(
-                "ping result is not expected."
-            ).is_equal_to(expected_ping_success)
+        try:
+            if remote_address:
+                is_success = ping.ping(
+                    remote_address,
+                    nic_name=nic_name,
+                    ignore_error=True,
+                    package_size=ping_package_size,
+                )
+                assert_that(is_success).described_as(
+                    "ping result is not expected."
+                ).is_equal_to(expected_ping_success)
+
+            if before_unload:
+                assert_that(xdpdump_process.is_running()).described_as(
+                    "xdpdump exited before the XDP counters were read. "
+                    f"It runs for {timeout} seconds."
+                ).is_true()
+                before_unload()
+        finally:
+            if before_unload and xdpdump_process.is_running():
+                # xdpdump unloads the XDP program on SIGINT.
+                self.node.tools[Kill].by_name(
+                    self._xdpdump_name, SIGINT, ignore_not_exist=True
+                )
 
         result = self.wait_result(nic_name=nic_name, process=xdpdump_process)
 
