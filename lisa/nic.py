@@ -273,9 +273,13 @@ class Nics(InitializableMixin):
         readlink = self._node.tools[Readlink]
         # ex return value:
         # /sys/bus/vmbus/drivers/hv_netvsc
-        found_link = readlink.get_canonical_path(
-            f"/sys/class/net/{nic_name}/device/driver"
-        )
+        try:
+            found_link = readlink.get_canonical_path(
+                f"/sys/class/net/{nic_name}/device/driver"
+            )
+        except LisaException as e:
+            self._raise_if_nic_removed(nic_name, e)
+            raise
         assert_that(found_link).described_as(
             f"sysfs check for NIC device {nic_name} driver returned no output"
         ).is_not_equal_to("")
@@ -581,10 +585,29 @@ class Nics(InitializableMixin):
 
     def _get_nic_uuid(self, nic_name: str) -> str:
         readlink = self._node.tools[Readlink]
-        full_dev_path = readlink.get_target(f"/sys/class/net/{nic_name}/device")
+        try:
+            full_dev_path = readlink.get_target(f"/sys/class/net/{nic_name}/device")
+        except LisaException as e:
+            self._raise_if_nic_removed(nic_name, e)
+            raise
         uuid = os.path.basename(full_dev_path)
         self._node.log.debug(f"{nic_name} UUID: {uuid}")
         return uuid
+
+    def _raise_if_nic_removed(self, nic_name: str, error: Exception) -> None:
+        # NICs can be renamed or removed while the inventory is loaded, e.g. a
+        # VF gets a temporary ethX name before udev renames it. Report that as
+        # an AssertionError, so callers that retry NIC discovery on
+        # AssertionError reload the inventory instead of failing.
+        nic_exists = (
+            self._node.execute(
+                f"test -e /sys/class/net/{nic_name}", sudo=True
+            ).exit_code
+            == 0
+        )
+        assert_that(nic_exists).described_as(
+            f"NIC {nic_name} was removed or renamed during NIC discovery: {error}"
+        ).is_true()
 
     def _get_nic_uuids(self) -> None:
         for nic_name in self.nics.keys():
