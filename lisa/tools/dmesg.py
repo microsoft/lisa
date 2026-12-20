@@ -41,6 +41,11 @@ class Dmesg(Tool):
     __vmbus_version_pattern = re.compile(
         r"\[\s+\d+.\d+\](?:\s*\[\s*T\d+\])?\s+hv_vmbus:.*Vmbus version:(?P<major>\d+).(?P<minor>\d+)"  # noqa: E501
     )
+    # journalctl lines have no dmesg timestamp prefix, e.g.
+    # Sep 20 01:22:03 host kernel: hv_vmbus: Vmbus version:5.3
+    __journal_vmbus_version_pattern = re.compile(
+        r"hv_vmbus:.*Vmbus version:(?P<major>\d+)\.(?P<minor>\d+)"
+    )
 
     @property
     def command(self) -> str:
@@ -117,7 +122,33 @@ class Dmesg(Tool):
                 minor = matched_vmbus_version.group("minor")
                 self._log.info(f"vmbus version is {major}.{minor}")
                 return VersionInfo(int(major), int(minor))
-        raise LisaException("No find matched vmbus version in dmesg")
+
+        # The boot-time message can be overwritten in the kernel ring buffer by
+        # later logging. journald keeps the kernel messages of the current boot,
+        # so look there before giving up.
+        journal_result = self.node.execute(
+            "journalctl -k -b --no-pager | grep -i 'Vmbus version'",
+            shell=True,
+            sudo=True,
+            no_error_log=True,
+        )
+        if journal_result.exit_code == 0:
+            matched = self.__journal_vmbus_version_pattern.search(
+                filter_ansi_escape(journal_result.stdout)
+            )
+            if matched:
+                major = matched.group("major")
+                minor = matched.group("minor")
+                self._log.info(
+                    f"vmbus version is {major}.{minor} (from journal, "
+                    "not found in dmesg)"
+                )
+                return VersionInfo(int(major), int(minor))
+        raise LisaException(
+            "No find matched vmbus version in dmesg or in the kernel journal of "
+            f"the current boot. journalctl exit code: {journal_result.exit_code}, "
+            f"stderr: {journal_result.stderr}"
+        )
 
     def _run(
         self,
