@@ -527,6 +527,7 @@ class Ltp(Tool):
         else:
             cur_ltp_path = self._clone_source(self.LTP_GIT_URL, top_src_dir)
 
+        self._patch_openat2_tests(cur_ltp_path)
         # better to install ltp in /opt/ltp since this path is used by some
         # tests, e.g, block_dev test
         make = self.node.tools[Make]
@@ -542,6 +543,24 @@ class Ltp(Tool):
         # Specify SKIP_IDCHECK=1 since we don't want to modify /etc/{group,passwd}
         # on the remote system's sysroot
         make.make_install(cur_ltp_path, "SKIP_IDCHECK=1", sudo=True)
+
+    def _patch_openat2_tests(self, ltp_path: PurePath) -> None:
+        # glibc 2.43+ provides openat2(), so configure sets HAVE_OPENAT2 and
+        # lapi/openat2.h relies on glibc's struct open_how, which is only
+        # visible with _GNU_SOURCE. LTP fixed this upstream in commit 767b3e5
+        # (included since 20260529); apply the same change to older sources.
+        self.node.execute(
+            "for f in testcases/kernel/syscalls/openat2/openat20[1-3].c; do "
+            '[ -f "$f" ] || continue; '
+            'grep -q "_GNU_SOURCE" "$f" && continue; '
+            "sed -i -e '1i #define _GNU_SOURCE' -e '1i #include <fcntl.h>' "
+            '"$f" || exit 1; '
+            "done",
+            cwd=ltp_path,
+            shell=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="failed to patch LTP openat2 tests",
+        )
 
     def _parse_results(
         self,
