@@ -52,6 +52,18 @@ _spawn_initialization_error_pattern = re.compile(
     r"(Failed to parse line \'b[\'\"](?P<linux_profile_error>.*?)[\'\"]\' as integer)"
 )
 
+# Transient errors when spur connects, e.g.
+# Error creating SSH connection
+# Original error: Error reading SSH protocol banner[WinError 10054] An existing
+# connection was forcibly closed by the remote host
+_transient_ssh_connection_error_pattern = re.compile(
+    r"Error reading SSH protocol banner|forcibly closed by the remote host|"
+    r"Connection reset by peer",
+    re.IGNORECASE,
+)
+_SSH_CONNECTION_ATTEMPTS = 5
+_SSH_CONNECTION_RETRY_DELAY = 5
+
 
 def _minimal_escape_sh(value: str) -> str:
     # Tokens iterated here will either have spaces in them, after
@@ -432,6 +444,7 @@ class SshShell(InitializableMixin):
         self.initialize()
         assert self._inner_shell
         have_tried_minimal_type = False
+        connection_attempt = 0
 
         while True:
             try:
@@ -467,6 +480,17 @@ class SshShell(InitializableMixin):
                     "Close the stale connection and reconnect before retrying the "
                     "command."
                 ) from e
+            except spur.ssh.ConnectionError as e:
+                # spur opens its own SSH connection on first use. Right after a
+                # VM (re)start, sshd may drop that connection before sending its
+                # banner although the port check passed, so retry a few times.
+                connection_attempt += 1
+                if (
+                    not _transient_ssh_connection_error_pattern.search(str(e))
+                    or connection_attempt >= _SSH_CONNECTION_ATTEMPTS
+                ):
+                    raise
+                sleep(_SSH_CONNECTION_RETRY_DELAY)
             except spur.errors.CommandInitializationError as e:
                 # *Second* chance in getting a clue about no POSIX shell
                 # support (still not Windows). Set minimal shell type if
