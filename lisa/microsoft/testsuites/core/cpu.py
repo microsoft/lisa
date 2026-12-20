@@ -14,9 +14,11 @@ from lisa import (
     TestCaseMetadata,
     TestSuite,
     TestSuiteMetadata,
+    schema,
     simple_requirement,
 )
 from lisa.environment import Environment
+from lisa.features import Disk
 from lisa.operating_system import BSD, CpuArchitecture, Windows
 from lisa.sut_orchestrator import AZURE, BAREMETAL
 from lisa.sut_orchestrator.azure.common import AzureNodeSchema
@@ -210,7 +212,9 @@ class CPU(TestSuite):
             2. For Hyper-V reenlightenment interrupt, verify that the interrupt count
             for all vCPU are zero.
             3. For Hypervisor callback interrupt, verify that at least min(#vCPU, 4)
-            vCPU's are processing interrupts.
+            vCPU's are processing interrupts. If the OS disk is on NVMe and
+            accelerated networking is enabled, the data path doesn't use VMBus, so
+            only verify that at least 1 vCPU is processing them.
             4. For Hyper-V Synthetic timer, run a CPU intensive command on each vCPU and
             verify that every vCPU is processing the interrupt.
             """,
@@ -223,6 +227,7 @@ class CPU(TestSuite):
         log.debug(f"{thread_count} CPU threads detected...")
 
         self._create_stimer_interrupts(node, thread_count)
+        min_hyp_cpu_count = self._get_min_hyp_cpu_count(node, log, thread_count)
         interrupt_inspector = node.tools[InterruptInspector]
         interrupts = interrupt_inspector.get_interrupt_data()
         for interrupt in interrupts:
@@ -256,8 +261,8 @@ class CPU(TestSuite):
                         ]
                     ),
                     "Hypervisor callback interrupt should be processed by "
-                    "atleast min(#vCPU, 4) vCPU's",
-                ).is_greater_than_or_equal_to(min(thread_count, 4))
+                    f"atleast {min_hyp_cpu_count} vCPU's",
+                ).is_greater_than_or_equal_to(min_hyp_cpu_count)
             elif interrupt.irq_number == "HVS" or "stimer" in interrupt.metadata:
                 assert_that(
                     all(
@@ -288,6 +293,27 @@ class CPU(TestSuite):
         # Fail test execution if these hyper-v interrupts are not showing up
         if arch != CpuArchitecture.ARM64 and not found_hyperv_interrupt:
             raise LisaException("Hyper-V interrupts are not recorded.")
+
+    def _get_min_hyp_cpu_count(self, node: Node, log: Logger, thread_count: int) -> int:
+        # A NetVSC NIC and a SCSI (StorVSC) OS disk spread VMBus channel
+        # interrupts over the vCPUs. When the OS disk is on NVMe and the NIC
+        # traffic goes over an accelerated networking VF, the data path uses
+        # PCIe MSI instead, and the VMBus channels are mostly idle. Only
+        # require that VMBus callbacks are processed at all in that case.
+        min_count = min(thread_count, 4)
+        if not node.features.is_supported(Disk):
+            return min_count
+        os_disk_controller = node.features[Disk].get_os_disk_controller_type()
+        if (
+            os_disk_controller == schema.DiskControllerType.NVME
+            and node.nics.is_pci_module_enabled()
+        ):
+            log.debug(
+                "OS disk is on NVMe and accelerated networking is enabled, so "
+                "VMBus data path interrupts are not expected on multiple vCPUs."
+            )
+            min_count = 1
+        return min_count
 
     def _create_stimer_interrupts(self, node: Node, cpu_count: int) -> None:
         # Force the Hyper-V synthetic timer interrupt to fire on each CPU by
