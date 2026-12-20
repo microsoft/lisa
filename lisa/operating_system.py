@@ -1010,6 +1010,16 @@ class Debian(Linux):
         )
         return fuser_result.exit_code == 0
 
+    def quiesce_package_manager(self) -> None:
+        """
+        Stop background apt jobs (apt-daily, unattended-upgrades) and wait for
+        running dpkg/apt processes, so that external package managers, such as
+        VM extensions, don't race with them. LISA's own package installation
+        does this already.
+        """
+        self._disable_unattended_upgrades()
+        self.wait_running_package_process()
+
     def _disable_unattended_upgrades(self) -> None:
         # Background apt jobs grab the dpkg frontend lock at boot, making the
         # first package install fail with
