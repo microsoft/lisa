@@ -280,20 +280,21 @@ class LisaRunner(BaseRunner):
             cancelled = True
         environments = getattr(self, "environments", None) or []
         in_use = any(environment.is_in_use for environment in environments)
-        if (cancelled or in_use) and getattr(
+        isolated = getattr(
             getattr(getattr(self, "platform", None), "_azure_runbook", None),
             "isolated_shared_resources",
             False,
-        ):
+        )
+        if (cancelled or in_use) and isolated:
             self.platform.runbook.keep_environment = constants.ENVIRONMENT_KEEP_ALWAYS
         for environment in environments:
-            if environment.is_in_use:
+            if isolated and environment.is_in_use:
                 self._log.warning("Retaining in-use environment and its logs")
                 continue
             self._delete_environment_task(environment, [])
         if hasattr(self, "platform"):
             self.platform.cleanup()
-        if not in_use:
+        if not (isolated and in_use):
             super().close()
 
     def _dispatch_test_result(
@@ -711,13 +712,14 @@ class LisaRunner(BaseRunner):
         **kwargs: Any,
     ) -> None:
         assert environment.is_in_use
-        task_method(environment=environment, test_results=test_results, **kwargs)
-
-        for test_result in test_results:
-            # return assigned but not run cases
-            if test_result.status == TestStatus.ASSIGNED:
-                test_result.set_status(TestStatus.QUEUED, "")
-        environment.is_in_use = False
+        try:
+            task_method(environment=environment, test_results=test_results, **kwargs)
+            for test_result in test_results:
+                # return assigned but not run cases
+                if test_result.status == TestStatus.ASSIGNED:
+                    test_result.set_status(TestStatus.QUEUED, "")
+        finally:
+            environment.is_in_use = False
 
     def _match_failed_environment_with_result(
         self,

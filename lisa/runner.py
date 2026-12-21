@@ -2,9 +2,12 @@
 # Licensed under the MIT license.
 
 import copy
+import signal
 import time
+from contextlib import contextmanager
 from logging import FileHandler
 from pathlib import Path
+from threading import current_thread, main_thread
 from typing import Any, Callable, Dict, Iterator, List, Optional, Type
 
 from lisa import messages, notifier, schema, transformer
@@ -20,6 +23,30 @@ from lisa.util.parallel import Task, TaskManager, cancel, set_global_task_manage
 from lisa.util.perf_timer import Timer, create_timer
 from lisa.util.subclasses import Factory
 from lisa.variable import VariableEntry, get_case_variables, replace_variables
+
+
+@contextmanager
+def _cancel_on_sigint() -> Iterator[None]:
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+
+    def interrupt(signum: int, frame: Any) -> None:
+        cancel()
+        if callable(previous):
+            previous(signum, frame)
+        # A synchronous scheduler cannot observe pending asyncio cancellation.
+        raise KeyboardInterrupt()
+
+    if previous == signal.SIG_IGN:
+        yield
+        return
+    signal.signal(signal.SIGINT, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def parse_testcase_filters(raw_filters: List[Any]) -> List[schema.BaseTestCaseFilter]:
@@ -232,7 +259,10 @@ class RootRunner(Action):
 
     async def start(self) -> None:
         await super().start()
+        with _cancel_on_sigint():
+            self._start_with_cleanup()
 
+    def _start_with_cleanup(self) -> None:
         self._results_collector: Optional[RunnerResult] = None
         failure: Optional[BaseException] = None
         try:

@@ -295,9 +295,7 @@ grubby() {
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("LISA_ASR_KERNEL=", result.stdout)
 
-    def test_scratch_disk_selection_excludes_existing_disks_and_wrong_luns(
-        self,
-    ) -> None:
+    def _scratch_disk_script(self) -> str:
         scenario = object.__new__(_Scenario)
         scenario.source = Mock()
         scenario.source.features = {Disk: Mock()}
@@ -310,37 +308,69 @@ grubby() {
         scenario.mount = "/scratch"
         scenario.run_id = "run"
         scenario._prepare_disk()
-        script = scenario._command.call_args.args[1]
-        selection = script.split('test -n "$path"')[0]
-        for disks, expected in (
-            ("sda 0:0:0:0\nsdb 1:0:0:0\nsdc 2:0:0:0", "/dev/sdc"),
-            ("sda 0:0:0:0\nsdb 1:0:0:0", ""),
-            ("sda 0:0:0:0\nsdc 2:0:0:1", ""),
-            ("sdc 2:0:0:0\nsdd 3:0:0:0", ""),
-        ):
-            with self.subTest(disks=disks):
-                setup = (
-                    f"disks={shlex.quote(disks)}\n"
-                    "lsblk() { printf '%s\\n' \"$disks\"; }\n"
-                    "seq() { echo 1; }\nsleep() { :; }\nset -e\n"
-                )
-                result = subprocess.run(
-                    [
-                        str(_BASH),
-                        "--noprofile",
-                        "--norc",
-                        "-c",
-                        setup
-                        + selection
-                        + 'test -n "$path"\nprintf \'%s\\n\' "$path"\n',
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-                if expected:
-                    self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertEqual(expected, result.stdout.strip())
-                else:
-                    self.assertNotEqual(0, result.returncode)
+        return str(scenario._command.call_args.args[1])
+
+    def _run_scratch_probe(
+        self, link: bool = True, target: str = "/dev/sdd", probe: str = ""
+    ) -> subprocess.CompletedProcess[str]:
+        setup = (
+            f"link={int(link)}\ntarget={shlex.quote(target)}\n"
+            f"mount_probe={shlex.quote(probe)}\n"
+            + r"""
+test() {
+    case "$1" in
+        -L) builtin test "$link" = 1 ;;
+        -b) builtin test -n "$2" ;;
+        *) builtin test "$@" ;;
+    esac
+}
+readlink() { printf '%s\n' "$target"; }
+lsblk() {
+    if [ "$1" = -nr ]; then
+        if [ "$mount_probe" = failed ]; then return 1; fi
+        printf '%s\n' "$mount_probe"
+    else
+        printf 'sda 0:0:0:0\nsdb 1:0:0:0\nsdc 9:0:0:0\n'
+    fi
+}
+seq() { echo 1; }
+sleep() { :; }
+blkid() { return 2; }
+mkfs.ext4() { printf 'FORMAT %s\n' "${@: -1}"; return 93; }
+mkdir() { echo 'UNEXPECTED MUTATION'; return 94; }
+mount() { echo 'UNEXPECTED MUTATION'; return 95; }
+set -eu
+"""
+        )
+        with TemporaryDirectory() as directory:
+            script = self._scratch_disk_script().replace(
+                "/etc/fstab", (Path(directory) / "fstab").as_posix()
+            )
+            result = subprocess.run(
+                [str(_BASH), "--noprofile", "--norc", "-c", setup + script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        self.assertNotIn("UNEXPECTED MUTATION", result.stdout)
+        return result
+
+    def test_scratch_disk_uses_azure_controller_link_not_same_lun_elsewhere(
+        self,
+    ) -> None:
+        result = self._run_scratch_probe()
+        self.assertEqual(93, result.returncode, result.stdout + result.stderr)
+        self.assertIn("FORMAT /dev/sdd", result.stdout)
+        for link, target in ((False, "/dev/sdd"), (True, "/dev/sda"), (True, "")):
+            with self.subTest(link=link, target=target):
+                result = self._run_scratch_probe(link=link, target=target)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("FORMAT", result.stdout)
+
+    def test_scratch_disk_failed_or_mounted_probe_never_formats(self) -> None:
+        for probe in ("failed", "/", " /mnt/data \n"):
+            with self.subTest(probe=probe):
+                result = self._run_scratch_probe(probe=probe)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("FORMAT", result.stdout)

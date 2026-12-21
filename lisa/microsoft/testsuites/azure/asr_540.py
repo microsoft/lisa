@@ -1394,23 +1394,25 @@ class _Scenario:
             f"existing={shlex.quote(existing_disks)}\n"
             "path=\n"
             "for attempt in $(seq 1 60); do\n"
-            f"  candidates=$(lsblk -dn -o NAME,HCTL | awk -v lun={lun} "
-            '\'{count=split($2, address, ":"); '
-            "if (count == 4 && address[4] == lun) print $1}')\n"
-            "  found=\n"
-            "  for candidate in $candidates; do\n"
-            '    if ! printf \'%s\\n\' "$existing" | grep -Fxq "$candidate"; then\n'
-            '      found="$found /dev/$candidate"\n'
+            f"  if test -L /dev/disk/azure/scsi1/lun{lun}; then\n"
+            f"    path=$(readlink -f /dev/disk/azure/scsi1/lun{lun}) || exit 1\n"
+            '    if test -b "$path"; then\n'
+            "      name=${path##*/}\n"
+            '      if printf \'%s\\n\' "$existing" | grep -Fxq "$name"; then\n'
+            '        echo "Azure scratch disk resolves to an existing disk"; exit 1\n'
+            "      fi\n"
+            "      break\n"
             "    fi\n"
-            "  done\n"
-            "  set -- $found\n"
-            '  if [ "$#" = 1 ]; then path=$1; break; fi\n'
-            '  test "$#" -le 1 || { echo "Ambiguous new SCSI disk"; exit 1; }\n'
+            "  fi\n"
             "  sleep 5\n"
             "done\n"
-            'test -n "$path" && test -b "$path"\n'
-            'test -z "$(lsblk -nr -o MOUNTPOINT "$path" | tr -d \'[:space:]\')" && '
-            'test "$(blkid -p "$path" >/dev/null 2>&1; echo $?)" = 2 && '
+            'test -n "$path" || { echo "Azure data-disk link unavailable"; exit 1; }\n'
+            'test -b "$path" || exit 1\n'
+            'mounts=$(lsblk -nr -o MOUNTPOINT "$path") || exit 1\n'
+            'test -z "${mounts//[[:space:]]/}" || exit 1\n'
+            "probe=0\n"
+            'blkid -p "$path" >/dev/null 2>&1 || probe=$?\n'
+            'test "$probe" = 2 || exit 1\n'
             f'mkfs.ext4 -L {self.run_id} "$path" && mkdir -p {self.mount} && '
             f'mount "$path" {self.mount} && '
             f"printf 'UUID=%s {self.mount} ext4 defaults,nofail 0 2\\n' "
@@ -1755,6 +1757,15 @@ class _Scenario:
         self.arm.operation("DELETE", self.vault_id, version=_VAULT_VERSION)
 
     def _cleanup_resources(self) -> None:
+        if self.recovery_rg_created or self.protection_started:
+            group = self.arm.get(
+                self.recovery_rg, _RESOURCE_VERSION, allow_missing=True
+            )
+            if (
+                not group
+                or group.get("tags", {}).get("lisa-asr-540-run") != self.run_id
+            ):
+                raise LisaException("Refusing to clean up an unowned recovery group")
         errors = []
         for node in self.nodes:
             try:

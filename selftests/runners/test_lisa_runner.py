@@ -2,6 +2,9 @@
 # Licensed under the MIT license.
 
 import asyncio
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Optional, Union, cast
@@ -62,6 +65,105 @@ def generate_runner(
 
 
 class RootRunnerCleanupTestCase(TestCase):
+    def test_first_sigint_under_asyncio_cancels_before_teardown(self) -> None:
+        script = textwrap.dedent(
+            """
+            import asyncio, signal, sys
+            from unittest.mock import MagicMock, patch
+            from lisa.runner import RootRunner
+            from lisa.util import LisaException
+            from lisa.util.parallel import (
+                TaskManager, check_cancelled, set_global_task_manager
+            )
+
+            startup = sys.argv[1] == "startup"
+            if not startup:
+                manager = TaskManager(max_workers=1, callback=lambda result: None)
+                set_global_task_manager(manager)
+            root = RootRunner(MagicMock())
+            root._log = MagicMock()
+            root._runbook_builder.raw_data = {}
+            root._runbook_builder._variables = {}
+            mutations = []
+            cleaned = []
+            previous = signal.getsignal(signal.SIGINT)
+
+            def schedule():
+                if startup:
+                    mutations.append("scheduler started after startup SIGINT")
+                    return
+                signal.raise_signal(signal.SIGINT)
+                check_cancelled()
+                mutations.append("unapproved continuation")
+
+            def cleanup():
+                if startup:
+                    cleaned.append("cancelled")
+                    return
+                try:
+                    check_cancelled()
+                except LisaException:
+                    cleaned.append("cancelled")
+                else:
+                    raise AssertionError("teardown did not observe cancellation")
+
+            root._start_loop = schedule
+            root._cleanup = cleanup
+            def initialize(*args, **kwargs):
+                if startup:
+                    signal.raise_signal(signal.SIGINT)
+
+            with patch("lisa.runner.transformer.run", side_effect=initialize), patch(
+                "lisa.runner.register_notifier"
+            ):
+                try:
+                    asyncio.run(root.start())
+                except (LisaException, KeyboardInterrupt, asyncio.CancelledError):
+                    pass
+                else:
+                    raise AssertionError("SIGINT did not stop the scheduler")
+            assert not mutations, mutations
+            assert cleaned == ["cancelled"], cleaned
+            assert signal.getsignal(signal.SIGINT) == previous
+            print("SIGINT cancellation verified")
+            """
+        )
+        for phase in ("startup", "scheduler"):
+            with self.subTest(phase=phase):
+                result = subprocess.run(
+                    [sys.executable, "-c", script, phase],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn(
+                    "SIGINT cancellation verified", result.stdout + result.stderr
+                )
+
+    def test_nonisolated_shutdown_preserves_existing_deletion_behavior(self) -> None:
+        runner = generate_runner()
+        runner.platform = MagicMock()
+        runner.platform._azure_runbook.isolated_shared_resources = False
+        runner.platform.runbook.keep_environment = "no"
+        environment = MagicMock(is_in_use=True)
+        runner.environments = [environment]
+        runner._delete_environment_task = MagicMock()
+        with patch("lisa.runners.lisa_runner.BaseRunner.close") as close:
+            runner.close()
+        runner._delete_environment_task.assert_called_once_with(environment, [])
+        close.assert_called_once()
+        self.assertEqual("no", runner.platform.runbook.keep_environment)
+
+    def test_task_releases_environment_when_worker_raises(self) -> None:
+        runner = generate_runner()
+        for error in (LisaException("worker failed"), KeyboardInterrupt()):
+            environment = MagicMock(is_in_use=True)
+            with self.assertRaises(type(error)):
+                runner._run_task(MagicMock(side_effect=error), environment, [])
+            self.assertFalse(environment.is_in_use)
+
     @patch("lisa.runner.transformer.run")
     @patch("lisa.runner.flush_notifications")
     def test_initialization_failure_after_platform_allocation_is_closed(

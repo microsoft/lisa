@@ -1236,6 +1236,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.item_ids = [self.scenario.item_id]
         self.scenario.run_id = "run"
         self.scenario.name = "test"
+        self.scenario.recovery_rg = "/recovery-rg"
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.monotonic", return_value=100)
     def test_cleanup_reserves_full_budget_before_any_teardown(
@@ -1974,6 +1975,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.recovery_rg_created = True
         self.scenario.recovery_rg = "/owned-rg"
         self.scenario.arm.get.side_effect = [
+            {"tags": {"lisa-asr-540-run": "run"}},
             {"properties": {"allowedOperations": []}},
             {},
             {"tags": {"lisa-asr-540-run": "run"}},
@@ -2050,6 +2052,7 @@ class Asr540ScenarioTestCase(TestCase):
         running = _response(200, {"status": "InProgress"})
         succeeded = _response(200, {"status": "Succeeded"})
         self.scenario.arm.session.request.side_effect = [
+            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
             _response(
                 200, {"properties": {"allowedOperations": ["TestFailoverCleanup"]}}
             ),
@@ -2120,12 +2123,29 @@ class Asr540ScenarioTestCase(TestCase):
 
     def test_cleanup_rejects_recovery_group_without_ownership_tag(self) -> None:
         self.scenario.nodes = []
-        self.scenario.protection_started = False
+        self.scenario.protection_started = True
         self.scenario.recovery_rg_created = True
         self.scenario.recovery_rg = "/other-rg"
-        self.scenario.arm.get.return_value = {"tags": {"owner": "someone-else"}}
+        self.scenario._disable = Mock()
+        for group in ({}, {"tags": {}}, {"tags": {"lisa-asr-540-run": "other"}}):
+            self.scenario.arm.get.return_value = group
+            with self.assertRaisesRegex(LisaException, "unowned"):
+                self.scenario._cleanup()
+        self.scenario._disable.assert_not_called()
+        self.scenario.arm.operation.assert_not_called()
+
+    def test_cleanup_rechecks_ownership_before_deleting_group(self) -> None:
+        self.scenario.nodes = []
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = True
+        self.scenario._disable = Mock()
+        self.scenario.arm.get.side_effect = [
+            {"tags": {"lisa-asr-540-run": "run"}},
+            {"tags": {"lisa-asr-540-run": "other"}},
+        ]
         with self.assertRaisesRegex(LisaException, "unowned"):
             self.scenario._cleanup()
+        self.scenario._disable.assert_called_once()
         self.scenario.arm.operation.assert_not_called()
 
     def test_cleanup_retains_recovery_resources_if_disable_fails(self) -> None:
@@ -2133,7 +2153,10 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.protection_started = True
         self.scenario.recovery_rg_created = True
         self.scenario.recovery_rg = "/owned-rg"
-        self.scenario.arm.get.return_value = {"properties": {"allowedOperations": []}}
+        self.scenario.arm.get.return_value = {
+            "tags": {"lisa-asr-540-run": "run"},
+            "properties": {"allowedOperations": []},
+        }
         self.scenario.arm.operation.side_effect = LisaException("disable failed")
         with self.assertRaisesRegex(LisaException, "retained"):
             self.scenario._cleanup()
@@ -2146,6 +2169,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.protection_started = True
         self.scenario.recovery_rg_created = False
         self.scenario.arm.get.side_effect = [
+            {"tags": {"lisa-asr-540-run": "run"}},
             {"properties": {"allowedOperations": []}},
             {},
         ]
