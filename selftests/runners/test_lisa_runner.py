@@ -19,7 +19,7 @@ from lisa.environment import EnvironmentSpace, EnvironmentStatus, load_environme
 from lisa.messages import TestResultMessage, TestStatus
 from lisa.notifier import _notifiers, flush_notifications, register_notifier
 from lisa.parameter_parser.runbook import RunbookBuilder
-from lisa.runner import RunnerResult
+from lisa.runner import RootRunner, RunnerResult
 from lisa.runners.lisa_runner import LisaRunner
 from lisa.testsuite import TestResult, simple_requirement
 from lisa.util.parallel import Task
@@ -58,6 +58,27 @@ def generate_runner(
     runner = LisaRunner(RunbookBuilder(Path("mock_runbook.yml")), runbook, 0, {})
 
     return runner
+
+
+class RootRunnerCleanupTestCase(TestCase):
+    @patch("lisa.runner.transformer.run")
+    @patch("lisa.runner.flush_notifications")
+    def test_cleanup_continues_after_one_runner_close_fails(
+        self, flush: MagicMock, transform: MagicMock
+    ) -> None:
+        root = object.__new__(RootRunner)
+        first = MagicMock(id="first")
+        first.close.side_effect = LisaException("bootstrap delete failed")
+        second = MagicMock(id="second")
+        root._runners = [first, second]
+        root._log = MagicMock()
+        root._runbook_builder = MagicMock()
+        root._cleanup()
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+        root._log.warning.assert_called_once()
+        flush.assert_called_once()
+        transform.assert_called_once()
 
 
 class RunnerConnectionTestCase(TestCase):

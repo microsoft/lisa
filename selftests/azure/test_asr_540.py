@@ -18,7 +18,7 @@ from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from azure.mgmt.compute import ComputeManagementClient
-from urllib3.exceptions import MaxRetryError, NameResolutionError
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from lisa import schema
 from lisa.environment import EnvironmentStatus
@@ -261,6 +261,9 @@ class Asr540SettingsTestCase(TestCase):
 
 class Asr540ArmTestCase(TestCase):
     def setUp(self) -> None:
+        sleeper = patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
         platform = Mock()
         platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
         platform.credential.get_token.return_value.token = "not-a-real-token"
@@ -332,7 +335,7 @@ class Asr540ArmTestCase(TestCase):
         ]
         self.arm.operation("POST", "/test")
         self.assertEqual(3, self.arm.session.request.call_count)
-        sleep.assert_called_once()
+        self.assertEqual(2, sleep.call_count)
 
     def test_async_failure_is_not_reported_as_success(self) -> None:
         self.arm.session.request.side_effect = [
@@ -356,7 +359,52 @@ class Asr540ArmTestCase(TestCase):
         ]
         self.arm.operation("POST", "/test")
         self.assertEqual(4, self.arm.session.request.call_count)
-        self.assertEqual(2, sleep.call_count)
+        self.assertEqual(3, sleep.call_count)
+
+    def test_async_poll_honors_acceptance_and_pending_retry_after(self) -> None:
+        clock = [0.0]
+        self.arm.timeout = 300
+        responses = [
+            _response(
+                202,
+                {},
+                {
+                    "Azure-AsyncOperation": "https://management.azure.com/op",
+                    "Retry-After": "30",
+                },
+            ),
+            _response(200, {"status": "InProgress"}, {"Retry-After": "45"}),
+            _response(200, {"status": "Succeeded"}),
+        ]
+        sent_at = []
+        self.arm.session.request.side_effect = lambda *args, **kwargs: (
+            sent_at.append(clock[0]) or responses.pop(0)
+        )
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            self.arm.operation("POST", "/test")
+        self.assertEqual([0, 30, 75], sent_at)
+
+    def test_long_retry_delay_remains_cancellable_without_early_resubmission(
+        self,
+    ) -> None:
+        self.arm.timeout = 300
+        self.arm.session.request.return_value = _response(
+            429, {}, {"Retry-After": "120"}
+        )
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+            side_effect=[None, None, LisaException("cancelled")],
+        ), patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep") as sleep:
+            with self.assertRaisesRegex(LisaException, "cancelled"):
+                self.arm.get("/test")
+        self.arm.session.request.assert_called_once()
+        sleep.assert_called_once_with(15)
 
     def test_operation_retries_and_polls_share_submission_deadline(self) -> None:
         clock = [0.0]
@@ -377,8 +425,8 @@ class Asr540ArmTestCase(TestCase):
         ):
             with self.assertRaisesRegex(LisaException, "remaining budget"):
                 self.arm.operation("POST", "/test")
-        self.assertEqual(15, clock[0])
-        self.assertLessEqual(self.arm.session.request.call_args.kwargs["timeout"], 45)
+        self.assertEqual(30, clock[0])
+        self.assertLessEqual(self.arm.session.request.call_args.kwargs["timeout"], 30)
 
     def test_wait_rejects_late_success_and_bounds_nested_requests(self) -> None:
         clock = [0.0]
@@ -408,7 +456,10 @@ class Asr540ArmTestCase(TestCase):
                         2026, 12, 21, 12, 0, tzinfo=timezone.utc
                     )
                     self.arm.get("/test")
-                sleep.assert_called_with(120)
+                self.assertEqual(
+                    120, sum(call.args[0] for call in sleep.call_args_list)
+                )
+                sleep.reset_mock()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     def test_location_polling_handles_empty_pending_and_success(
@@ -424,7 +475,7 @@ class Asr540ArmTestCase(TestCase):
             succeeded,
         ]
         self.arm.operation("DELETE", "/owned-rg")
-        sleep.assert_called_once()
+        self.assertEqual(2, sleep.call_count)
         pending.json.assert_not_called()
         succeeded.json.assert_not_called()
 
@@ -482,7 +533,7 @@ class Asr540ArmTestCase(TestCase):
         self, sleep: Mock
     ) -> None:
         dns = socket.gaierror(11001, "getaddrinfo failed")
-        reason = NameResolutionError("management.azure.com", Mock(), dns)
+        reason = NewConnectionError(Mock(), "getaddrinfo failed")
         reason.__cause__ = dns
         error = requests.ConnectionError(
             MaxRetryError(Mock(), "/commit", reason=reason)
@@ -674,9 +725,10 @@ class Asr540ArmTestCase(TestCase):
             with self.arm.cleanup_mode():
                 with self.assertRaisesRegex(LisaException, "Timed out"):
                     self.arm.operation("DELETE", "/owned-rg")
+                clock[0] = 1
                 with self.assertRaisesRegex(LisaException, "Timed out"):
                     self.arm.get("/another-resource")
-        self.assertEqual(2, self.arm.session.request.call_count)
+        self.assertEqual(1, self.arm.session.request.call_count)
         self.assertEqual(1, clock[0])
         cancelled.assert_not_called()
         with self.assertRaisesRegex(LisaException, "cancelled"):
@@ -723,7 +775,7 @@ class Asr540ArmTestCase(TestCase):
         ]
         self.arm.operation("PUT", "/test")
         self.assertEqual(3, self.arm.session.request.call_count)
-        sleep.assert_called_once()
+        self.assertEqual(2, sleep.call_count)
 
 
 class Asr540RunCommandTestCase(TestCase):
@@ -1495,6 +1547,124 @@ class Asr540ScenarioTestCase(TestCase):
             ),
         )
 
+    def test_recovery_points_normalize_seven_digits_and_sort_parsed_time(self) -> None:
+        self.scenario.arm.list.return_value = [
+            {
+                "id": "/offset-old",
+                "properties": {
+                    "recoveryPointTime": "2026-01-01T01:00:00.1234567+01:00"
+                },
+            },
+            {
+                "id": "/utc-new",
+                "properties": {"recoveryPointTime": "2026-01-01T00:30:00.1234567Z"},
+            },
+        ]
+        with patch("lisa.microsoft.testsuites.azure.asr_540.datetime") as date:
+            date.fromisoformat.side_effect = datetime.fromisoformat
+            self.assertEqual(
+                "/utc-new",
+                self.scenario._recovery_point(
+                    datetime(2026, 1, 1, 0, 15, tzinfo=timezone.utc)
+                ),
+            )
+        self.assertTrue(
+            all(
+                ".1234567" not in call.args[0]
+                for call in date.fromisoformat.call_args_list
+            )
+        )
+        self.scenario.arm.wait.assert_called_once()
+
+    def test_health_requests_inherit_the_wait_deadline(self) -> None:
+        self._assert_inherited_wait_deadline(health=True)
+
+    def test_recovery_pagination_inherits_the_wait_deadline(self) -> None:
+        self._assert_inherited_wait_deadline(health=False)
+
+    def _assert_inherited_wait_deadline(self, health: bool) -> None:
+        clock = [0.0]
+        platform = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com/"
+        self.scenario.arm = _Arm(platform, 60)
+        self.scenario.arm.session = Mock()
+        calls = []
+
+        def request(*args: Any, **kwargs: Any) -> Mock:
+            calls.append(kwargs["timeout"])
+            if len(calls) == 1:
+                clock[0] = 44 if health else 59
+                return _response(
+                    200,
+                    {}
+                    if health
+                    else {
+                        "value": [],
+                        "nextLink": "https://management.azure.com/next-page",
+                    },
+                )
+            self.assertLessEqual(kwargs["timeout"], 1)
+            return _response(503, {}, {"Retry-After": "2"})
+
+        self.scenario.arm.session.request.side_effect = request
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            with self.assertRaisesRegex(LisaException, "remaining budget"):
+                if health:
+                    self.scenario._ready()
+                else:
+                    self.scenario._recovery_point(datetime.now(timezone.utc))
+        self.assertEqual(2, len(calls))
+        self.assertEqual(59, clock[0])
+
+    def test_test_failover_rejects_source_or_wrong_subnet_before_payload(self) -> None:
+        self.scenario.source_id = "/source"
+        self.scenario._recovery_point = Mock(return_value="/point")
+        self.scenario._recovered_id = Mock()
+        self.scenario._vm = Mock()
+        self.scenario._network = Mock()
+        self.scenario._attach = Mock()
+        self.scenario._validate = Mock()
+        for vm_id, network, subnet in (
+            ("/source", self.scenario.settings.test_network_id, "default"),
+            ("/test", "/wrong-network", "default"),
+            ("/test", self.scenario.settings.test_network_id, "wrong-subnet"),
+        ):
+            self.scenario._recovered_id.return_value = vm_id
+            self.scenario._network.return_value = (network, subnet)
+            with self.assertRaises(LisaException):
+                self.scenario._test_failover()
+            self.scenario._validate.assert_not_called()
+        self.scenario._recovered_id.return_value = "/test"
+        self.scenario._network.return_value = (
+            self.scenario.settings.test_network_id,
+            "default",
+        )
+        self.scenario._test_failover()
+        self.scenario._validate.assert_called_once()
+
+    def test_source_reboot_requires_changed_boot_id_before_validation(self) -> None:
+        self.scenario.source = Mock()
+        self.scenario.source_id = "/source"
+        self.scenario._command = Mock(side_effect=["old", "old", "new"])
+        self.scenario._attach = Mock()
+        self.scenario._validate = Mock()
+        self.scenario._ready = Mock()
+
+        def wait(description: str, action: Any) -> None:
+            self.assertFalse(action())
+            self.scenario._validate.assert_not_called()
+            self.assertTrue(action())
+
+        self.scenario.arm.wait.side_effect = wait
+        self.scenario._reboot()
+        self.scenario._validate.assert_called_once()
+
     def test_target_nic_uses_response_name_as_input_ipconfig_name(self) -> None:
         self.scenario._item = Mock(
             return_value={
@@ -1695,7 +1865,7 @@ class Asr540ScenarioTestCase(TestCase):
             ],
             mutations,
         )
-        self.assertEqual(3, sleep.call_count)
+        self.assertEqual(6, sleep.call_count)
         cancelled.assert_called_once()
         with self.assertRaisesRegex(LisaException, "cancelled"):
             self.scenario.arm.get("/test")
@@ -1855,6 +2025,8 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._isolated_shared_resource_group = "bootstrap"
         self.platform._isolated_run_id = "run"
         self.platform._isolated_environment_groups = {"source-one", "source-two"}
+        self.platform._isolated_delete_failures = {}
+        self.platform._isolated_preparation_failures = set()
         self.groups = self.platform._rm_client.resource_groups
         self.groups.check_existence.return_value = False
         self.groups.get.return_value.tags = {"lisa-isolated-run": "run"}
@@ -1866,7 +2038,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._azure_runbook = AzurePlatformSchema(
             subscription_id="sub", isolated_shared_resources=True
         )
-        self.platform.runbook = Mock()
+        self.platform.runbook = Mock(keep_environment="failed")
         self.platform._create_deployment_parameters = Mock(
             side_effect=LisaException("deployment preparation failed")
         )
@@ -1876,6 +2048,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             context.return_value.resource_group_name,
             self.platform._isolated_environment_groups,
         )
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+        self.platform._log.warning.assert_called_once()
 
     def test_isolated_source_names_differ_for_same_run_id(self) -> None:
         names = []
@@ -1894,6 +2069,21 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.assertIn("a" * 32, names[0])
         self.assertIn("b" * 32, names[1])
 
+    def test_isolated_retry_tracks_distinct_groups_within_one_platform(self) -> None:
+        self.groups.get.side_effect = ResourceNotFoundError("new group")
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True, dry_run=True
+        )
+        names = []
+        for _ in range(2):
+            with patch(
+                "lisa.sut_orchestrator.azure.platform_.get_environment_context"
+            ) as context:
+                self.platform._deploy_environment(Mock(id=0), Mock())
+                names.append(context.return_value.resource_group_name)
+        self.assertNotEqual(names[0], names[1])
+        self.assertTrue(set(names).issubset(self.platform._isolated_environment_groups))
+
     def test_source_ownership_checked_before_deployment_and_deletion(self) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
             subscription_id="sub", isolated_shared_resources=True
@@ -1908,7 +2098,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         ) as context:
             context.return_value.resource_group_name = "source"
             context.return_value.resource_group_is_specified = True
-            with self.assertRaisesRegex(LisaException, "unowned isolated"):
+            with self.assertRaisesRegex(LisaException, "deletion failed"):
                 self.platform._delete_environment(Mock(), Mock())
         self.groups.begin_delete.assert_not_called()
 
@@ -1919,7 +2109,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._azure_runbook = AzurePlatformSchema(
             subscription_id="sub", isolated_shared_resources=True, wait_delete=False
         )
-        self.groups.check_existence.return_value = True
+        self.groups.check_existence.side_effect = [True, False]
         with patch(
             "lisa.sut_orchestrator.azure.platform_.get_environment_context"
         ) as context:
@@ -1928,6 +2118,15 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             self.platform._delete_environment(Mock(), Mock())
         self.groups.begin_delete.assert_called_once_with("source")
         wait.assert_called_once()
+
+    def test_isolated_source_delete_failure_is_reported_at_final_cleanup(self) -> None:
+        self.groups.check_existence.return_value = True
+        self.groups.begin_delete.side_effect = HttpResponseError("ResourceLocked")
+        with self.assertRaisesRegex(LisaException, "source-one"):
+            self.platform._delete_isolated_source_group("source-one")
+        with self.assertRaisesRegex(LisaException, "incomplete.*source-one"):
+            self.platform._cleanup()
+        self.groups.begin_delete.assert_called_once_with("source-one")
 
     @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
     def test_isolation_rejects_reused_or_named_groups_before_creation(

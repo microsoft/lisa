@@ -180,7 +180,8 @@ def _wait(
             raise LisaException(f"Timed out waiting for {description}")
         if value:
             return value
-        time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        if interval:
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
 
 class _Arm:
@@ -242,6 +243,7 @@ class _Arm:
         action: Callable[[], _T],
         *,
         deadline: Optional[float] = None,
+        interval: int = 15,
     ) -> _T:
         previous = self._request_deadline
         self._request_deadline = self._deadline(deadline)
@@ -250,6 +252,7 @@ class _Arm:
                 description,
                 action,
                 self.timeout,
+                interval=interval,
                 cancellable=self._cleanup_deadline is None,
                 deadline=self._request_deadline,
             )
@@ -271,6 +274,21 @@ class _Arm:
                 ),
             ]
         )
+
+    def _sleep(self, delay: float, deadline: float) -> None:
+        deadline = self._deadline(deadline)
+        if delay >= deadline - time.monotonic():
+            raise LisaException(
+                "Timed out: ARM polling/retry delay exceeds remaining budget"
+            )
+        while delay > 0:
+            if self._cleanup_deadline is None:
+                check_cancelled()
+            interval = min(15, delay, max(0, deadline - time.monotonic()))
+            if interval <= 0:
+                raise LisaException("Timed out waiting for ARM polling/retry delay")
+            time.sleep(interval)
+            delay -= interval
 
     def request(
         self,
@@ -368,7 +386,7 @@ class _Arm:
                     "Timed out: ARM Retry-After exceeds remaining budget: "
                     + response.text
                 )
-            time.sleep(delay)
+            self._sleep(delay, retry_deadline)
         if time.monotonic() >= deadline:
             raise LisaException("Timed out waiting for ARM request")
         if allow_missing and response.status_code == 404:
@@ -421,6 +439,8 @@ class _Arm:
         if polling_url:
 
             def complete() -> bool:
+                nonlocal response
+                self._sleep(_retry_after(response.headers), deadline)
                 response = self.request("GET", polling_url)
                 if response.status_code == 204:
                     return not async_operation_url
@@ -446,7 +466,7 @@ class _Arm:
                     and response.status_code == 200
                 )
 
-            self.wait(resource, complete, deadline=deadline)
+            self.wait(resource, complete, deadline=deadline, interval=0)
         elif response.status_code == 202:
             raise LisaException(f"ARM accepted {resource} without a polling URL")
 
@@ -841,9 +861,7 @@ class _Scenario:
             )
             return {}
 
-        return _wait(
-            "healthy ASR replication", healthy, self.settings.operation_timeout
-        )
+        return self.arm.wait("healthy ASR replication", healthy)
 
     def _preflight(self) -> None:
         # Azure sets this flag for auto-generated, LISA-owned resource groups.
@@ -1454,33 +1472,38 @@ class _Scenario:
         def available() -> str:
             points = self.arm.list(self.item_id + "/recoveryPoints")
             candidates = [
-                point
+                (
+                    datetime.fromisoformat(
+                        re.sub(
+                            r"(\.\d{6})\d+",
+                            r"\1",
+                            point["properties"]["recoveryPointTime"],
+                        ).replace("Z", "+00:00")
+                    ),
+                    str(point["id"]),
+                )
                 for point in points
-                if datetime.fromisoformat(
-                    point["properties"]["recoveryPointTime"].replace("Z", "+00:00")
-                )
-                > after
             ]
-            return (
-                str(
-                    max(
-                        candidates,
-                        key=lambda point: str(point["properties"]["recoveryPointTime"]),
-                    )["id"]
-                )
-                if candidates
-                else ""
-            )
+            return max(
+                (point for point in candidates if point[0] > after), default=(after, "")
+            )[1]
 
-        return _wait(
-            "a fresh recovery point", available, self.settings.operation_timeout
-        )
+        return self.arm.wait("a fresh recovery point", available)
 
     def _reboot(self) -> None:
+        boot_id = self._command(self.source, "cat /proc/sys/kernel/random/boot_id")
+        if not boot_id:
+            raise LisaException("Unable to read the source boot ID before reboot")
         self.source.close()
         self.arm.operation(
             "POST", self.source_id + "/restart", version=_COMPUTE_VERSION
         )
+
+        def rebooted() -> bool:
+            current = self._command(self.source, "cat /proc/sys/kernel/random/boot_id")
+            return bool(current and current != boot_id)
+
+        self.arm.wait("a changed source boot ID", rebooted)
         self._validate(self._attach(self.source_id))
         self._ready()
 
@@ -1510,7 +1533,16 @@ class _Scenario:
                 }
             },
         )
-        self._validate(self._attach(self._recovered_id(test=True)))
+        vm_id = self._recovered_id(test=True)
+        if vm_id.lower() == self.source_id.lower():
+            raise LisaException("Test failover returned the original source VM")
+        network_id, subnet = self._network(self._vm(vm_id))
+        if (
+            network_id.lower() != self.settings.test_network_id.lower()
+            or subnet.lower() != self.settings.test_subnet.lower()
+        ):
+            raise LisaException("Test failover VM is not on the isolated test subnet")
+        self._validate(self._attach(vm_id))
         self._clean_test_failover()
 
     def _clean_test_failover(self) -> None:

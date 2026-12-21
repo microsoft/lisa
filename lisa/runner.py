@@ -469,11 +469,11 @@ class RootRunner(Action):
                         break
 
     def _cleanup(self) -> None:
-        try:
-            for runner in self._runners:
+        for runner in self._runners:
+            try:
                 runner.close()
-        except Exception as e:
-            self._log.warning(f"error on close runner: {e}")
+            except Exception as e:
+                self._log.warning(f"error on close runner {runner.id}: {e}")
 
         # wait for all test result messages are processed and notified
         self._log.debug("waiting for all test result messages to be processed")

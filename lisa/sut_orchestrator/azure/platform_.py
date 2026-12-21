@@ -687,7 +687,8 @@ class AzurePlatform(Platform):
             )
             if self._azure_runbook.isolated_shared_resources:
                 resource_group_name = (
-                    f"{normalized_name[:32]}-{self._isolated_run_id}-e{environment.id}"
+                    f"{normalized_name[:20]}-{self._isolated_run_id}-"
+                    f"e{environment.id}-{uuid.uuid4().hex[:12]}"
                 )
             environment_context.resource_group_is_specified = True
 
@@ -699,6 +700,7 @@ class AzurePlatform(Platform):
         if self._azure_runbook.dry_run:
             log.info(f"dry_run: {self._azure_runbook.dry_run}")
         else:
+            preparing = True
             try:
                 if (
                     not self._azure_runbook.deploy
@@ -713,6 +715,7 @@ class AzurePlatform(Platform):
                 location, deployment_parameters = self._create_deployment_parameters(
                     resource_group_name, environment, log
                 )
+                preparing = False
 
                 if self._azure_runbook.deploy:
                     log.info(
@@ -739,6 +742,16 @@ class AzurePlatform(Platform):
                 # Even skipped deploy, try best to initialize nodes
                 self.initialize_environment(environment, log)
             except Exception as e:
+                if (
+                    preparing
+                    and self._azure_runbook.isolated_shared_resources
+                    and self.runbook.keep_environment
+                    in (
+                        constants.ENVIRONMENT_KEEP_FAILED,
+                        constants.ENVIRONMENT_KEEP_ALWAYS,
+                    )
+                ):
+                    self._isolated_preparation_failures.add(resource_group_name)
                 raise e
 
     def _delete_environment(self, environment: Environment, log: Logger) -> None:
@@ -784,7 +797,8 @@ class AzurePlatform(Platform):
         else:
             assert self._rm_client
             if self._azure_runbook.isolated_shared_resources:
-                self._check_isolated_group_ownership(resource_group_name)
+                self._delete_isolated_source_group(resource_group_name)
+                return
             az_rg_exists = self._rm_client.resource_groups.check_existence(
                 resource_group_name
             )
@@ -801,15 +815,31 @@ class AzurePlatform(Platform):
                 )
             except Exception as e:
                 log.debug(f"exception on delete resource group: {e}")
-            if delete_operation and (
-                self._azure_runbook.wait_delete
-                or self._azure_runbook.isolated_shared_resources
-            ):
+            if delete_operation and self._azure_runbook.wait_delete:
                 wait_operation(
                     delete_operation, failure_identity="delete resource group"
                 )
             else:
                 log.debug("not wait deleting")
+
+    def _delete_isolated_source_group(self, group_name: str) -> None:
+        assert self._rm_client
+        try:
+            self._check_isolated_group_ownership(group_name)
+            groups = self._rm_client.resource_groups
+            if not groups.check_existence(group_name):
+                return
+            wait_operation(
+                groups.begin_delete(group_name),
+                failure_identity=f"delete isolated source group {group_name}",
+            )
+            if groups.check_existence(group_name):
+                raise LisaException("Source group still exists after deletion")
+        except Exception as error:
+            self._isolated_delete_failures[group_name] = str(error)
+            raise LisaException(
+                f"Isolated source resource group deletion failed: {group_name}"
+            ) from error
 
     def _check_isolated_group_ownership(self, group_name: str) -> None:
         assert self._rm_client
@@ -823,6 +853,18 @@ class AzurePlatform(Platform):
     def _cleanup(self) -> None:
         group_name = getattr(self, "_isolated_shared_resource_group", "")
         if not group_name:
+            return
+        if self._isolated_delete_failures:
+            raise LisaException(
+                "Isolated teardown incomplete; bootstrap retained for groups: "
+                + ", ".join(sorted(self._isolated_delete_failures))
+            )
+        if self._isolated_preparation_failures:
+            self._log.warning(
+                f"Retaining isolated bootstrap group {group_name} after failed "
+                "deployment preparation: "
+                + ", ".join(sorted(self._isolated_preparation_failures))
+            )
             return
         assert self._rm_client
         groups = self._rm_client.resource_groups
@@ -1354,6 +1396,8 @@ class AzurePlatform(Platform):
         self._isolated_shared_resource_group = ""
         self._isolated_run_id = ""
         self._isolated_environment_groups: Set[str] = set()
+        self._isolated_delete_failures: Dict[str, str] = {}
+        self._isolated_preparation_failures: Set[str] = set()
         if azure_runbook.isolated_shared_resources:
             isolation_id = uuid.uuid4().hex
             azure_runbook.shared_resource_group_name = f"lisa-isolated-{isolation_id}"
