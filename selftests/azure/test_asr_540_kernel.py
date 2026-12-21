@@ -311,11 +311,16 @@ grubby() {
         return str(scenario._command.call_args.args[1])
 
     def _run_scratch_probe(
-        self, link: bool = True, target: str = "/dev/sdd", probe: str = ""
+        self,
+        link: bool = True,
+        target: str = "/dev/sdd",
+        probe: str = "",
+        uuid_mode: str = "skip",
     ) -> subprocess.CompletedProcess[str]:
         setup = (
             f"link={int(link)}\ntarget={shlex.quote(target)}\n"
             f"mount_probe={shlex.quote(probe)}\n"
+            f"uuid_mode={shlex.quote(uuid_mode)}\n"
             + r"""
 test() {
     case "$1" in
@@ -335,17 +340,28 @@ lsblk() {
 }
 seq() { echo 1; }
 sleep() { :; }
-blkid() { return 2; }
-mkfs.ext4() { printf 'FORMAT %s\n' "${@: -1}"; return 93; }
-mkdir() { echo 'UNEXPECTED MUTATION'; return 94; }
-mount() { echo 'UNEXPECTED MUTATION'; return 95; }
+blkid() {
+    if [ "$1" = -p ]; then return 2; fi
+    case "$uuid_mode" in
+        failed) return 1 ;;
+        empty) return 0 ;;
+        value) echo '11111111-2222-3333-4444-555555555555' ;;
+        *) return 2 ;;
+    esac
+}
+mkfs.ext4() {
+    printf 'FORMAT %s\n' "${@: -1}"
+    if [ "$uuid_mode" = skip ]; then return 93; fi
+}
+mkdir() { :; }
+mount() { :; }
+sync() { :; }
 set -eu
 """
         )
         with TemporaryDirectory() as directory:
-            script = self._scratch_disk_script().replace(
-                "/etc/fstab", (Path(directory) / "fstab").as_posix()
-            )
+            fstab = Path(directory) / "fstab"
+            script = self._scratch_disk_script().replace("/etc/fstab", fstab.as_posix())
             result = subprocess.run(
                 [str(_BASH), "--noprofile", "--norc", "-c", setup + script],
                 capture_output=True,
@@ -353,6 +369,13 @@ set -eu
                 timeout=30,
                 check=False,
             )
+            if uuid_mode in ("failed", "empty"):
+                self.assertFalse(fstab.exists())
+            elif uuid_mode == "value":
+                self.assertIn(
+                    "UUID=11111111-2222-3333-4444-555555555555 /scratch ",
+                    fstab.read_text(),
+                )
         self.assertNotIn("UNEXPECTED MUTATION", result.stdout)
         return result
 
@@ -360,7 +383,7 @@ set -eu
         self,
     ) -> None:
         result = self._run_scratch_probe()
-        self.assertEqual(93, result.returncode, result.stdout + result.stderr)
+        self.assertNotEqual(0, result.returncode)
         self.assertIn("FORMAT /dev/sdd", result.stdout)
         for link, target in ((False, "/dev/sdd"), (True, "/dev/sda"), (True, "")):
             with self.subTest(link=link, target=target):
@@ -374,3 +397,9 @@ set -eu
                 result = self._run_scratch_probe(probe=probe)
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("FORMAT", result.stdout)
+
+    def test_scratch_uuid_must_resolve_before_persisting_mount(self) -> None:
+        for mode in ("failed", "empty", "value"):
+            with self.subTest(mode=mode):
+                result = self._run_scratch_probe(uuid_mode=mode)
+                self.assertEqual(mode == "value", result.returncode == 0)

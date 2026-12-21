@@ -35,7 +35,10 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     _Settings,
 )
 from lisa.runner import RootRunner
-from lisa.sut_orchestrator.azure.common import get_storage_account_name
+from lisa.sut_orchestrator.azure.common import (
+    get_deployable_storage_path,
+    get_storage_account_name,
+)
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
 from lisa.sut_orchestrator.azure.transformers import _load_platform
 from lisa.testselector import select_testcases
@@ -91,6 +94,38 @@ def _response(
 
 
 class Asr540SettingsTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
+    @patch("lisa.sut_orchestrator.azure.platform_.DefaultAzureCredential")
+    @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")
+    def test_runbook_uses_only_cli_credential_with_selected_tenant(
+        self, cli: Mock, ambient: Mock, subscriptions: Mock
+    ) -> None:
+        runbook = (
+            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
+        )
+        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        tenant = "11111111-2222-3333-4444-555555555555"
+        resolved = replace_variables(
+            data, load_variables(data, [f"asr_tenant_id:{tenant}"])
+        )
+        platform = object.__new__(AzurePlatform)
+        platform._azure_runbook = AzurePlatformSchema.from_dict(
+            resolved["platform"][0]["azure"]
+        )
+        platform._log = Mock()
+        platform._credentials = {}
+        platform.subscription_id = "sub"
+        platform.cloud = Mock()
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com"
+        platform._initialize_credential()
+        cli.assert_called_once_with(
+            logger=platform._log,
+            tenant_id=tenant,
+            additionally_allowed_tenants=None,
+        )
+        ambient.assert_not_called()
+        self.assertIs(cli.return_value, platform.credential)
+
     @patch("lisa.microsoft.testsuites.azure.asr_540._Scenario")
     def test_framework_entrypoint_uses_environment_platform(
         self, scenario: Mock
@@ -268,6 +303,23 @@ class Asr540SettingsTestCase(TestCase):
 
 
 class Asr540ArmTestCase(TestCase):
+    @patch("lisa.microsoft.testsuites.azure.asr_540.check_cancelled")
+    def test_cancellation_during_token_acquisition_never_submits(
+        self, cancelled: Mock
+    ) -> None:
+        cancelled.side_effect = [None, LisaException("cancelled")]
+        with self.assertRaisesRegex(LisaException, "cancelled"):
+            self.arm.request("POST", "/test")
+        self.arm.platform.credential.get_token.assert_called_once()
+        self.arm.session.request.assert_not_called()
+        cancelled.reset_mock(side_effect=True)
+        cancelled.side_effect = LisaException("cancelled")
+        self.arm.session.request.return_value = _response(200, {})
+        with self.arm.cleanup_mode():
+            self.arm.request("POST", "/test")
+        cancelled.assert_not_called()
+        self.arm.session.request.assert_called_once()
+
     def setUp(self) -> None:
         sleeper = patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
         sleeper.start()
@@ -366,6 +418,20 @@ class Asr540ArmTestCase(TestCase):
         self.assertEqual("GET", poll.args[0])
         self.assertIn("/network?api-version=network-version", poll.args[1])
 
+    def test_resource_poll_requires_explicit_provisioning_success(self) -> None:
+        empty = _response(200, {})
+        empty.content = b""
+        self.arm.session.request.side_effect = [
+            _response(201, {"properties": {"provisioningState": "Updating"}}),
+            _response(204, {}),
+            empty,
+            _response(200, {}),
+            _response(200, {"status": "Succeeded"}),
+            _response(200, {"properties": {"provisioningState": "Succeeded"}}),
+        ]
+        self.arm.operation("PATCH", "/network")
+        self.assertEqual(6, self.arm.session.request.call_count)
+
     def test_initial_provisioning_failure_without_poll_headers_is_rejected(
         self,
     ) -> None:
@@ -432,7 +498,7 @@ class Asr540ArmTestCase(TestCase):
         )
         with patch(
             "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
-            side_effect=[None, None, LisaException("cancelled")],
+            side_effect=[None, None, None, LisaException("cancelled")],
         ), patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep") as sleep:
             with self.assertRaisesRegex(LisaException, "cancelled"):
                 self.arm.get("/test")
@@ -721,7 +787,7 @@ class Asr540ArmTestCase(TestCase):
 
     @patch(
         "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
-        side_effect=[None, LisaException("Tasks are cancelled")],
+        side_effect=[None, None, LisaException("Tasks are cancelled")],
     )
     def test_normal_operation_polling_remains_cancellable(
         self, cancelled: Mock
@@ -732,7 +798,7 @@ class Asr540ArmTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "cancelled"):
             self.arm.operation("POST", "/test")
         self.arm.session.request.assert_called_once()
-        self.assertEqual(2, cancelled.call_count)
+        self.assertEqual(3, cancelled.call_count)
 
     @patch(
         "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
@@ -1846,6 +1912,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._network = Mock()
         self.scenario._attach = Mock()
         self.scenario._validate = Mock()
+        self.scenario.arm.get.return_value = {"tags": {"lisa-asr-540-run": "run"}}
         for vm_id, network, subnet in (
             ("/source", self.scenario.settings.test_network_id, "default"),
             ("/test", "/wrong-network", "default"),
@@ -1863,6 +1930,16 @@ class Asr540ScenarioTestCase(TestCase):
         )
         self.scenario._test_failover()
         self.scenario._validate.assert_called_once()
+
+    def test_normal_test_failover_cleanup_requires_current_ownership(self) -> None:
+        for tags in (None, {}, {"lisa-asr-540-run": "other"}):
+            self.scenario.arm.get.return_value = {"tags": tags}
+            with self.assertRaisesRegex(LisaException, "unowned"):
+                self.scenario._clean_test_failover()
+        self.scenario.arm.operation.assert_not_called()
+        self.scenario.arm.get.return_value = {"tags": {"lisa-asr-540-run": "run"}}
+        self.scenario._clean_test_failover()
+        self.scenario.arm.operation.assert_called_once()
 
     def test_source_reboot_requires_changed_boot_id_before_validation(self) -> None:
         self.scenario.source = Mock()
@@ -2056,6 +2133,7 @@ class Asr540ScenarioTestCase(TestCase):
             _response(
                 200, {"properties": {"allowedOperations": ["TestFailoverCleanup"]}}
             ),
+            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
             accepted,
             running,
             succeeded,
@@ -2264,6 +2342,109 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.platform_.check_cancelled")
+    def test_cancellation_after_bootstrap_ownership_check_retains_group(
+        self, cancelled: Mock
+    ) -> None:
+        cancelled.side_effect = LisaException("cancelled")
+        self.platform._cleanup()
+        self.groups.get.assert_called_once_with("bootstrap")
+        self.groups.begin_delete.assert_not_called()
+        self.assertFalse(self.platform._isolated_delete_failures)
+        self.assertEqual("always", self.platform.runbook.keep_environment)
+
+    @patch("lisa.sut_orchestrator.azure.platform_.check_cancelled")
+    def test_cancellation_during_group_checks_retains_without_delete_failure(
+        self, cancelled: Mock
+    ) -> None:
+        self.groups.check_existence.return_value = True
+        cancelled.side_effect = LisaException("cancelled")
+        self.platform._delete_isolated_source_group("source-one")
+        self.groups.begin_delete.assert_not_called()
+        self.assertFalse(self.platform._isolated_delete_failures)
+        self.assertEqual("always", self.platform.runbook.keep_environment)
+
+    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
+    def test_bootstrap_ownership_rechecked_after_creation(
+        self, create: Mock, client: Mock
+    ) -> None:
+        self.platform.runbook.get_extended_runbook.return_value = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        self.platform._initialize_credential = Mock()
+        self.platform.credential = Mock()
+        client.return_value.resource_groups.get.return_value.tags = {
+            "lisa-isolated-run": "other"
+        }
+        with self.assertRaisesRegex(LisaException, "unowned isolated"):
+            self.platform._initialize()
+        self.assertTrue(self.platform._isolated_preparation_failures)
+
+    @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
+    @patch("lisa.sut_orchestrator.azure.platform_.get_environment_context")
+    def test_source_ownership_rechecked_before_vm_deployment(
+        self, context: Mock, create: Mock
+    ) -> None:
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        self.platform.credential = Mock()
+        self.platform.subscription_id = "sub"
+        self.platform.cloud = Mock()
+        self.platform.resource_group_managed_by = ""
+        self.groups.get.side_effect = [
+            ResourceNotFoundError("new group"),
+            Mock(tags={"lisa-isolated-run": "other"}),
+        ]
+        self.platform._create_deployment_parameters = Mock(
+            return_value=("centralus", {})
+        )
+        self.platform._deploy = Mock()
+        with self.assertRaisesRegex(LisaException, "unowned isolated"):
+            self.platform._deploy_environment(Mock(id=7), Mock())
+        self.platform._deploy.assert_not_called()
+
+    @patch("lisa.sut_orchestrator.azure.common.copy_vhd_to_storage")
+    @patch("lisa.sut_orchestrator.azure.common.check_or_create_storage_account")
+    @patch("lisa.sut_orchestrator.azure.common._generate_sas_token_for_vhd")
+    @patch("lisa.sut_orchestrator.azure.common.get_vhd_details")
+    def test_isolated_plain_blob_artifacts_use_bootstrap_staging(
+        self, details: Mock, sas: Mock, create: Mock, copy_vhd: Mock
+    ) -> None:
+        for isolated, already_staged in ((True, False), (True, True), (False, False)):
+            platform = Mock(subscription_id="sub")
+            platform._azure_runbook = AzurePlatformSchema(
+                subscription_id="sub",
+                isolated_shared_resources=isolated,
+                shared_resource_group_name="bootstrap",
+            )
+            account = get_storage_account_name(
+                "sub", "centralus", type_="t", namespace="bootstrap" if isolated else ""
+            )
+            details.return_value = {
+                "subscription": "sub",
+                "location": "centralus",
+                "account_name": account if already_staged else "artifact",
+            }
+            sas.return_value = (
+                "https://artifact.blob.core.windows.net/images/os.vhd"
+                "?sv=2020-04-08&se=2030-01-01&sig=mock"
+            )
+            copy_vhd.return_value = "https://staged/blob.vhd"
+            source = "https://artifact.blob.core.windows.net/images/os.vhd"
+            result = get_deployable_storage_path(platform, source, "centralus", Mock())
+            if isolated and not already_staged:
+                self.assertEqual(copy_vhd.return_value, result)
+                self.assertEqual(account, copy_vhd.call_args.args[1])
+                self.assertEqual("bootstrap", create.call_args.args[4])
+            else:
+                self.assertEqual(source, result)
+                create.assert_not_called()
+                copy_vhd.assert_not_called()
+            create.reset_mock()
+            copy_vhd.reset_mock()
+
     def setUp(self) -> None:
         self.platform = object.__new__(AzurePlatform)
         self.platform._log = Mock()
@@ -2575,6 +2756,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         platform.credential = Mock()
         platform._log = Mock()
         platform._initialize_credential = Mock()
+        client.return_value.resource_groups.get.side_effect = lambda name: Mock(
+            tags={"lisa-isolated-run": name[len("lisa-isolated-") :]}
+        )
         platform._initialize()
         self.assertTrue(runbook.shared_resource_group_name.startswith("lisa-isolated-"))
         self.assertIn("lisa-isolated-run", runbook.resource_group_tags)

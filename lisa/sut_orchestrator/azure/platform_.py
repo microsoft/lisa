@@ -109,7 +109,7 @@ from lisa.util import (
     truncate_keep_prefix,
 )
 from lisa.util.logger import Logger, get_logger
-from lisa.util.parallel import run_in_parallel
+from lisa.util.parallel import check_cancelled, run_in_parallel
 from lisa.util.perf_timer import create_timer
 from lisa.util.shell import wait_tcp_port_ready
 
@@ -736,6 +736,13 @@ class AzurePlatform(Platform):
                         managed_by=self.resource_group_managed_by,
                         resource_group_tags=self._azure_runbook.resource_group_tags,
                     )
+                    if self._azure_runbook.isolated_shared_resources:
+                        if not self._check_isolated_group_ownership(
+                            resource_group_name
+                        ):
+                            raise LisaException(
+                                "Created isolated source group is absent"
+                            )
                 else:
                     log.info(f"reusing resource group: [{resource_group_name}]")
                 preparing = False
@@ -836,6 +843,8 @@ class AzurePlatform(Platform):
             groups = self._rm_client.resource_groups
             if not groups.check_existence(group_name):
                 return
+            if self._isolated_cleanup_cancelled():
+                return
             wait_operation(
                 groups.begin_delete(group_name),
                 failure_identity=f"delete isolated source group {group_name}",
@@ -857,6 +866,14 @@ class AzurePlatform(Platform):
         if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
             raise LisaException("Refusing to use or delete an unowned isolated group")
         return True
+
+    def _isolated_cleanup_cancelled(self) -> bool:
+        try:
+            check_cancelled()
+        except LisaException:
+            self.runbook.keep_environment = constants.ENVIRONMENT_KEEP_ALWAYS
+            return True
+        return False
 
     def _cleanup(self) -> None:
         group_name = getattr(self, "_isolated_shared_resource_group", "")
@@ -895,6 +912,8 @@ class AzurePlatform(Platform):
             return
         if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
             raise LisaException("Refusing to delete an unowned bootstrap group")
+        if self._isolated_cleanup_cancelled():
+            return
         wait_operation(
             groups.begin_delete(group_name),
             failure_identity="delete isolated bootstrap resource group",
@@ -1437,6 +1456,11 @@ class AzurePlatform(Platform):
                 azure_runbook.resource_group_managed_by,
                 azure_runbook.resource_group_tags,
             )
+            if azure_runbook.isolated_shared_resources:
+                if not self._check_isolated_group_ownership(
+                    azure_runbook.shared_resource_group_name
+                ):
+                    raise LisaException("Created isolated bootstrap group is absent")
         except Exception:
             if (
                 azure_runbook.isolated_shared_resources

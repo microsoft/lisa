@@ -2980,6 +2980,16 @@ def get_deployable_storage_path(
     if not vhd_path:
         return ""
 
+    storage_name = get_storage_account_name(
+        subscription_id=platform.subscription_id,
+        location=location,
+        type_="t",
+        namespace=(
+            platform._azure_runbook.shared_resource_group_name
+            if platform._azure_runbook.isolated_shared_resources
+            else ""
+        ),
+    )
     matches = SAS_URL_PATTERN.match(vhd_path)
     if not matches:
         vhd_details = get_vhd_details(platform, vhd_path)
@@ -2987,6 +2997,10 @@ def get_deployable_storage_path(
         if (
             location == vhd_location
             and vhd_details["subscription"] == platform.subscription_id
+            and (
+                not platform._azure_runbook.isolated_shared_resources
+                or vhd_details["account_name"] == storage_name
+            )
         ):
             return vhd_path
         else:
@@ -3004,17 +3018,6 @@ def get_deployable_storage_path(
         log.debug("found the vhd is a sas url, it may need to be copied.")
 
     original_vhd_path = vhd_path
-
-    storage_name = get_storage_account_name(
-        subscription_id=platform.subscription_id,
-        location=location,
-        type_="t",
-        namespace=(
-            platform._azure_runbook.shared_resource_group_name
-            if platform._azure_runbook.isolated_shared_resources
-            else ""
-        ),
-    )
 
     check_or_create_storage_account(
         platform.credential,

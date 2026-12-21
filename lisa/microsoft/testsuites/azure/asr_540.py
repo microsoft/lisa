@@ -298,6 +298,10 @@ class _Arm:
             cancellable=self._cleanup_deadline is None,
         )
 
+    def _check_cancelled(self) -> None:
+        if self._cleanup_deadline is None:
+            check_cancelled()
+
     def request(
         self,
         method: str,
@@ -319,8 +323,7 @@ class _Arm:
         client_request_id = str(uuid.uuid4())
         attempt = 0
         while True:
-            if self._cleanup_deadline is None:
-                check_cancelled()
+            self._check_cancelled()
             if time.monotonic() >= deadline:
                 raise LisaException("Timed out waiting for ARM request")
             token = self.platform.credential.get_token(f"{self.endpoint}/.default")
@@ -331,6 +334,7 @@ class _Arm:
             started = time.monotonic()
             self._log_http("request", method, url, client_request_id, attempt=attempt)
             try:
+                self._check_cancelled()
                 response = self.session.request(
                     method,
                     url,
@@ -444,6 +448,7 @@ class _Arm:
         response = self.request(method, resource, body, version, deadline=deadline)
         async_operation_url = response.headers.get("Azure-AsyncOperation")
         polling_url = async_operation_url or response.headers.get("Location")
+        resource_poll = False
         if method in ("PUT", "PATCH") and response.content:
             result = response.json()
             state = result.get("properties", {}).get("provisioningState")
@@ -451,6 +456,7 @@ class _Arm:
                 raise LisaException(f"ARM provisioning failed: {json.dumps(result)}")
             if not polling_url and state and state != "Succeeded":
                 polling_url = resource
+                resource_poll = True
         if polling_url:
 
             def complete() -> bool:
@@ -458,8 +464,10 @@ class _Arm:
                 self._sleep(_retry_after(response.headers), deadline)
                 response = self.request("GET", polling_url, version=version)
                 if response.status_code == 204:
-                    return not async_operation_url
+                    return not async_operation_url and not resource_poll
                 if not response.content:
+                    if resource_poll:
+                        return False
                     if not async_operation_url and response.status_code in (200, 202):
                         return bool(response.status_code == 200)
                     raise LisaException(
@@ -469,7 +477,9 @@ class _Arm:
                 result = response.json()
                 properties = result.get("properties", {})
                 state = (
-                    result.get("status")
+                    properties.get("provisioningState")
+                    if resource_poll
+                    else result.get("status")
                     or properties.get("state")
                     or properties.get("provisioningState")
                 )
@@ -477,6 +487,7 @@ class _Arm:
                     raise LisaException(f"ASR operation failed: {json.dumps(result)}")
                 return state == "Succeeded" or (
                     not async_operation_url
+                    and not resource_poll
                     and not state
                     and response.status_code == 200
                 )
@@ -1414,9 +1425,11 @@ class _Scenario:
             'blkid -p "$path" >/dev/null 2>&1 || probe=$?\n'
             'test "$probe" = 2 || exit 1\n'
             f'mkfs.ext4 -L {self.run_id} "$path" && mkdir -p {self.mount} && '
-            f'mount "$path" {self.mount} && '
+            f'mount "$path" {self.mount} || exit 1\n'
+            'disk_uuid=$(blkid -s UUID -o value "$path") || exit 1\n'
+            'test -n "$disk_uuid" || exit 1\n'
             f"printf 'UUID=%s {self.mount} ext4 defaults,nofail 0 2\\n' "
-            '"$(blkid -s UUID -o value "$path")" >> /etc/fstab && sync',
+            '"$disk_uuid" >> /etc/fstab && sync',
         )
         self._write_data(self.source, "source")
 
@@ -1617,6 +1630,7 @@ class _Scenario:
         self._clean_test_failover()
 
     def _clean_test_failover(self) -> None:
+        self._check_recovery_ownership()
         self.arm.operation(
             "POST",
             self.item_id + "/testFailoverCleanup",
@@ -1756,16 +1770,17 @@ class _Scenario:
                     self.arm.operation(method, resource + suffix, body)
         self.arm.operation("DELETE", self.vault_id, version=_VAULT_VERSION)
 
+    def _check_recovery_ownership(self) -> None:
+        group = self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True)
+        if (
+            not group
+            or (group.get("tags") or {}).get("lisa-asr-540-run") != self.run_id
+        ):
+            raise LisaException("Refusing to clean up an unowned recovery group")
+
     def _cleanup_resources(self) -> None:
         if self.recovery_rg_created or self.protection_started:
-            group = self.arm.get(
-                self.recovery_rg, _RESOURCE_VERSION, allow_missing=True
-            )
-            if (
-                not group
-                or group.get("tags", {}).get("lisa-asr-540-run") != self.run_id
-            ):
-                raise LisaException("Refusing to clean up an unowned recovery group")
+            self._check_recovery_ownership()
         errors = []
         for node in self.nodes:
             try:

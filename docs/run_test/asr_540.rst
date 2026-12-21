@@ -70,6 +70,13 @@ ASR replication, failover, commit, switch-protection and disable operations.
 The controller's local credentials and input image are prerequisites, not
 reusable test infrastructure.
 
+The supplied preview runbook explicitly selects ``AzureCliCredential`` rather
+than an ambient default credential chain. Use an already authorized Azure CLI
+profile and pass its approved tenant UUID with ``asr_tenant_id``; wildcard
+cross-tenant authentication is disabled. It does not log in or change the CLI's
+active subscription. Service-principal or other credential providers require a
+separately reviewed runbook, not implicit fallback from this one.
+
 Use an immutable image whose OS release and selected kernel are supported by the
 Mobility Service version actually installed by ASR. ``latest`` can contain a
 kernel newer than that agent supports. The image must retain a working Azure
@@ -83,7 +90,7 @@ provisioning private-key path, source ``location``, candidate
 
 .. code-block:: text
 
-   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> -v asr_540_enabled:true
+   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> -v asr_tenant_id:<tenant-uuid> -v asr_540_enabled:true
 
 ``asr_540_enabled=true`` is required. The runbook's testcase filter is disabled
 by default, before a runner or Azure platform is initialized; the testcase also
@@ -112,8 +119,10 @@ Oracle Linux, AlmaLinux and Rocky Linux. This is preview harness coverage,
 not a declaration that every release/kernel is supported by ASR. The previously
 completed live pilot used Ubuntu 22.04; other distro paths require live
 validation. Images need Bash, core utilities, util-linux and ``mkfs.ext4``.
-Scratch-disk discovery uses the newly attached disk's SCSI LUN and excludes
-all disks present before attachment, without requiring Azure udev symlinks.
+Scratch-disk discovery requires the newly attached disk's Azure SCSI
+``/dev/disk/azure/scsi1/lun<LUN>`` symlink and excludes all disks present before
+attachment. Missing links, failed mount/signature probes or an unreadable/empty
+filesystem UUID stop preparation without persisting an invalid mount.
 
 On Oracle Linux, preflight configures the hardware clock (RTC) to use UTC and
 verifies ``LocalRTC=no`` and, when present, ``/etc/adjtime``. This does not change

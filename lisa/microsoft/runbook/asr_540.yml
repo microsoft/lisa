@@ -19,6 +19,8 @@ variable:
   - name: asr_540_enabled
     value: false
     is_case_visible: true
+  - name: asr_tenant_id
+    value: ""
   - name: asr_recovery_location
     value: westus2
     is_case_visible: true
@@ -64,6 +66,10 @@ platform:
     keep_environment: $(keep_environment)
     azure:
       subscription_id: $(subscription_id)
+      credential:
+        type: azcli
+        tenant_id: $(asr_tenant_id)
+        allow_all_tenants: false
       deploy: true
       wait_delete: true
       create_public_address: false
