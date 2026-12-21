@@ -378,9 +378,9 @@ class RootRunner(Action):
                 index=self._runner_count,
                 case_variables=case_variables,
             )
-            runner.initialize()
             self._runners.append(runner)
             self._runner_count += 1
+            runner.initialize()
             yield runner
 
     def _submit_runner_tasks(

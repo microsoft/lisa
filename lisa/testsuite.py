@@ -67,6 +67,13 @@ def _call_with_timeout(
     except FunctionTimedOut:
         # FunctionTimedOut is a special exception. If it's not captured
         # explicitly, it will make the whole program exit.
+        environment = test_kwargs.get("environment")
+        if environment is not None and getattr(
+            getattr(environment.platform, "_azure_runbook", None),
+            "isolated_shared_resources",
+            False,
+        ):
+            environment.status = EnvironmentStatus.Bad
         raise TimeoutError(f"time out in {timeout} seconds.")
 
 

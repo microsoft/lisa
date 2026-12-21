@@ -378,8 +378,8 @@ class DeployTransformer(Transformer):
         ]
 
     def _internal_run(self) -> Dict[str, Any]:
-        platform = _load_platform(self._runbook_builder, self.type_name())
         runbook: DeployTransformerSchema = self.runbook
+        platform = _load_platform(self._runbook_builder, self.type_name(), runbook)
 
         envs = Environments()
         environment_requirement = EnvironmentSpace()
@@ -449,13 +449,21 @@ class DeleteTransformer(Transformer):
 
 
 def _load_platform(
-    runbook_builder: RunbookBuilder, transformer_name: str
+    runbook_builder: RunbookBuilder,
+    transformer_name: str,
+    deploy_runbook: Optional[DeployTransformerSchema] = None,
 ) -> AzurePlatform:
     platform = load_platform_from_builder(runbook_builder)
     assert isinstance(
         platform, AzurePlatform
     ), f"'{transformer_name}' support only Azure platform"
 
+    if deploy_runbook is not None:
+        azure = platform.runbook.get_extended_runbook(AzurePlatformSchema)
+        if azure.isolated_shared_resources:
+            azure.deploy = deploy_runbook.deploy
+            if deploy_runbook.resource_group_name:
+                azure.resource_group_name = deploy_runbook.resource_group_name
     platform.initialize()
     return platform
 

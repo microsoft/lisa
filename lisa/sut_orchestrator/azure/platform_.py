@@ -674,6 +674,12 @@ class AzurePlatform(Platform):
     def _deploy_environment(self, environment: Environment, log: Logger) -> None:
         assert self._rm_client
         assert self._azure_runbook
+        if self._azure_runbook.isolated_shared_resources and (
+            not self._azure_runbook.deploy or self._azure_runbook.resource_group_name
+        ):
+            raise LisaException(
+                "Isolation requires deployment into a generated source group"
+            )
 
         environment_context = get_environment_context(environment=environment)
         if self._azure_runbook.resource_group_name:
@@ -825,7 +831,8 @@ class AzurePlatform(Platform):
     def _delete_isolated_source_group(self, group_name: str) -> None:
         assert self._rm_client
         try:
-            self._check_isolated_group_ownership(group_name)
+            if not self._check_isolated_group_ownership(group_name):
+                return
             groups = self._rm_client.resource_groups
             if not groups.check_existence(group_name):
                 return
@@ -841,14 +848,15 @@ class AzurePlatform(Platform):
                 f"Isolated source resource group deletion failed: {group_name}"
             ) from error
 
-    def _check_isolated_group_ownership(self, group_name: str) -> None:
+    def _check_isolated_group_ownership(self, group_name: str) -> bool:
         assert self._rm_client
         try:
             group = self._rm_client.resource_groups.get(group_name)
         except ResourceNotFoundError:
-            return
+            return False
         if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
             raise LisaException("Refusing to use or delete an unowned isolated group")
+        return True
 
     def _cleanup(self) -> None:
         group_name = getattr(self, "_isolated_shared_resource_group", "")
@@ -859,6 +867,12 @@ class AzurePlatform(Platform):
                 "Isolated teardown incomplete; bootstrap retained for groups: "
                 + ", ".join(sorted(self._isolated_delete_failures))
             )
+        if self.runbook.keep_environment == constants.ENVIRONMENT_KEEP_ALWAYS:
+            self._log.warning(
+                f"Retaining isolated bootstrap group {group_name}: "
+                "keep_environment=always"
+            )
+            return
         if self._isolated_preparation_failures:
             self._log.warning(
                 f"Retaining isolated bootstrap group {group_name} after failed "

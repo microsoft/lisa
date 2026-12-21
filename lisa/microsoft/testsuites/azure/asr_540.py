@@ -20,6 +20,7 @@ from azure.core.exceptions import HttpResponseError
 from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.compute.models import RunCommandInput
+from azure.mgmt.core.polling.arm_polling import ARMPolling
 
 from lisa import (
     Environment,
@@ -29,6 +30,7 @@ from lisa import (
     TestSuite,
     TestSuiteMetadata,
     schema,
+    search_space,
     simple_requirement,
 )
 from lisa.environment import EnvironmentStatus
@@ -141,7 +143,7 @@ def _retryable_response(
     )
 
 
-def _retry_after(headers: Any) -> float:
+def _retry_after(headers: Any, default: float = 15) -> float:
     value = headers.get("Retry-After", "")
     try:
         if not value.isdigit():
@@ -154,7 +156,20 @@ def _retry_after(headers: Any) -> float:
                 max(0, (retry_date - datetime.now(timezone.utc)).total_seconds())
             )
         except (TypeError, ValueError, OverflowError):
-            return 15
+            return default
+
+
+def _sleep(delay: float, deadline: float, *, cancellable: bool = True) -> None:
+    if delay >= deadline - time.monotonic():
+        raise LisaException("Timed out: polling/retry delay exceeds remaining budget")
+    while delay > 0:
+        if cancellable:
+            check_cancelled()
+        interval = min(15, delay, max(0, deadline - time.monotonic()))
+        if interval <= 0:
+            raise LisaException("Timed out waiting for polling/retry delay")
+        time.sleep(interval)
+        delay -= interval
 
 
 def _wait(
@@ -276,19 +291,11 @@ class _Arm:
         )
 
     def _sleep(self, delay: float, deadline: float) -> None:
-        deadline = self._deadline(deadline)
-        if delay >= deadline - time.monotonic():
-            raise LisaException(
-                "Timed out: ARM polling/retry delay exceeds remaining budget"
-            )
-        while delay > 0:
-            if self._cleanup_deadline is None:
-                check_cancelled()
-            interval = min(15, delay, max(0, deadline - time.monotonic()))
-            if interval <= 0:
-                raise LisaException("Timed out waiting for ARM polling/retry delay")
-            time.sleep(interval)
-            delay -= interval
+        _sleep(
+            delay,
+            self._deadline(deadline),
+            cancellable=self._cleanup_deadline is None,
+        )
 
     def request(
         self,
@@ -436,12 +443,19 @@ class _Arm:
         response = self.request(method, resource, body, version, deadline=deadline)
         async_operation_url = response.headers.get("Azure-AsyncOperation")
         polling_url = async_operation_url or response.headers.get("Location")
+        if method in ("PUT", "PATCH") and response.content:
+            result = response.json()
+            state = result.get("properties", {}).get("provisioningState")
+            if state in ("Failed", "Canceled", "Cancelled", "SucceededWithErrors"):
+                raise LisaException(f"ARM provisioning failed: {json.dumps(result)}")
+            if not polling_url and state and state != "Succeeded":
+                polling_url = resource
         if polling_url:
 
             def complete() -> bool:
                 nonlocal response
                 self._sleep(_retry_after(response.headers), deadline)
-                response = self.request("GET", polling_url)
+                response = self.request("GET", polling_url, version=version)
                 if response.status_code == 204:
                     return not async_operation_url
                 if not response.content:
@@ -526,6 +540,8 @@ class _RunCommandRetryPolicy(RetryPolicy):  # type: ignore[misc]
                 delay = self.get_backoff_time(settings)
             if delay >= deadline - time.monotonic():
                 raise LisaException("Timed out waiting for Azure Run Command retry")
+            _sleep(delay, deadline)
+            return
         super().sleep(settings, transport, response)
 
     def send(self, request: Any) -> Any:
@@ -547,6 +563,36 @@ class _RunCommandRetryPolicy(RetryPolicy):  # type: ignore[misc]
                 options["retry_total"] = previous
 
 
+class _RunCommandPolling(ARMPolling):  # type: ignore[misc]
+    def __init__(self, deadline: float) -> None:
+        super().__init__(timeout=15, asr_deadline=deadline)
+        self.deadline = deadline
+
+    def run(self) -> None:
+        if not self.finished():
+            self._delay()
+        super().run()
+
+    def _delay(self) -> None:
+        _sleep(
+            _retry_after(self._pipeline_response.http_response.headers),
+            self.deadline,
+        )
+
+    def request_status(self, status_link: str) -> Any:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise LisaException("Timed out waiting for Azure Run Command poll")
+        self._operation_config.update(
+            connection_timeout=min(60, remaining),
+            read_timeout=min(60, remaining),
+        )
+        response = super().request_status(status_link)
+        if time.monotonic() >= self.deadline:
+            raise LisaException("Timed out waiting for Azure Run Command poll")
+        return response
+
+
 class _RunCommand:
     def __init__(self, platform: AzurePlatform, arm: _Arm) -> None:
         self.arm = arm
@@ -560,8 +606,11 @@ class _RunCommand:
             retry_policy=_RunCommandRetryPolicy(),
         )
 
-    def run(self, vm_id: str, command: str) -> str:
-        deadline = time.monotonic() + 900
+    def run(self, vm_id: str, command: str, *, deadline: Optional[float] = None) -> str:
+        deadline = min(
+            time.monotonic() + 900,
+            deadline if deadline is not None else float("inf"),
+        )
 
         def ready() -> bool:
             view = self.arm.get(
@@ -601,6 +650,7 @@ class _RunCommand:
                         "x-ms-return-client-request-id": "true",
                     },
                     asr_deadline=deadline,
+                    polling=_RunCommandPolling(deadline),
                 )
                 break
             except HttpResponseError as error:
@@ -617,7 +667,10 @@ class _RunCommand:
                 )
                 if attempt == 3 or not (busy or agent_unavailable):
                     raise
-                time.sleep(min(60, max(0, deadline - time.monotonic())))
+                _sleep(
+                    _retry_after(getattr(error.response, "headers", {}) or {}, 60),
+                    deadline,
+                )
         result = wait_operation(
             operation,
             time_out=max(1, int(deadline - time.monotonic())),
@@ -976,13 +1029,12 @@ class _Scenario:
             self.arm.operation(
                 "POST", self.source_id + "/restart", version=_COMPUTE_VERSION
             )
-            _wait(
+            self.arm.wait(
                 "the kernel preparation reboot",
                 lambda: self._command(
                     self.source, "cat /proc/sys/kernel/random/boot_id"
                 )
                 != boot_id,
-                self.settings.operation_timeout,
             )
         actual = self._command(self.source, "uname -r")
         if actual != target:
@@ -1050,11 +1102,14 @@ class _Scenario:
             properties = {
                 key: value
                 for key, value in properties.items()
-                if key not in ("provisioningState", "ipConfigurations")
+                if key
+                not in (
+                    "provisioningState",
+                    "ipConfigurations",
+                    "defaultOutboundAccess",
+                )
             }
-            properties.update(
-                {"natGateway": {"id": nat}, "defaultOutboundAccess": False}
-            )
+            properties.update({"natGateway": {"id": nat}})
             self.arm.operation(
                 "PUT", subnet_id, {"properties": properties}, _NETWORK_VERSION
             )
@@ -1098,6 +1153,14 @@ class _Scenario:
         location = source_vm["location"]
         if location == self.settings.recovery_location:
             raise LisaException("Source and recovery regions must differ")
+        disk = self.source.capability.disk
+        attached = source_vm["properties"]["storageProfile"].get("dataDisks", [])
+        if (
+            not disk
+            or not isinstance(disk.max_data_disk_count, int)
+            or len(attached) >= disk.max_data_disk_count
+        ):
+            raise LisaException("ASR requires a free managed data-disk slot")
         self.source_network_id, self.source_subnet = self._network(source_vm)
         if not self.source_network_id.lower().startswith(
             self.source_rg.lower() + "/providers/"
@@ -1305,7 +1368,7 @@ class _Scenario:
             f"{context.resource_group_name}/providers/Microsoft.Compute/"
             f"virtualMachines/{context.vm_name}"
         )
-        return self.guest.run(vm_id, command)
+        return self.guest.run(vm_id, command, deadline=self.arm._request_deadline)
 
     def _prepare_disk(self) -> None:
         self.source.mark_dirty()
@@ -1798,6 +1861,7 @@ class Asr540(TestSuite):
             disk=schema.DiskOptionSettings(
                 data_disk_type=schema.DiskType.StandardSSDLRS,
                 disk_controller_type=schema.DiskControllerType.SCSI,
+                max_data_disk_count=search_space.IntRange(min=1),
             ),
             environment_status=EnvironmentStatus.Deployed,
             remote_connection_required=False,

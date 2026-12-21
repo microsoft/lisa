@@ -63,6 +63,53 @@ def generate_runner(
 class RootRunnerCleanupTestCase(TestCase):
     @patch("lisa.runner.transformer.run")
     @patch("lisa.runner.flush_notifications")
+    def test_initialization_failure_after_platform_allocation_is_closed(
+        self, flush: MagicMock, transform: MagicMock
+    ) -> None:
+        root = object.__new__(RootRunner)
+        root._runners = []
+        root._runner_count = 0
+        root._log = MagicMock()
+        root._runbook_builder = MagicMock()
+        root._runbook_builder.resolve.return_value.testcase_raw = [{"type": "lisa"}]
+        runner = generate_runner()
+        platform = MagicMock()
+        platform.type_name.return_value = "azure"
+        platform.runbook.guest_enabled = False
+        with patch(
+            "lisa.runner.Factory.create_by_type_name", return_value=runner
+        ), patch("lisa.runners.lisa_runner.select_testcases", return_value=[]), patch(
+            "lisa.runners.lisa_runner.load_platform", return_value=platform
+        ), patch(
+            "lisa.runners.lisa_runner.load_environments",
+            side_effect=LisaException("two default nodes"),
+        ), patch(
+            "lisa.runners.lisa_runner.notifier.notify"
+        ):
+            with self.assertRaisesRegex(LisaException, "two default nodes"):
+                next(root._generate_runners(root._runbook_builder, {}))
+            platform.initialize.assert_called_once()
+            self.assertIn(runner, root._runners)
+            root._cleanup()
+        platform.cleanup.assert_called_once()
+
+    def test_shutdown_retains_inflight_isolated_environment(self) -> None:
+        runner = generate_runner()
+        runner.platform = MagicMock()
+        runner.platform._azure_runbook.isolated_shared_resources = True
+        runner.platform.runbook.keep_environment = "failed"
+        runner.environments = [MagicMock(is_in_use=True)]
+        runner._delete_environment_task = MagicMock(
+            side_effect=lambda *args: self.assertEqual(
+                "always", runner.platform.runbook.keep_environment
+            )
+        )
+        runner.close()
+        self.assertEqual("always", runner.platform.runbook.keep_environment)
+        runner.platform.cleanup.assert_called_once()
+
+    @patch("lisa.runner.transformer.run")
+    @patch("lisa.runner.flush_notifications")
     def test_cleanup_continues_after_one_runner_close_fails(
         self, flush: MagicMock, transform: MagicMock
     ) -> None:

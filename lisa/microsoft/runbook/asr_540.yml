@@ -68,7 +68,7 @@ platform:
       wait_delete: true
       create_public_address: false
       use_public_address: false
-      enable_vm_nat: true
+      enable_vm_nat: false
       isolated_shared_resources: true
     requirement:
       core_count:

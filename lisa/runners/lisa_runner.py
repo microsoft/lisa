@@ -274,9 +274,20 @@ class LisaRunner(BaseRunner):
 
     def close(self) -> None:
         if hasattr(self, "environments") and self.environments:
+            if any(
+                environment.is_in_use for environment in self.environments
+            ) and getattr(
+                getattr(self.platform, "_azure_runbook", None),
+                "isolated_shared_resources",
+                False,
+            ):
+                self.platform.runbook.keep_environment = (
+                    constants.ENVIRONMENT_KEEP_ALWAYS
+                )
             for environment in self.environments:
                 self._delete_environment_task(environment, [])
-        self.platform.cleanup()
+        if hasattr(self, "platform"):
+            self.platform.cleanup()
         super().close()
 
     def _dispatch_test_result(
