@@ -1421,6 +1421,8 @@ class _Scenario:
             "done\n"
             'test -n "$path" || { echo "Azure data-disk link unavailable"; exit 1; }\n'
             'test -b "$path" || exit 1\n'
+            'device_type=$(lsblk -dn -o TYPE "$path") || exit 1\n'
+            'test "$device_type" = disk || exit 1\n'
             "name=${path##*/}\n"
             'if printf \'%s\\n\' "$existing" | grep -Fxq "$name"; then\n'
             '  echo "Azure scratch disk resolves to an existing disk"; exit 1\n'

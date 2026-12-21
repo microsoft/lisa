@@ -317,12 +317,14 @@ grubby() {
         probe: str = "",
         uuid_mode: str = "skip",
         late_block: bool = False,
+        device_type: str = "disk",
     ) -> subprocess.CompletedProcess[str]:
         setup = (
             f"link={int(link)}\ntarget={shlex.quote(target)}\n"
             f"mount_probe={shlex.quote(probe)}\n"
             f"uuid_mode={shlex.quote(uuid_mode)}\n"
             f"late_block={int(late_block)}\n"
+            f"device_type={shlex.quote(device_type)}\n"
             "slept=0\n"
             + r"""
 test() {
@@ -336,7 +338,10 @@ test() {
 }
 readlink() { printf '%s\n' "$target"; }
 lsblk() {
-    if [ "$1" = -nr ]; then
+    if [ "$3" = TYPE ]; then
+        if [ "$device_type" = failed ]; then return 1; fi
+        printf '%s\n' "$device_type"
+    elif [ "$1" = -nr ]; then
         if [ "$mount_probe" = failed ]; then return 1; fi
         printf '%s\n' "$mount_probe"
     else
@@ -393,6 +398,15 @@ set -eu
         for link, target in ((False, "/dev/sdd"), (True, "/dev/sda"), (True, "")):
             with self.subTest(link=link, target=target):
                 result = self._run_scratch_probe(link=link, target=target)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("FORMAT", result.stdout)
+
+    def test_scratch_target_must_be_a_whole_disk(self) -> None:
+        for device_type in ("part", "lvm", "", "disk\npart", "failed"):
+            with self.subTest(device_type=device_type):
+                result = self._run_scratch_probe(
+                    target="/dev/sda1", device_type=device_type
+                )
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("FORMAT", result.stdout)
 
