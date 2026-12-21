@@ -745,6 +745,7 @@ class AzureNodeSchema:
     is_linux: Optional[bool] = None
     # Control-plane-only Windows tests do not need the OpenSSH bootstrap.
     enable_ssh: bool = True
+    # Enable the Azure Windows Recovery profile on the deployed VM.
     enable_windows_recovery: bool = False
 
     _marketplace: InitVar[Optional[AzureVmMarketplaceSchema]] = None
@@ -1157,6 +1158,11 @@ class AzureNodeArmParameter(AzureNodeSchema):
 
     @classmethod
     def from_node_runbook(cls, runbook: AzureNodeSchema) -> "AzureNodeArmParameter":
+        if runbook.enable_windows_recovery and runbook.is_linux is not False:
+            raise LisaException(
+                "'enable_windows_recovery' requires 'is_linux' to be false."
+            )
+
         parameters = runbook.to_dict()  # type: ignore
         keys_to_rename = {
             "marketplace": "marketplace_raw",
