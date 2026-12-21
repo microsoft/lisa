@@ -65,6 +65,49 @@ def generate_runner(
 
 
 class RootRunnerCleanupTestCase(TestCase):
+    def test_second_sigint_forces_teardown_even_across_nested_scopes(self) -> None:
+        script = textwrap.dedent(
+            """
+            import signal, sys
+            from lisa.runner import _cancel_on_sigint
+            previous = signal.getsignal(signal.SIGINT)
+            split = sys.argv[1] == "split"
+            first_deferred = False
+            second_deferred = False
+            with _cancel_on_sigint():
+                try:
+                    with _cancel_on_sigint(defer=True):
+                        signal.raise_signal(signal.SIGINT)
+                        first_deferred = True
+                        if not split:
+                            signal.raise_signal(signal.SIGINT)
+                            second_deferred = True
+                except KeyboardInterrupt:
+                    pass
+                if split:
+                    try:
+                        with _cancel_on_sigint(defer=True):
+                            signal.raise_signal(signal.SIGINT)
+                            second_deferred = True
+                    except KeyboardInterrupt:
+                        pass
+            assert first_deferred
+            assert not second_deferred
+            assert signal.getsignal(signal.SIGINT) == previous
+            print("Second SIGINT verified")
+            """
+        )
+        for mode in ("same", "split"):
+            result = subprocess.run(
+                [sys.executable, "-c", script, mode],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("Second SIGINT verified", result.stdout + result.stderr)
+
     def test_sigint_during_teardown_finishes_all_cleanup_and_preserves_failure(
         self,
     ) -> None:

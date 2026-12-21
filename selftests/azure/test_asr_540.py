@@ -2370,6 +2370,31 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.common.copy_vhd_to_storage")
+    @patch("lisa.sut_orchestrator.azure.common.check_or_create_storage_account")
+    def test_staged_blob_name_never_persists_signed_url_material(
+        self, create: Mock, copy_vhd: Mock
+    ) -> None:
+        self.platform.subscription_id = "sub"
+        self.platform.cloud = Mock()
+        self.platform.credential = Mock()
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub",
+            isolated_shared_resources=True,
+            shared_resource_group_name="bootstrap",
+        )
+        signed = (
+            "https://artifact.blob.core.windows.net/images/candidate.vhd"
+            "?sv=2020-04-08&se=2030-01-01&sig=private-credential-material"
+        )
+        copy_vhd.return_value = "https://staged/blob.vhd"
+        get_deployable_storage_path(self.platform, signed, "centralus", Mock())
+        self.assertEqual(signed, copy_vhd.call_args.args[2])
+        destination = copy_vhd.call_args.args[3]
+        self.assertNotIn("private-credential-material", destination)
+        self.assertNotIn("candidate", destination)
+        self.assertNotIn("sig", destination)
+
     @patch("lisa.sut_orchestrator.azure.common.get_blob_service_client")
     @patch("lisa.sut_orchestrator.azure.common.generate_user_delegation_sas_token")
     def test_source_vhd_container_lookup_never_creates_artifact_resources(

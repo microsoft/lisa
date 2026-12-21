@@ -32,11 +32,14 @@ def _cancel_on_sigint(defer: bool = False) -> Iterator[None]:
         return
     previous = signal.getsignal(signal.SIGINT)
     interrupted = False
+    # Nested teardown scopes must not reset the operator's interrupt count.
+    interrupt_count: List[int] = getattr(previous, "_lisa_sigint_count", [0])
 
     def interrupt(signum: int, frame: Any) -> None:
         nonlocal interrupted
+        interrupt_count[0] += 1
         cancel()
-        if defer:
+        if defer and interrupt_count[0] == 1:
             interrupted = True
             return
         if callable(previous):
@@ -47,6 +50,7 @@ def _cancel_on_sigint(defer: bool = False) -> Iterator[None]:
     if previous == signal.SIG_IGN:
         yield
         return
+    interrupt.__dict__["_lisa_sigint_count"] = interrupt_count
     signal.signal(signal.SIGINT, interrupt)
     try:
         yield

@@ -3030,7 +3030,7 @@ def get_deployable_storage_path(
         log,
     )
 
-    normalized_vhd_name = constants.NORMALIZE_PATTERN.sub("-", vhd_path)
+    normalized_vhd_name = hashlib.sha256(vhd_path.encode("utf-8")).hexdigest()
     year = matches["year"] if matches["year"] else "9999"
     month = matches["month"] if matches["month"] else "01"
     day = matches["day"] if matches["day"] else "01"
