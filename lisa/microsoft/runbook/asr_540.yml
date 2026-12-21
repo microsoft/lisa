@@ -28,6 +28,33 @@ variable:
   - name: asr_required_kernel
     value: default
     is_case_visible: true
+  - name: asr_primary_container_id
+    value: ""
+    is_case_visible: true
+  - name: asr_recovery_container_id
+    value: ""
+    is_case_visible: true
+  - name: asr_policy_id
+    value: ""
+    is_case_visible: true
+  - name: asr_primary_cache_id
+    value: ""
+    is_case_visible: true
+  - name: asr_recovery_cache_id
+    value: ""
+    is_case_visible: true
+  - name: asr_recovery_network_id
+    value: ""
+    is_case_visible: true
+  - name: asr_test_network_id
+    value: ""
+    is_case_visible: true
+  - name: asr_recovery_subnet
+    value: ""
+    is_case_visible: true
+  - name: asr_test_subnet
+    value: ""
+    is_case_visible: true
 concurrency: 1
 notifier:
   - type: html
@@ -56,3 +83,4 @@ testcase:
       name: verify_asr_540
       maturity: preview
     select_action: include
+    enabled: $(asr_540_enabled)

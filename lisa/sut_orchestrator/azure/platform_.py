@@ -685,11 +685,16 @@ class AzurePlatform(Platform):
             resource_group_name = truncate_keep_prefix(
                 f"{normalized_name}-e{environment.id}", 80
             )
+            if self._azure_runbook.isolated_shared_resources:
+                resource_group_name = (
+                    f"{normalized_name[:32]}-{self._isolated_run_id}-e{environment.id}"
+                )
             environment_context.resource_group_is_specified = True
 
         environment_context.resource_group_name = resource_group_name
         if self._azure_runbook.isolated_shared_resources:
             self._isolated_environment_groups.add(resource_group_name)
+            self._check_isolated_group_ownership(resource_group_name)
 
         if self._azure_runbook.dry_run:
             log.info(f"dry_run: {self._azure_runbook.dry_run}")
@@ -778,6 +783,8 @@ class AzurePlatform(Platform):
             )
         else:
             assert self._rm_client
+            if self._azure_runbook.isolated_shared_resources:
+                self._check_isolated_group_ownership(resource_group_name)
             az_rg_exists = self._rm_client.resource_groups.check_existence(
                 resource_group_name
             )
@@ -794,12 +801,24 @@ class AzurePlatform(Platform):
                 )
             except Exception as e:
                 log.debug(f"exception on delete resource group: {e}")
-            if delete_operation and self._azure_runbook.wait_delete:
+            if delete_operation and (
+                self._azure_runbook.wait_delete
+                or self._azure_runbook.isolated_shared_resources
+            ):
                 wait_operation(
                     delete_operation, failure_identity="delete resource group"
                 )
             else:
                 log.debug("not wait deleting")
+
+    def _check_isolated_group_ownership(self, group_name: str) -> None:
+        assert self._rm_client
+        try:
+            group = self._rm_client.resource_groups.get(group_name)
+        except ResourceNotFoundError:
+            return
+        if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
+            raise LisaException("Refusing to use or delete an unowned isolated group")
 
     def _cleanup(self) -> None:
         group_name = getattr(self, "_isolated_shared_resource_group", "")
@@ -1316,6 +1335,13 @@ class AzurePlatform(Platform):
         )
         assert azure_runbook, "platform runbook cannot be empty"
         self._azure_runbook = azure_runbook
+        if azure_runbook.isolated_shared_resources and (
+            azure_runbook.resource_group_name or not azure_runbook.deploy
+        ):
+            raise LisaException(
+                "isolated_shared_resources requires deploy=true and generated "
+                "source resource groups"
+            )
 
         self.subscription_id = azure_runbook.subscription_id
         self.cloud = azure_runbook.cloud

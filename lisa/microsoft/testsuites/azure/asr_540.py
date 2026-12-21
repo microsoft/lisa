@@ -11,6 +11,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
 from urllib.parse import urlparse
 
@@ -140,6 +141,22 @@ def _retryable_response(
     )
 
 
+def _retry_after(headers: Any) -> float:
+    value = headers.get("Retry-After", "")
+    try:
+        if not value.isdigit():
+            raise ValueError()
+        return float(int(value))
+    except (ValueError, OverflowError):
+        try:
+            retry_date = parsedate_to_datetime(value)
+            return float(
+                max(0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+            )
+        except (TypeError, ValueError, OverflowError):
+            return 15
+
+
 def _wait(
     description: str,
     action: Callable[[], _T],
@@ -159,10 +176,10 @@ def _wait(
         if time.monotonic() >= deadline:
             raise LisaException(f"Timed out waiting for {description}")
         value = action()
-        if value:
-            return value
         if time.monotonic() >= deadline:
             raise LisaException(f"Timed out waiting for {description}")
+        if value:
+            return value
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
 
 
@@ -176,6 +193,7 @@ class _Arm:
         self.endpoint = platform.cloud.endpoints.resource_manager.rstrip("/")
         self.session = requests.Session()
         self._cleanup_deadline: Optional[float] = None
+        self._request_deadline: Optional[float] = None
 
     def _log_http(
         self,
@@ -218,13 +236,40 @@ class _Arm:
         finally:
             self._cleanup_deadline = previous
 
-    def wait(self, description: str, action: Callable[[], _T]) -> _T:
-        return _wait(
-            description,
-            action,
-            self.timeout,
-            cancellable=self._cleanup_deadline is None,
-            deadline=self._cleanup_deadline,
+    def wait(
+        self,
+        description: str,
+        action: Callable[[], _T],
+        *,
+        deadline: Optional[float] = None,
+    ) -> _T:
+        previous = self._request_deadline
+        self._request_deadline = self._deadline(deadline)
+        try:
+            return _wait(
+                description,
+                action,
+                self.timeout,
+                cancellable=self._cleanup_deadline is None,
+                deadline=self._request_deadline,
+            )
+        finally:
+            self._request_deadline = previous
+
+    def _deadline(self, deadline: Optional[float] = None) -> float:
+        return min(
+            [
+                time.monotonic() + self.timeout,
+                *(
+                    value
+                    for value in (
+                        deadline,
+                        self._request_deadline,
+                        self._cleanup_deadline,
+                    )
+                    if value is not None
+                ),
+            ]
         )
 
     def request(
@@ -234,15 +279,15 @@ class _Arm:
         body: Optional[Dict[str, Any]] = None,
         version: str = _ASR_VERSION,
         allow_missing: bool = False,
+        *,
+        deadline: Optional[float] = None,
     ) -> requests.Response:
         url = resource if resource.startswith("https://") else self.endpoint + resource
         if urlparse(url).netloc != urlparse(self.endpoint).netloc:
             raise LisaException("Refusing to send Azure credentials outside ARM")
         if "api-version=" not in url:
             url += ("&" if "?" in url else "?") + f"api-version={version}"
-        deadline = time.monotonic() + self.timeout
-        if self._cleanup_deadline is not None:
-            deadline = min(deadline, self._cleanup_deadline)
+        deadline = self._deadline(deadline)
         readiness_deadline = min(deadline, time.monotonic() + 300)
         transport_failures = 0
         client_request_id = str(uuid.uuid4())
@@ -317,13 +362,15 @@ class _Arm:
             )
             if not retryable or time.monotonic() >= retry_deadline:
                 break
-            time.sleep(
-                min(
-                    30,
-                    max(1, int(response.headers.get("Retry-After", "15"))),
-                    max(0, retry_deadline - time.monotonic()),
+            delay = _retry_after(response.headers)
+            if delay >= retry_deadline - time.monotonic():
+                raise LisaException(
+                    "Timed out: ARM Retry-After exceeds remaining budget: "
+                    + response.text
                 )
-            )
+            time.sleep(delay)
+        if time.monotonic() >= deadline:
+            raise LisaException("Timed out waiting for ARM request")
         if allow_missing and response.status_code == 404:
             return response
         if not 200 <= response.status_code < 300:
@@ -334,10 +381,19 @@ class _Arm:
         return response
 
     def get(
-        self, resource: str, version: str = _ASR_VERSION, allow_missing: bool = False
+        self,
+        resource: str,
+        version: str = _ASR_VERSION,
+        allow_missing: bool = False,
+        *,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         response = self.request(
-            "GET", resource, version=version, allow_missing=allow_missing
+            "GET",
+            resource,
+            version=version,
+            allow_missing=allow_missing,
+            deadline=deadline,
         )
         return (
             {} if response.status_code == 404 else cast(Dict[str, Any], response.json())
@@ -358,7 +414,8 @@ class _Arm:
         body: Optional[Dict[str, Any]] = None,
         version: str = _ASR_VERSION,
     ) -> None:
-        response = self.request(method, resource, body, version)
+        deadline = time.monotonic() + self.timeout
+        response = self.request(method, resource, body, version, deadline=deadline)
         async_operation_url = response.headers.get("Azure-AsyncOperation")
         polling_url = async_operation_url or response.headers.get("Location")
         if polling_url:
@@ -366,7 +423,7 @@ class _Arm:
             def complete() -> bool:
                 response = self.request("GET", polling_url)
                 if response.status_code == 204:
-                    return True
+                    return not async_operation_url
                 if not response.content:
                     if not async_operation_url and response.status_code in (200, 202):
                         return bool(response.status_code == 200)
@@ -384,10 +441,12 @@ class _Arm:
                 if state in ("Failed", "Canceled", "Cancelled", "SucceededWithErrors"):
                     raise LisaException(f"ASR operation failed: {json.dumps(result)}")
                 return state == "Succeeded" or (
-                    not state and response.status_code == 200
+                    not async_operation_url
+                    and not state
+                    and response.status_code == 200
                 )
 
-            self.wait(resource, complete)
+            self.wait(resource, complete, deadline=deadline)
         elif response.status_code == 202:
             raise LisaException(f"ARM accepted {resource} without a polling URL")
 
@@ -428,9 +487,34 @@ class _RequestLoggingPolicy(SansIOHTTPPolicy):  # type: ignore[misc]
 
 
 class _RunCommandRetryPolicy(RetryPolicy):  # type: ignore[misc]
+    def configure_retries(self, options: Any) -> Any:
+        deadline = options.pop("asr_deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LisaException("Timed out waiting for Azure Run Command")
+            options["timeout"] = min(options.get("timeout", self.timeout), remaining)
+        settings = super().configure_retries(options)
+        settings["asr_deadline"] = deadline
+        return settings
+
+    def sleep(self, settings: Any, transport: Any, response: Any = None) -> None:
+        deadline = settings.get("asr_deadline")
+        if deadline is not None:
+            delay = self.get_retry_after(response) if response else None
+            if delay is None:
+                delay = self.get_backoff_time(settings)
+            if delay >= deadline - time.monotonic():
+                raise LisaException("Timed out waiting for Azure Run Command retry")
+        super().sleep(settings, transport, response)
+
     def send(self, request: Any) -> Any:
+        deadline = request.context.options.get("asr_deadline")
         if request.http_request.method != "POST":
-            return super().send(request)
+            result = super().send(request)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise LisaException("Timed out waiting for Azure Run Command poll")
+            return result
         options = request.context.options
         previous = options.get("retry_total")
         options["retry_total"] = 0
@@ -460,7 +544,9 @@ class _RunCommand:
         deadline = time.monotonic() + 900
 
         def ready() -> bool:
-            view = self.arm.get(vm_id + "/instanceView", _COMPUTE_VERSION)
+            view = self.arm.get(
+                vm_id + "/instanceView", _COMPUTE_VERSION, deadline=deadline
+            )
             return any(
                 status.get("code") == "PowerState/running"
                 for status in view.get("statuses", [])
@@ -494,6 +580,7 @@ class _RunCommand:
                         "x-ms-client-request-id": client_request_id,
                         "x-ms-return-client-request-id": "true",
                     },
+                    asr_deadline=deadline,
                 )
                 break
             except HttpResponseError as error:
@@ -516,6 +603,8 @@ class _RunCommand:
             time_out=max(1, int(deadline - time.monotonic())),
             failure_identity="ASR guest Run Command",
         )
+        if time.monotonic() >= deadline:
+            raise LisaException("Timed out waiting for Azure Run Command")
         values = (result or {}).get("value", [])
         diagnostics = (
             f"VM: {vm_id}; command: {command}; " f"guest result: {json.dumps(values)}"
@@ -987,7 +1076,6 @@ class _Scenario:
                 "Runtime ASR requires a disposable LISA VM, "
                 "isolated_shared_resources=true and keep_environment=failed"
             )
-        self._check_guest()
         source_vm = self._vm(self.source_id)
         location = source_vm["location"]
         if location == self.settings.recovery_location:
@@ -998,8 +1086,20 @@ class _Scenario:
         ):
             raise LisaException("Runtime ASR requires a LISA-owned source network")
         self._check_bootstrap_ownership()
+        source_group = self.arm.get(self.source_rg, _RESOURCE_VERSION)
+        if source_group.get("tags", {}).get("lisa-isolated-run") != self.bootstrap_tag:
+            raise LisaException("Refusing to modify an unowned source group")
         if self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True):
             raise LisaException("Refusing to reuse an existing recovery resource group")
+        self._runtime_network(
+            self.source_rg,
+            location,
+            self.name,
+            "",
+            self.source_network_id,
+            self.source_subnet,
+        )
+        self._check_guest()
         self.recovery_rg_created = True
         self.arm.operation(
             "PUT",
@@ -1009,14 +1109,6 @@ class _Scenario:
                 "tags": {"lisa-asr-540-run": self.run_id},
             },
             _RESOURCE_VERSION,
-        )
-        self._runtime_network(
-            self.source_rg,
-            location,
-            self.name,
-            "",
-            self.source_network_id,
-            self.source_subnet,
         )
         self.settings.recovery_network_id = self._runtime_network(
             self.recovery_rg, self.settings.recovery_location, "recovery", "10.214"
@@ -1527,6 +1619,7 @@ class _Scenario:
         )
 
     def _cleanup(self) -> None:
+        check_cancelled()
         with self.arm.cleanup_mode():
             self._cleanup_resources()
 
@@ -1628,7 +1721,12 @@ class _Scenario:
                 ),
             )
             self._phase("disable_replication_and_cleanup", self._cleanup)
+        except SkippedException:
+            if self.recovery_rg_created or self.protection_started:
+                self.environment.status = EnvironmentStatus.Bad
+            raise
         except Exception:
+            self.environment.status = EnvironmentStatus.Bad
             self.log.exception(
                 "ASR run failed; run-owned source, vault and infrastructure retained "
                 "for investigation. Use asr_540.json and request IDs for cleanup."

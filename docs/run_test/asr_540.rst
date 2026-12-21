@@ -85,7 +85,9 @@ provisioning private-key path, source ``location``, candidate
 
    lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> -v asr_540_enabled:true
 
-``asr_540_enabled=true`` is required. ``asr_recovery_location`` defaults to
+``asr_540_enabled=true`` is required. The runbook's testcase filter is disabled
+by default, before a runner or Azure platform is initialized; the testcase also
+checks opt-in when selected from other runbooks. ``asr_recovery_location`` defaults to
 ``westus2`` and must differ from the actual source region.
 ``asr_operation_timeout`` defaults to 7,200 seconds and accepts 60-7,200 seconds.
 The testcase budget is 24 hours; hosted job budgets and permissions need
@@ -101,8 +103,9 @@ separate OS-upgrade parameter. Alternatively provide a prepared ``vhd`` and
 clear ``marketplace_image``. Pin image versions instead of using ``latest``
 when comparing runs.
 
-Before creating ASR infrastructure or modifying the source network, the guest
-gate checks OS identity, architecture and required tools. Unsupported guests
+After ownership checks and source-only NAT setup, but before creating recovery
+infrastructure, the guest gate checks OS identity, architecture and required tools.
+Run Command requires source HTTPS egress to return its results. Unsupported guests
 are skipped without leaving a recovery group or vault behind.
 The guest gate accepts x86_64 Ubuntu, Debian, RHEL, SLES (including SLES for SAP),
 Oracle Linux, AlmaLinux and Rocky Linux. This is preview harness coverage,
@@ -146,6 +149,9 @@ source VM only when a different release must boot. It verifies a changed boot
 ID and the exact running release before replication can start. It never updates
 a protected VM's kernel, changes the OS release, installs an arbitrary script,
 changes repository configuration or disables package signature checks.
+An approved exact or series request can select a release older than the image
+kernel; such a downgrade is intentional for an agent-supported-kernel validation.
+Stock mode never changes the image kernel.
 Packages must be available from the image's configured trusted repositories;
 archived packages, additional UEK repositories and subscription registration
 must be prepared in the image rather than silently enabled by the test.
@@ -168,6 +174,10 @@ Execution and isolation
 Use ``keep_environment: failed`` and ``isolated_shared_resources: true``.
 Do not specify an existing source VM, resource group, or VNet. The testcase
 checks source ownership and refuses to reuse existing runtime resources.
+Isolation adds its unique ID to generated source-group names and verifies tags
+before deploying into or deleting them, even if controllers reuse a LISA run ID.
+Isolation rejects existing/named source-group configurations before allocating
+bootstrap resources and waits for source deletion before platform teardown.
 ``enable_vm_nat`` alone does not provision NAT; the testcase explicitly does so.
 
 Guest commands run serially with a 15-minute budget. They require a unique
@@ -182,6 +192,10 @@ the request has not been submitted. Other ambiguous mutation failures are not
 replayed. Initial vault reads also retry ``SubscriptionIdNotRegisteredWithSrs``
 for at most five minutes while ASR backend registration becomes ready;
 unrelated HTTP 400 errors remain fatal.
+Submission, polling and retries share an absolute operation deadline; late
+successful responses do not extend the budget. ``Retry-After`` supports both
+delta seconds and HTTP dates. A service delay is never shortened to fit a retry;
+an exhausted budget stops retrying.
 
 Results and cleanup
 -------------------
@@ -217,3 +231,7 @@ Keep the source environment and use the recorded IDs/request IDs to investigate
 and perform explicitly authorized graceful cleanup. Cleanup failures retain
 remaining resources rather than force-purging replication. Preserved resources
 remain billable until cleaned up.
+Lifecycle errors explicitly mark the environment bad even when a caller selects
+``ignore_failure``; guest-eligibility skips remain skips. Cancellation is checked
+before successful-run cleanup begins. Once graceful cleanup has started, its
+bounded non-cancellable mode prevents partial teardown.
