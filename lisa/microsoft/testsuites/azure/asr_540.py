@@ -48,6 +48,7 @@ from lisa.sut_orchestrator.azure.common import (
 )
 from lisa.sut_orchestrator.azure.features import Disk
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
+from lisa.testsuite import TestResult
 from lisa.util import LisaException, SkippedException
 from lisa.util.parallel import check_cancelled
 
@@ -635,9 +636,10 @@ class _RunCommand:
         )
         for attempt in range(4):
             check_cancelled()
-            if time.monotonic() >= deadline:
-                raise LisaException("Timed out submitting Azure Run Command")
             client_request_id = str(uuid.uuid4())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LisaException("Timed out submitting Azure Run Command")
             try:
                 operation = self.compute.virtual_machines.begin_run_command(
                     resource_group_name=vm_id.split("/")[4],
@@ -650,6 +652,8 @@ class _RunCommand:
                         "x-ms-return-client-request-id": "true",
                     },
                     asr_deadline=deadline,
+                    connection_timeout=min(60, remaining),
+                    read_timeout=min(60, remaining),
                     polling=_RunCommandPolling(deadline),
                 )
                 break
@@ -810,12 +814,14 @@ class _Scenario:
         node: Node,
         log: Logger,
         settings: _Settings,
+        case_deadline: Optional[float] = None,
     ) -> None:
         self.platform = platform
         self.environment = environment
         self.source = node
         self.log = log
         self.settings = settings
+        self.case_deadline = case_deadline
         self.arm = _Arm(platform, settings.operation_timeout, log)
         self.guest = _RunCommand(platform, self.arm)
         self.run_id = uuid.uuid4().hex[:12]
@@ -1715,6 +1721,14 @@ class _Scenario:
 
     def _cleanup(self) -> None:
         check_cancelled()
+        if self.case_deadline is None or (
+            self.case_deadline - time.monotonic()
+            <= self.settings.operation_timeout + 30
+        ):
+            raise LisaException(
+                "Insufficient testcase deadline for the full cleanup budget; "
+                "infrastructure retained"
+            )
         with self.arm.cleanup_mode():
             self._cleanup_resources()
 
@@ -1873,8 +1887,16 @@ class Asr540(TestSuite):
         node: Node,
         log: Logger,
         variables: Dict[str, Any],
+        result: TestResult,
     ) -> None:
         settings = _Settings.from_variables(variables)
+        if result.deadline is None:
+            raise LisaException("ASR requires the actual testcase deadline")
         _Scenario(
-            cast(AzurePlatform, environment.platform), environment, node, log, settings
+            cast(AzurePlatform, environment.platform),
+            environment,
+            node,
+            log,
+            settings,
+            case_deadline=result.deadline,
         ).run()

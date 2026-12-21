@@ -37,10 +37,7 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
 from lisa.runner import RootRunner
 from lisa.sut_orchestrator.azure.common import get_storage_account_name
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
-from lisa.sut_orchestrator.azure.transformers import (
-    DeployTransformerSchema,
-    _load_platform,
-)
+from lisa.sut_orchestrator.azure.transformers import _load_platform
 from lisa.testselector import select_testcases
 from lisa.testsuite import _call_with_timeout, get_cases_metadata
 from lisa.util import LisaException, SkippedException
@@ -101,12 +98,14 @@ class Asr540SettingsTestCase(TestCase):
         environment = Mock()
         node = Mock()
         log = Mock()
+        result = Mock(deadline=12345.0)
         Asr540.verify_asr_540(
             Mock(),
             environment=environment,
             node=node,
             log=log,
             variables=_variables(),
+            result=result,
         )
         scenario.assert_called_once_with(
             environment.platform,
@@ -114,6 +113,7 @@ class Asr540SettingsTestCase(TestCase):
             node,
             log,
             _Settings.from_variables(_variables()),
+            case_deadline=result.deadline,
         )
         scenario.return_value.run.assert_called_once_with()
 
@@ -1187,6 +1187,29 @@ class Asr540RunCommandTestCase(TestCase):
         self.assertEqual("ok", self.guest.run(self.vm_id, "echo ok"))
         self.assertEqual(120, sum(call.args[0] for call in sleep.call_args_list))
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
+    def test_submission_caps_connect_and_read_after_readiness_consumes_budget(
+        self, wait: Mock
+    ) -> None:
+        clock = [0.0]
+        ready = self.guest.arm.get.return_value
+
+        def finish_readiness(*args: Any, **kwargs: Any) -> Any:
+            clock[0] = 0.75
+            return ready
+
+        self.guest.arm.get.side_effect = finish_readiness
+        wait.return_value = self._result("ok\nLISA_RUN_COMMAND_test:0\n")
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ):
+            self.guest.run(self.vm_id, "echo ok", deadline=1)
+        submit = self.guest.compute.virtual_machines.begin_run_command.call_args.kwargs
+        self.assertEqual(0.25, submit["connection_timeout"])
+        self.assertEqual(0.25, submit["read_timeout"])
+        self.assertEqual(1, submit["asr_deadline"])
+
     def test_does_not_retry_permission_errors(self) -> None:
         response = Mock(status_code=403, headers={})
         submit = self.guest.compute.virtual_machines.begin_run_command
@@ -1203,6 +1226,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.arm.cleanup_mode.return_value = nullcontext()
         self.scenario.arm.wait.side_effect = lambda description, action: action()
         self.scenario.settings = _settings()
+        self.scenario.case_deadline = float("inf")
         self.scenario._delete_vault = Mock()
         self.scenario.log = Mock()
         self.scenario.environment = Mock(status=EnvironmentStatus.Deployed)
@@ -1212,6 +1236,23 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.item_ids = [self.scenario.item_id]
         self.scenario.run_id = "run"
         self.scenario.name = "test"
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.monotonic", return_value=100)
+    def test_cleanup_reserves_full_budget_before_any_teardown(
+        self, clock: Mock
+    ) -> None:
+        self.scenario._cleanup_resources = Mock()
+        for deadline in (None, 100 + self.scenario.settings.operation_timeout + 30):
+            self.scenario.case_deadline = deadline
+            with self.assertRaisesRegex(LisaException, "full cleanup budget"):
+                self.scenario._cleanup()
+            self.scenario._cleanup_resources.assert_not_called()
+            self.scenario.arm.cleanup_mode.assert_not_called()
+        self.scenario.case_deadline = (
+            100 + self.scenario.settings.operation_timeout + 31
+        )
+        self.scenario._cleanup()
+        self.scenario._cleanup_resources.assert_called_once()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
     def test_provisions_all_asr_dependencies_with_owned_networks(
@@ -2205,6 +2246,55 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.groups.begin_delete.assert_not_called()
         self.platform._log.warning.assert_called_once()
 
+    @patch(
+        "lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group",
+        side_effect=HttpResponseError("group creation failed"),
+    )
+    @patch("lisa.sut_orchestrator.azure.platform_.get_environment_context")
+    def test_staged_vhd_retained_when_source_group_creation_fails(
+        self, context: Mock, create: Mock
+    ) -> None:
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        self.platform.credential = Mock()
+        self.platform.subscription_id = "sub"
+        self.platform.cloud = Mock()
+        self.platform.resource_group_managed_by = ""
+        self.platform._create_deployment_parameters = Mock(
+            return_value=("centralus", {})
+        )
+        with self.assertRaisesRegex(HttpResponseError, "group creation failed"):
+            self.platform._deploy_environment(Mock(id=7), Mock())
+        self.assertIn(
+            context.return_value.resource_group_name,
+            self.platform._isolated_preparation_failures,
+        )
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+
+    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
+    def test_ambiguous_bootstrap_creation_has_cleanup_client_and_is_retained(
+        self, create: Mock, client: Mock
+    ) -> None:
+        self.platform.runbook.get_extended_runbook.return_value = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        self.platform._initialize_credential = Mock()
+        self.platform.credential = Mock()
+
+        def accepted_then_lost(*args: Any) -> None:
+            self.assertIs(client.return_value, self.platform._rm_client)
+            self.assertTrue(self.platform._isolated_shared_resource_group)
+            raise HttpResponseError("response lost after creation")
+
+        create.side_effect = accepted_then_lost
+        with self.assertRaisesRegex(HttpResponseError, "response lost"):
+            self.platform._initialize()
+        self.platform._cleanup()
+        client.return_value.resource_groups.begin_delete.assert_not_called()
+
     def test_isolated_source_names_differ_for_same_run_id(self) -> None:
         names = []
         self.groups.get.side_effect = ResourceNotFoundError("new group")
@@ -2310,19 +2400,29 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, create: Mock, load: Mock
     ) -> None:
         load.return_value = self.platform
-        for deploy, group in ((False, ""), (True, "named")):
+        for transformer in ("azure_deploy", "azure_delete"):
             azure = AzurePlatformSchema(
                 subscription_id="sub", isolated_shared_resources=True
             )
             self.platform.runbook.get_extended_runbook.return_value = azure
-            self.platform.initialize = Mock(side_effect=self.platform._initialize)
-            with self.assertRaisesRegex(LisaException, "generated source"):
-                _load_platform(
-                    Mock(),
-                    "azure_deploy",
-                    DeployTransformerSchema(deploy=deploy, resource_group_name=group),
-                )
+            self.platform.initialize = Mock()
+            with self.assertRaisesRegex(LisaException, "do not support isolated"):
+                _load_platform(Mock(), transformer)
+            self.platform.initialize.assert_not_called()
         create.assert_not_called()
+        azure.isolated_shared_resources = False
+        self.assertIs(self.platform, _load_platform(Mock(), "azure_deploy"))
+        self.platform.initialize.assert_called_once()
+
+    @patch("lisa.testsuite.func_timeout")
+    @patch("lisa.testsuite.monotonic", return_value=123)
+    def test_records_actual_invocation_deadline_not_default_metadata_timeout(
+        self, clock: Mock, timeout: Mock
+    ) -> None:
+        result = Mock()
+        result.runtime_data.metadata.timeout = 86400
+        _call_with_timeout(Mock(), 60, {"result": result})
+        self.assertEqual(183, result.deadline)
 
     def test_deployment_rejects_mutated_isolation_settings(self) -> None:
         for deploy, group in ((False, ""), (True, "named")):

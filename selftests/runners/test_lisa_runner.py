@@ -120,7 +120,8 @@ class RootRunnerCleanupTestCase(TestCase):
         root._runners = [first, second]
         root._log = MagicMock()
         root._runbook_builder = MagicMock()
-        root._cleanup()
+        with self.assertRaisesRegex(LisaException, "Runner teardown failed.*first"):
+            root._cleanup()
         first.close.assert_called_once()
         second.close.assert_called_once()
         root._log.warning.assert_called_once()

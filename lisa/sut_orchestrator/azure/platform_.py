@@ -721,7 +721,6 @@ class AzurePlatform(Platform):
                 location, deployment_parameters = self._create_deployment_parameters(
                     resource_group_name, environment, log
                 )
-                preparing = False
 
                 if self._azure_runbook.deploy:
                     log.info(
@@ -739,6 +738,7 @@ class AzurePlatform(Platform):
                     )
                 else:
                     log.info(f"reusing resource group: [{resource_group_name}]")
+                preparing = False
 
                 if self._azure_runbook.deploy:
                     self._validate_template(deployment_parameters, log)
@@ -1407,6 +1407,9 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
+        self._rm_client = get_resource_management_client(
+            self.credential, self.subscription_id, self.cloud
+        )
         self._isolated_shared_resource_group = ""
         self._isolated_run_id = ""
         self._isolated_environment_groups: Set[str] = set()
@@ -1423,20 +1426,30 @@ class AzurePlatform(Platform):
                 **(azure_runbook.resource_group_tags or {}),
                 "lisa-isolated-run": isolation_id,
             }
-        check_or_create_resource_group(
-            self.credential,
-            self.subscription_id,
-            self.cloud,
-            azure_runbook.shared_resource_group_name,
-            azure_runbook.shared_resource_group_location,
-            self._log,
-            azure_runbook.resource_group_managed_by,
-            azure_runbook.resource_group_tags,
-        )
-
-        self._rm_client = get_resource_management_client(
-            self.credential, self.subscription_id, self.cloud
-        )
+        try:
+            check_or_create_resource_group(
+                self.credential,
+                self.subscription_id,
+                self.cloud,
+                azure_runbook.shared_resource_group_name,
+                azure_runbook.shared_resource_group_location,
+                self._log,
+                azure_runbook.resource_group_managed_by,
+                azure_runbook.resource_group_tags,
+            )
+        except Exception:
+            if (
+                azure_runbook.isolated_shared_resources
+                and self.runbook.keep_environment
+                in (
+                    constants.ENVIRONMENT_KEEP_FAILED,
+                    constants.ENVIRONMENT_KEEP_ALWAYS,
+                )
+            ):
+                self._isolated_preparation_failures.add(
+                    azure_runbook.shared_resource_group_name
+                )
+            raise
 
     def _get_ip_addresses(self) -> List[str]:
         if self._cached_ip_address:

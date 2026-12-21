@@ -9,7 +9,7 @@ import traceback
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, Callable, Dict, List, Optional, Type, Union
 
 from func_timeout import FunctionTimedOut, func_timeout
@@ -51,6 +51,9 @@ def _call_with_timeout(
     timeout: int,
     test_kwargs: Dict[str, Any],
 ) -> None:
+    result = test_kwargs.get("result")
+    if result is not None:
+        result.deadline = monotonic() + timeout if timeout > 0 else None
     try:
         # if timeout is greater than 0, then wrap the timeout method. but if
         # it's zero or negative, not wrap the timeout. The reason is the timeout
@@ -91,6 +94,7 @@ class TestResult:
     log_file: str = ""
     stacktrace: Optional[str] = None
     retried_times: int = 0
+    deadline: Optional[float] = None
 
     def __post_init__(self, *args: Any, **kwargs: Any) -> None:
         self.log = get_logger(f"case[{self.name}]", self.id_)

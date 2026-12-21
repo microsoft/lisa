@@ -469,11 +469,13 @@ class RootRunner(Action):
                         break
 
     def _cleanup(self) -> None:
+        errors: List[str] = []
         for runner in self._runners:
             try:
                 runner.close()
             except Exception as e:
                 self._log.warning(f"error on close runner {runner.id}: {e}")
+                errors.append(f"{runner.id}: {e}")
 
         # wait for all test result messages are processed and notified
         self._log.debug("waiting for all test result messages to be processed")
@@ -482,3 +484,6 @@ class RootRunner(Action):
             transformer.run(self._runbook_builder, constants.TRANSFORMER_PHASE_CLEANUP)
         except Exception as e:
             self._log.warning(f"error on run cleanup transformers: {e}")
+            errors.append(f"cleanup transformers: {e}")
+        if errors:
+            raise LisaException("Runner teardown failed: " + "; ".join(errors))
