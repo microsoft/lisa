@@ -191,6 +191,9 @@ class EnvironmentContext:
     resource_group_name: str = ""
     resource_group_is_specified: bool = False
     provision_time: float = 0
+    # Per node, whether its requirement accepts a Standard SSD OS disk, so a
+    # rejected Standard HDD OS disk can be retried as Standard SSD.
+    standard_ssd_os_disk_allowed: List[bool] = field(default_factory=list)
 
 
 @dataclass
