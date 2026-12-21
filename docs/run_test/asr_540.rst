@@ -2,7 +2,7 @@ Azure Site Recovery 540 pilot
 =============================
 
 ``Asr540.verify_asr_540`` provisions its infrastructure and runs one complete
-Azure-to-Azure replication lifecycle on a newly deployed Ubuntu 22.04 VM.
+Azure-to-Azure replication lifecycle on a newly deployed Linux VM.
 It is an opt-in preview test, not an enabled AzCertify gate. The initial pilot
 supports managed SCSI disks in one subscription and uses public Azure APIs,
 without internal GQL binaries or CloudTest.
@@ -42,7 +42,8 @@ Failback must return the original source VM ARM resource ID.
 Flow and integrity checks
 -------------------------
 
-The sequence is runtime provisioning, preflight, scratch-data preparation,
+The sequence is guest eligibility and runtime provisioning, preflight, optional kernel preparation,
+scratch-data preparation,
 enable replication, source reboot, test failover/cleanup, failover/commit,
 reprotect to primary, recovery-side data write, failback/commit, reprotect to
 recovery, and graceful disable/infrastructure cleanup.
@@ -50,9 +51,11 @@ recovery, and graceful disable/infrastructure cleanup.
 The test formats only a new blank 4-GiB scratch managed disk. It mounts by UUID,
 writes randomized data, and checks SHA-256 after reboot and recovery. A second
 payload written in the recovery region proves reverse replication after
-failback. Recovery points must be newer than the writes. The original guest
-kernel must remain unchanged; the testcase does not update kernels or patch
-agent packages. These checks do not provide continuous churn, agent-upgrade,
+failback. Recovery points must be newer than the writes. The prepared source
+kernel must remain unchanged throughout replication and recovery. By default
+this is the image's stock kernel; an explicit kernel request changes it before
+replication. The testcase does not patch agent packages.
+These checks do not provide continuous churn, agent-upgrade,
 or internal DI-service parity.
 
 Inputs and permissions
@@ -67,7 +70,7 @@ ASR replication, failover, commit, switch-protection and disable operations.
 The controller's local credentials and input image are prerequisites, not
 reusable test infrastructure.
 
-Use an immutable Ubuntu 22.04 image whose stock kernel is supported by the
+Use an immutable image whose OS release and selected kernel are supported by the
 Mobility Service version actually installed by ASR. ``latest`` can contain a
 kernel newer than that agent supports. The image must retain a working Azure
 VM Agent, enabled extensions and Azure service outbound connectivity. The test
@@ -80,7 +83,7 @@ provisioning private-key path, source ``location``, candidate
 
 .. code-block:: text
 
-   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> asr_540_enabled:true
+   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> -v asr_540_enabled:true
 
 ``asr_540_enabled=true`` is required. ``asr_recovery_location`` defaults to
 ``westus2`` and must differ from the actual source region.
@@ -88,6 +91,79 @@ provisioning private-key path, source ``location``, candidate
 The testcase budget is 24 hours; hosted job budgets and permissions need
 separate validation. Keep ``is_case_visible: true`` on ``asr_*`` variables.
 Old static ``asr_*`` resource-ID/subnet inputs are rejected rather than ignored.
+
+Distro, OS release and kernel selection
+--------------------------------------
+
+``marketplace_image`` selects the publisher, offer, SKU and image version
+(space-separated). The SKU/image determines the OS release; there is no
+separate OS-upgrade parameter. Alternatively provide a prepared ``vhd`` and
+clear ``marketplace_image``. Pin image versions instead of using ``latest``
+when comparing runs.
+
+Before creating ASR infrastructure or modifying the source network, the guest
+gate checks OS identity, architecture and required tools. Unsupported guests
+are skipped without leaving a recovery group or vault behind.
+The guest gate accepts x86_64 Ubuntu, Debian, RHEL, SLES (including SLES for SAP),
+Oracle Linux, AlmaLinux and Rocky Linux. This is preview harness coverage,
+not a declaration that every release/kernel is supported by ASR. The previously
+completed live pilot used Ubuntu 22.04; other distro paths require live
+validation. Images need Bash, core utilities, util-linux and ``mkfs.ext4``.
+Scratch-disk discovery uses the newly attached disk's SCSI LUN and excludes
+all disks present before attachment, without requiring Azure udev symlinks.
+
+On Oracle Linux, preflight configures the hardware clock (RTC) to use UTC and
+verifies ``LocalRTC=no`` and, when present, ``/etc/adjtime``. This does not change
+the guest timezone. When chrony is available, preflight starts ``chronyd`` if
+needed, requests ``chronyc makestep`` and waits up to ten minutes for clock
+synchronization. Unverified synchronization is reported as a warning, not a
+successful clock check; replication health must still pass normally. The test
+does not install time services or adjust a retained protected VM's clock.
+
+``asr_required_kernel`` is optional and case-visible:
+
+* Empty or ``default`` preserves the image's stock kernel and performs no
+  package-manager operation or additional reboot.
+* An exact release installs that kernel, for example ``6.8.0-1070-azure``,
+  ``6.1.0-30-cloud-amd64``, ``5.14.0-570.12.1.el9_6.x86_64``,
+  ``6.4.0-150600.23.47-azure`` or ``5.15.0-305.176.4.el9uek.x86_64``.
+  These illustrate syntax, not guaranteed package availability/support.
+* ``latest_6.8`` resolves the newest available kernel in that series from the
+  guest's configured repositories. Ubuntu and SLES default to the ``azure``
+  flavor; Debian defaults to ``cloud-amd64``. Explicit alternatives include
+  ``latest_6.8-generic``, ``latest_6.1-amd64`` and ``latest_6.4-default``.
+  RPM distros use ``kernel``; Oracle requests containing ``uek`` use
+  ``kernel-uek``, including ``latest_5.15-uek``.
+
+For example, add ``asr_required_kernel:6.8.0-1070-azure`` or
+``asr_required_kernel:latest_6.8`` to the runbook command's ``-v`` arguments.
+Flavor suffixes are optional on exact Ubuntu, Debian and SLES requests, using
+the same defaults as series requests. RPM architecture defaults to ``x86_64``.
+
+Preparation uses Azure Run Command, installs only the selected kernel package
+and its dependencies, persists boot selection, and restarts the disposable
+source VM only when a different release must boot. It verifies a changed boot
+ID and the exact running release before replication can start. It never updates
+a protected VM's kernel, changes the OS release, installs an arbitrary script,
+changes repository configuration or disables package signature checks.
+Packages must be available from the image's configured trusted repositories;
+archived packages, additional UEK repositories and subscription registration
+must be prepared in the image rather than silently enabled by the test.
+No root password or SSH connection is needed.
+
+Kernel preparation failures preserve the source and owned infrastructure.
+Package diagnostics are in ``/var/log/lisa-asr-kernel.log`` on the source VM.
+``asr_540.json`` records the distro, OS version, image kernel, request and
+successfully prepared test kernel. Using this option validates a deliberately
+modified image, not the untouched certification candidate.
+
+For a distro matrix, run a separate invocation of the same runbook for each
+pinned image/kernel pair. Each invocation must have its own LISA runtime/log
+directory and isolated owned resources. The runbook's ``concurrency: 1``
+does not launch a matrix automatically.
+
+Execution and isolation
+-----------------------
 
 Use ``keep_environment: failed`` and ``isolated_shared_resources: true``.
 Do not specify an existing source VM, resource group, or VNet. The testcase
@@ -97,7 +173,15 @@ checks source ownership and refuses to reuse existing runtime resources.
 Guest commands run serially with a 15-minute budget. They require a unique
 script exit marker, not merely a successful Azure operation. Only rejected
 busy/agent-unavailable submissions are retried; accepted operations and
-ambiguous mutation transport failures are not blindly replayed.
+ambiguous mutation transport failures are not blindly replayed. A method-aware
+SDK policy disables all submission POST retries, including HTTP 500/503/504,
+while retaining retries for read-only long-running-operation polls.
+
+ARM requests retry DNS-resolution failures for at most five minutes because
+the request has not been submitted. Other ambiguous mutation failures are not
+replayed. Initial vault reads also retry ``SubscriptionIdNotRegisteredWithSrs``
+for at most five minutes while ASR backend registration becomes ready;
+unrelated HTTP 400 errors remain fatal.
 
 Results and cleanup
 -------------------
@@ -117,8 +201,13 @@ logs, not exported monitoring metrics, and do not backfill older executions.
 On **success**, cleanup uses normal test-failover cleanup and graceful ASR
 protected-item ``/remove``, never force purge. It removes owned network/container
 mappings, containers, fabrics and policy in reverse dependency order, then
-deletes the vault, tagged recovery group and verified owned bootstrap group.
+deletes the vault and tagged recovery group.
 LISA deletes its source group, including source NAT and cache resources.
+The Azure platform deletes its ownership-verified isolated bootstrap group
+only at platform teardown, after every tracked environment group is absent.
+It retains bootstrap storage if any environment is retained, still deleting,
+or cannot be checked. This also covers skipped/disabled testcases that never
+construct an ASR scenario; a testcase must not delete platform-shared storage.
 Shared or unowned resource groups must never be deleted.
 
 On **failure or cancellation**, resources are preserved for investigation,

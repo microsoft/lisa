@@ -5,6 +5,7 @@ import copy
 import json
 import re
 import shlex
+import socket
 import time
 import uuid
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from urllib.parse import urlparse
 
 import requests
 from azure.core.exceptions import HttpResponseError
-from azure.core.pipeline.policies import SansIOHTTPPolicy
+from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.compute.models import RunCommandInput
 
@@ -30,7 +31,12 @@ from lisa import (
     simple_requirement,
 )
 from lisa.environment import EnvironmentStatus
-from lisa.operating_system import Ubuntu
+from lisa.microsoft.testsuites.azure.asr_540_kernel import (
+    SUPPORTED_DISTROS,
+    kernel_install_script,
+    validate_kernel_request,
+)
+from lisa.operating_system import Debian, Redhat, Suse
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
     get_environment_context,
@@ -49,6 +55,89 @@ _STORAGE_VERSION = "2023-05-01"
 _RESOURCE_VERSION = "2021-04-01"
 _VAULT_VERSION = "2025-02-01"
 _T = TypeVar("_T")
+
+_ORACLE_RTC_SCRIPT = r"""
+set -eu
+[ "$(id -u)" -eq 0 ] || { echo "RTC configuration requires root"; exit 1; }
+command -v timedatectl >/dev/null
+local_rtc=$(timedatectl show --property=LocalRTC --value)
+if [ "$local_rtc" = yes ]; then
+    timedatectl set-local-rtc 0
+fi
+[ "$(timedatectl show --property=LocalRTC --value)" = no ] ||
+    { echo "Hardware clock is not configured for UTC"; exit 1; }
+if [ -f /etc/adjtime ]; then
+    [ "$(tail -n 1 /etc/adjtime)" = UTC ] ||
+        { echo "/etc/adjtime does not indicate UTC"; exit 1; }
+fi
+echo "LISA_ASR_RTC=UTC"
+if ! command -v chronyc >/dev/null; then
+    echo "WARNING: chronyc unavailable; system clock synchronization unverified"
+elif ! systemctl is-active --quiet chronyd && ! systemctl start chronyd; then
+    echo "WARNING: chronyd unavailable; system clock synchronization unverified"
+elif systemctl is-active --quiet chronyd; then
+    if ! chronyc makestep; then
+        echo "WARNING: chronyc makestep failed"
+    fi
+    if chronyc waitsync 60 0.5; then
+        echo "LISA_ASR_CLOCK_SYNCHRONIZED=yes"
+    else
+        chronyc tracking || true
+        chronyc sources -v || true
+        echo "WARNING: system clock synchronization unconfirmed after 10 minutes"
+    fi
+else
+    echo "WARNING: chronyd inactive; system clock synchronization unverified"
+fi
+"""
+
+
+def _is_dns_failure(error: BaseException) -> bool:
+    if isinstance(error, requests.Timeout):
+        return False
+    pending = [error]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, socket.gaierror):
+            return True
+        pending.extend(
+            value
+            for value in (
+                current.__cause__,
+                getattr(current, "reason", None),
+                *current.args,
+            )
+            if isinstance(value, BaseException)
+        )
+    return False
+
+
+def _retryable_response(
+    method: str, resource: str, response: requests.Response
+) -> bool:
+    if response.status_code == 429:
+        return True
+    if method != "GET":
+        return False
+    if response.status_code in (500, 502, 503, 504):
+        return True
+    if (
+        response.status_code != 400
+        or "/microsoft.recoveryservices/vaults/" not in resource.lower()
+    ):
+        return False
+    try:
+        error = response.json().get("error", {})
+    except ValueError:
+        return False
+    return any(
+        detail.get("code") == "SubscriptionIdNotRegisteredWithSrs"
+        for detail in [error, *error.get("details", [])]
+    )
 
 
 def _wait(
@@ -154,6 +243,7 @@ class _Arm:
         deadline = time.monotonic() + self.timeout
         if self._cleanup_deadline is not None:
             deadline = min(deadline, self._cleanup_deadline)
+        readiness_deadline = min(deadline, time.monotonic() + 300)
         transport_failures = 0
         client_request_id = str(uuid.uuid4())
         attempt = 0
@@ -192,15 +282,22 @@ class _Arm:
                     elapsed_ms=round((time.monotonic() - started) * 1000),
                     error_type=type(error).__name__,
                 )
-                # A lost mutation response may already have taken effect.
-                if method != "GET" or transport_failures == 3:
+                dns_failure = _is_dns_failure(error)
+                # DNS fails before submission; other lost mutations are ambiguous.
+                if (dns_failure and time.monotonic() >= readiness_deadline) or (
+                    not dns_failure and (method != "GET" or transport_failures >= 3)
+                ):
                     raise
                 transport_failures += 1
                 time.sleep(
                     min(
                         15 * transport_failures,
                         30,
-                        max(0, deadline - time.monotonic()),
+                        max(
+                            0,
+                            (readiness_deadline if dns_failure else deadline)
+                            - time.monotonic(),
+                        ),
                     )
                 )
                 continue
@@ -214,16 +311,17 @@ class _Arm:
                 status_code=response.status_code,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
             )
-            retryable = response.status_code == 429 or (
-                method == "GET" and response.status_code in (500, 502, 503, 504)
+            retryable = _retryable_response(method, resource, response)
+            retry_deadline = (
+                readiness_deadline if response.status_code == 400 else deadline
             )
-            if not retryable or time.monotonic() >= deadline:
+            if not retryable or time.monotonic() >= retry_deadline:
                 break
             time.sleep(
                 min(
                     30,
                     max(1, int(response.headers.get("Retry-After", "15"))),
-                    max(0, deadline - time.monotonic()),
+                    max(0, retry_deadline - time.monotonic()),
                 )
             )
         if allow_missing and response.status_code == 404:
@@ -329,6 +427,22 @@ class _RequestLoggingPolicy(SansIOHTTPPolicy):  # type: ignore[misc]
         )
 
 
+class _RunCommandRetryPolicy(RetryPolicy):  # type: ignore[misc]
+    def send(self, request: Any) -> Any:
+        if request.http_request.method != "POST":
+            return super().send(request)
+        options = request.context.options
+        previous = options.get("retry_total")
+        options["retry_total"] = 0
+        try:
+            return super().send(request)
+        finally:
+            if previous is None:
+                options.pop("retry_total", None)
+            else:
+                options["retry_total"] = previous
+
+
 class _RunCommand:
     def __init__(self, platform: AzurePlatform, arm: _Arm) -> None:
         self.arm = arm
@@ -339,6 +453,7 @@ class _RunCommand:
             base_url=platform.cloud.endpoints.resource_manager,
             credential_scopes=[platform.cloud.endpoints.resource_manager + "/.default"],
             per_retry_policies=[_RequestLoggingPolicy(arm)],
+            retry_policy=_RunCommandRetryPolicy(),
         )
 
     def run(self, vm_id: str, command: str) -> str:
@@ -450,6 +565,7 @@ class _Settings:
     test_subnet: str = "default"
     recovery_location: str = "westus2"
     operation_timeout: int = 7200
+    required_kernel: str = ""
 
     @classmethod
     def from_variables(cls, variables: Dict[str, Any]) -> "_Settings":
@@ -480,7 +596,26 @@ class _Settings:
         timeout = int(variables.get("asr_operation_timeout", 7200))
         if not 60 <= timeout <= 7200:
             raise LisaException("asr_operation_timeout must be between 60 and 7200")
-        return cls(recovery_location=location, operation_timeout=timeout)
+        required_kernel = validate_kernel_request(
+            str(variables.get("asr_required_kernel", ""))
+        )
+        return cls(
+            recovery_location=location,
+            operation_timeout=timeout,
+            required_kernel=required_kernel,
+        )
+
+
+def _guest_identity(identity: str) -> Tuple[str, str]:
+    fields = identity.splitlines()
+    if len(fields) != 3 or fields[0] not in SUPPORTED_DISTROS or not fields[1]:
+        raise SkippedException(
+            "ASR 540 supports Ubuntu, Debian, RHEL, SLES, Oracle Linux, "
+            "AlmaLinux and Rocky Linux images"
+        )
+    if fields[2] != "x86_64":
+        raise SkippedException("ASR 540 currently requires an x86_64 image")
+    return fields[0], fields[1]
 
 
 def _disk_inputs(
@@ -556,6 +691,9 @@ class _Scenario:
         self.mount = f"/var/tmp/{self.name}"
         self.checksums: Dict[str, str] = {}
         self.kernel = ""
+        self.image_kernel = ""
+        self.distro = ""
+        self.os_version = ""
 
     def _phase(self, name: str, action: Callable[[], _T]) -> _T:
         self.log.info(f"ASR 540: {name}")
@@ -581,6 +719,11 @@ class _Scenario:
                 "runtime_resource_ids": [
                     resource for resource, _, _ in self.infrastructure
                 ],
+                "distro": self.distro,
+                "os_version": self.os_version,
+                "image_kernel": self.image_kernel,
+                "requested_kernel": self.settings.required_kernel,
+                "tested_kernel": self.kernel,
                 "phases": self.events,
             }
             (self.source.local_log_path / "asr_540.json").write_text(
@@ -626,12 +769,6 @@ class _Scenario:
                 if not value.lower().startswith(subscription):
                     raise LisaException("ASR 540 currently requires one subscription")
         source_vm = self._vm(self.source_id)
-        identity = self._command(
-            self.source,
-            '. /etc/os-release; printf "%s\\n%s\\n" "$ID" "$VERSION_ID"',
-        )
-        if identity.splitlines() != ["ubuntu", "22.04"]:
-            raise SkippedException("The initial ASR 540 pilot targets Ubuntu 22.04")
         if (
             source_vm["properties"]["storageProfile"].get("diskControllerType", "SCSI")
             != "SCSI"
@@ -679,9 +816,76 @@ class _Scenario:
             cache = self.arm.get(cache_id, _STORAGE_VERSION)
             if cache["location"] != location:
                 raise LisaException("Each cache account must be in its source region")
-        self.kernel = self._command(self.source, "uname -r")
-        self.log.info(f"ASR 540 source kernel: {self.kernel}")
         self.source_network_id, self.source_subnet = self._network(source_vm)
+        self._prepare_clock()
+
+    def _check_guest(self) -> None:
+        identity = self._command(
+            self.source,
+            '. /etc/os-release; printf "%s\\n%s\\n" "$ID" "$VERSION_ID"; uname -m',
+        )
+        self.distro, self.os_version = _guest_identity(identity)
+        self._command(
+            self.source,
+            "for tool in lsblk blkid mkfs.ext4 mount mountpoint sha256sum dd "
+            "awk sort grep seq tr sync mkdir cat; do "
+            'command -v "$tool" >/dev/null || '
+            '{ echo "Missing required guest tool: $tool"; exit 1; }; done',
+        )
+        self.kernel = self._command(self.source, "uname -r")
+        self.image_kernel = self.kernel
+        self.log.info(f"ASR 540 source kernel: {self.kernel}")
+
+    def _prepare_clock(self) -> None:
+        if self.distro != "ol":
+            return
+        if self.protection_started:
+            raise LisaException("Refusing to configure a protected VM's clock")
+        self.source.mark_dirty()
+        output = self._command(self.source, _ORACLE_RTC_SCRIPT)
+        if "LISA_ASR_RTC=UTC" not in output.splitlines():
+            raise LisaException("Oracle hardware clock UTC configuration unverified")
+        self.log.info(f"ASR 540 Oracle clock configuration:\n{output}")
+        if "LISA_ASR_CLOCK_SYNCHRONIZED=yes" not in output.splitlines():
+            self.log.warning(
+                "Oracle RTC uses UTC, but system clock synchronization is unverified"
+            )
+
+    def _prepare_kernel(self) -> None:
+        if self.protection_started:
+            raise LisaException("Refusing to change a protected VM's kernel")
+        self.source.mark_dirty()
+        output = self._command(
+            self.source,
+            kernel_install_script(self.distro, self.settings.required_kernel),
+        )
+        matches = re.findall(r"^LISA_ASR_KERNEL=(\S+)$", output, re.MULTILINE)
+        if len(matches) != 1:
+            raise LisaException("Kernel preparation did not return one exact release")
+        target = matches[0]
+        if target != self.image_kernel:
+            boot_id = self._command(self.source, "cat /proc/sys/kernel/random/boot_id")
+            self.source.close()
+            self.arm.operation(
+                "POST", self.source_id + "/restart", version=_COMPUTE_VERSION
+            )
+            _wait(
+                "the kernel preparation reboot",
+                lambda: self._command(
+                    self.source, "cat /proc/sys/kernel/random/boot_id"
+                )
+                != boot_id,
+                self.settings.operation_timeout,
+            )
+        actual = self._command(self.source, "uname -r")
+        if actual != target:
+            raise LisaException(
+                f"Kernel preparation booted {actual}, expected {target}"
+            )
+        self.kernel = actual
+        self.log.info(
+            f"ASR 540 kernel preparation: {self.image_kernel} -> {self.kernel}"
+        )
 
     def _create(
         self,
@@ -783,6 +987,7 @@ class _Scenario:
                 "Runtime ASR requires a disposable LISA VM, "
                 "isolated_shared_resources=true and keep_environment=failed"
             )
+        self._check_guest()
         source_vm = self._vm(self.source_id)
         location = source_vm["location"]
         if location == self.settings.recovery_location:
@@ -994,6 +1199,7 @@ class _Scenario:
 
     def _prepare_disk(self) -> None:
         self.source.mark_dirty()
+        existing_disks = self._command(self.source, "lsblk -dn -o NAME")
         vm = self._vm(self.source_id)
         used = {
             disk["lun"]
@@ -1004,17 +1210,32 @@ class _Scenario:
             count=1, disk_type=schema.DiskType.StandardSSDLRS, size_in_gb=4, lun=lun
         )
 
-        path = f"/dev/disk/azure/scsi1/lun{lun}"
         self._command(
             self.source,
-            f"for attempt in $(seq 1 60); do test -b {path} && break; sleep 5; done\n"
-            f"test -b {path}\n"
-            f"test -z \"$(lsblk -nr -o MOUNTPOINT {path} | tr -d '[:space:]')\" && "
-            f'test "$(blkid -p {path} >/dev/null 2>&1; echo $?)" = 2 && '
-            f"mkfs.ext4 -L {self.run_id} {path} && mkdir -p {self.mount} && "
-            f"mount {path} {self.mount} && "
+            f"existing={shlex.quote(existing_disks)}\n"
+            "path=\n"
+            "for attempt in $(seq 1 60); do\n"
+            f"  candidates=$(lsblk -dn -o NAME,HCTL | awk -v lun={lun} "
+            '\'{count=split($2, address, ":"); '
+            "if (count == 4 && address[4] == lun) print $1}')\n"
+            "  found=\n"
+            "  for candidate in $candidates; do\n"
+            '    if ! printf \'%s\\n\' "$existing" | grep -Fxq "$candidate"; then\n'
+            '      found="$found /dev/$candidate"\n'
+            "    fi\n"
+            "  done\n"
+            "  set -- $found\n"
+            '  if [ "$#" = 1 ]; then path=$1; break; fi\n'
+            '  test "$#" -le 1 || { echo "Ambiguous new SCSI disk"; exit 1; }\n'
+            "  sleep 5\n"
+            "done\n"
+            'test -n "$path" && test -b "$path"\n'
+            'test -z "$(lsblk -nr -o MOUNTPOINT "$path" | tr -d \'[:space:]\')" && '
+            'test "$(blkid -p "$path" >/dev/null 2>&1; echo $?)" = 2 && '
+            f'mkfs.ext4 -L {self.run_id} "$path" && mkdir -p {self.mount} && '
+            f'mount "$path" {self.mount} && '
             f"printf 'UUID=%s {self.mount} ext4 defaults,nofail 0 2\\n' "
-            f'"$(blkid -s UUID -o value {path})" >> /etc/fstab && sync',
+            '"$(blkid -s UUID -o value "$path")" >> /etc/fstab && sync',
         )
         self._write_data(self.source, "source")
 
@@ -1032,7 +1253,7 @@ class _Scenario:
 
     def _validate(self, node: Node) -> None:
         if self._command(node, "uname -r") != self.kernel:
-            raise LisaException("The candidate image's kernel changed during ASR 540")
+            raise LisaException("The prepared source kernel changed during ASR 540")
 
         self._command(
             node,
@@ -1321,10 +1542,6 @@ class _Scenario:
                     self.arm.operation(method, resource + suffix, body)
         self.arm.operation("DELETE", self.vault_id, version=_VAULT_VERSION)
 
-    def _delete_bootstrap(self) -> None:
-        self._check_bootstrap_ownership()
-        self.arm.operation("DELETE", self.bootstrap_rg, version=_RESOURCE_VERSION)
-
     def _cleanup_resources(self) -> None:
         errors = []
         for node in self.nodes:
@@ -1354,12 +1571,13 @@ class _Scenario:
                 "ASR cleanup incomplete; recovery resources retained: "
                 + "; ".join(errors)
             )
-        self._delete_bootstrap()
 
     def run(self) -> None:
         try:
             self._phase("provision_runtime_infrastructure", self._provision)
             self._phase("preflight", self._preflight)
+            if self.settings.required_kernel:
+                self._phase("prepare_kernel", self._prepare_kernel)
             self._phase("prepare_scratch_data", self._prepare_disk)
             self._phase("enable_replication", self._enable)
             self._phase("source_reboot", self._reboot)
@@ -1432,7 +1650,8 @@ class Asr540(TestSuite):
         description="""
         Validate enable replication, source reboot, test failover and cleanup,
         failover and commit, switch protection, failback to the original VM,
-        reverse switch protection, and disable replication. Verify the original
+        reverse switch protection, and disable replication. Optionally install
+        a requested kernel before replication. Verify the prepared source
         kernel and SHA-256 data on a newly created managed data disk after each
         boot. Creates the vault, mappings, caches and networks at runtime.
         Guest checks use Run Command without SSH. Successful runs delete owned
@@ -1445,7 +1664,7 @@ class Asr540(TestSuite):
         use_new_environment=True,
         requirement=simple_requirement(
             supported_platform_type=[AZURE],
-            supported_os=[Ubuntu],
+            supported_os=[Debian, Redhat, Suse],
             disk=schema.DiskOptionSettings(
                 data_disk_type=schema.DiskType.StandardSSDLRS,
                 disk_controller_type=schema.DiskControllerType.SCSI,

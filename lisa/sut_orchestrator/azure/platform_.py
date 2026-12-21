@@ -688,6 +688,8 @@ class AzurePlatform(Platform):
             environment_context.resource_group_is_specified = True
 
         environment_context.resource_group_name = resource_group_name
+        if self._azure_runbook.isolated_shared_resources:
+            self._isolated_environment_groups.add(resource_group_name)
 
         if self._azure_runbook.dry_run:
             log.info(f"dry_run: {self._azure_runbook.dry_run}")
@@ -798,6 +800,30 @@ class AzurePlatform(Platform):
                 )
             else:
                 log.debug("not wait deleting")
+
+    def _cleanup(self) -> None:
+        group_name = getattr(self, "_isolated_shared_resource_group", "")
+        if not group_name:
+            return
+        assert self._rm_client
+        groups = self._rm_client.resource_groups
+        for source_group in sorted(self._isolated_environment_groups):
+            if groups.check_existence(source_group):
+                self._log.info(
+                    f"Retaining isolated bootstrap group {group_name}: "
+                    f"environment group {source_group} still exists"
+                )
+                return
+        try:
+            group = groups.get(group_name)
+        except ResourceNotFoundError:
+            return
+        if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
+            raise LisaException("Refusing to delete an unowned bootstrap group")
+        wait_operation(
+            groups.begin_delete(group_name),
+            failure_identity="delete isolated bootstrap resource group",
+        )
 
     def _delete_nodes_resources(self, environment: Environment, log: Logger) -> None:
         """Delete individual LISA-created resources (VM, NICs, Public IPs,
@@ -1299,9 +1325,16 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
+        self._isolated_shared_resource_group = ""
+        self._isolated_run_id = ""
+        self._isolated_environment_groups: Set[str] = set()
         if azure_runbook.isolated_shared_resources:
             isolation_id = uuid.uuid4().hex
             azure_runbook.shared_resource_group_name = f"lisa-isolated-{isolation_id}"
+            self._isolated_shared_resource_group = (
+                azure_runbook.shared_resource_group_name
+            )
+            self._isolated_run_id = isolation_id
             azure_runbook.resource_group_tags = {
                 **(azure_runbook.resource_group_tags or {}),
                 "lisa-isolated-run": isolation_id,

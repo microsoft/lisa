@@ -2,6 +2,7 @@
 # Licensed under the MIT license.
 
 import json
+import socket
 import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -12,10 +13,11 @@ from unittest.mock import Mock, patch
 
 import requests
 import yaml
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from azure.mgmt.compute import ComputeManagementClient
+from urllib3.exceptions import MaxRetryError, NameResolutionError
 
 from lisa import schema
 from lisa.environment import EnvironmentStatus
@@ -23,8 +25,10 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     Asr540,
     _Arm,
     _disk_inputs,
+    _guest_identity,
     _RequestLoggingPolicy,
     _RunCommand,
+    _RunCommandRetryPolicy,
     _Scenario,
     _Settings,
 )
@@ -168,6 +172,25 @@ class Asr540SettingsTestCase(TestCase):
         variables["asr_recovery_location"] = "/subscriptions/other"
         with self.assertRaisesRegex(LisaException, "region name"):
             _Settings.from_variables(variables)
+
+    def test_kernel_request_reaches_case_variables(self) -> None:
+        runbook = (
+            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
+        )
+        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        variables = get_case_variables(
+            load_variables(
+                data, ["asr_540_enabled:true", "asr_required_kernel:latest_6.8"]
+            )
+        )
+        self.assertEqual(
+            "latest_6.8", _Settings.from_variables(variables).required_kernel
+        )
+
+    def test_kernel_request_rejects_shell_and_package_patterns(self) -> None:
+        for value in ("6.8.*", "latest", "6.8.0;reboot", "$(uname -r)", "-kernel"):
+            with self.subTest(value=value), self.assertRaises(LisaException):
+                _Settings.from_variables({**_variables(), "asr_required_kernel": value})
 
     def test_managed_disk_inputs_include_os_and_data_disks(self) -> None:
         vm = {
@@ -346,6 +369,126 @@ class Asr540ArmTestCase(TestCase):
         self.assertEqual(4, self.arm.session.request.call_count)
         self.assertEqual(3, sleep.call_count)
 
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_dns_failure_before_mutation_submission_can_be_retried(
+        self, sleep: Mock
+    ) -> None:
+        dns = socket.gaierror(11001, "getaddrinfo failed")
+        reason = NameResolutionError("management.azure.com", Mock(), dns)
+        reason.__cause__ = dns
+        error = requests.ConnectionError(
+            MaxRetryError(Mock(), "/commit", reason=reason)
+        )
+        for method in ("GET", "POST", "DELETE"):
+            with self.subTest(method=method):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = [
+                    error,
+                    _response(200, {}),
+                ]
+                self.arm.request(method, "/commit")
+                self.assertEqual(2, self.arm.session.request.call_count)
+                calls = self.arm.session.request.call_args_list
+                self.assertEqual(
+                    calls[0].kwargs["headers"]["x-ms-client-request-id"],
+                    calls[1].kwargs["headers"]["x-ms-client-request-id"],
+                )
+
+    def test_non_dns_connection_failure_does_not_replay_mutation(self) -> None:
+        self.arm.session.request.side_effect = requests.ConnectionError(
+            "connection reset after submission"
+        )
+        with self.assertRaises(requests.ConnectionError):
+            self.arm.request("POST", "/commit")
+        self.arm.session.request.assert_called_once()
+
+    def test_mutation_read_timeout_is_not_replayed_despite_prior_dns_context(
+        self,
+    ) -> None:
+        error = requests.ReadTimeout("response lost after submission")
+        error.__cause__ = socket.gaierror(11001, "prior DNS error")
+        self.arm.session.request.side_effect = error
+        with self.assertRaises(requests.ReadTimeout):
+            self.arm.request("POST", "/commit")
+        self.arm.session.request.assert_called_once()
+
+    def test_dns_retries_are_bounded_even_with_a_long_operation_timeout(self) -> None:
+        self.arm.timeout = 7200
+        self.arm.session.request.side_effect = requests.ConnectionError(
+            socket.gaierror(11001, "getaddrinfo failed")
+        )
+        clock = [0.0]
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            with self.assertRaises(requests.ConnectionError):
+                self.arm.request("POST", "/commit")
+        self.assertEqual(300, clock[0])
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    def test_initial_vault_registration_error_is_retried_before_policy_creation(
+        self, sleep: Mock
+    ) -> None:
+        policy = _VAULT + "/replicationPolicies/policy"
+        self.arm.session.request.side_effect = [
+            _response(
+                400,
+                {
+                    "error": {
+                        "code": "BadRequest",
+                        "details": [{"code": "SubscriptionIdNotRegisteredWithSrs"}],
+                    }
+                },
+            ),
+            _response(404, {}),
+        ]
+        self.assertEqual({}, self.arm.get(policy, allow_missing=True))
+        self.assertEqual(2, self.arm.session.request.call_count)
+        sleep.assert_called_once()
+
+    def test_registration_retry_does_not_hide_other_errors_or_replay_mutations(
+        self,
+    ) -> None:
+        for method, resource, code in (
+            ("GET", _VAULT + "/replicationPolicies/policy", "InvalidPolicy"),
+            (
+                "POST",
+                _VAULT + "/replicationPolicies/policy",
+                "SubscriptionIdNotRegisteredWithSrs",
+            ),
+            ("GET", "/other/resource", "SubscriptionIdNotRegisteredWithSrs"),
+        ):
+            with self.subTest(method=method, resource=resource, code=code):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = None
+                self.arm.session.request.return_value = _response(
+                    400, {"error": {"code": code}}
+                )
+                with self.assertRaises(LisaException):
+                    self.arm.request(method, resource)
+                self.arm.session.request.assert_called_once()
+
+    def test_vault_readiness_retry_respects_a_five_minute_budget(self) -> None:
+        self.arm.timeout = 7200
+        self.arm.session.request.return_value = _response(
+            400, {"error": {"code": "SubscriptionIdNotRegisteredWithSrs"}}
+        )
+        clock = [0.0]
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            with self.assertRaisesRegex(LisaException, "SubscriptionIdNotRegistered"):
+                self.arm.get(_VAULT + "/replicationPolicies/policy")
+        self.assertEqual(300, clock[0])
+
     def test_transport_retry_respects_shared_cleanup_deadline(self) -> None:
         self.arm.timeout = 1
         self.arm.session.request.side_effect = requests.ReadTimeout("timeout")
@@ -511,6 +654,7 @@ class Asr540RunCommandTestCase(TestCase):
             polling_interval=0,
             authentication_policy=SansIOHTTPPolicy(),
             per_retry_policies=[_RequestLoggingPolicy(self.guest.arm)],
+            retry_policy=_RunCommandRetryPolicy(),
         )
         self.addCleanup(client.close)
         self.guest.compute = client
@@ -557,6 +701,81 @@ class Asr540RunCommandTestCase(TestCase):
         self.assertEqual(1, len(policies))
         self.assertIsInstance(policies[0], _RequestLoggingPolicy)
         self.assertIs(self.guest.arm, policies[0].arm)
+        self.assertIsInstance(
+            client.call_args.kwargs["retry_policy"], _RunCommandRetryPolicy
+        )
+
+    def test_real_sdk_never_replays_ambiguous_submission(self) -> None:
+        client = ComputeManagementClient(
+            Mock(),
+            "sub",
+            authentication_policy=SansIOHTTPPolicy(),
+            retry_policy=_RunCommandRetryPolicy(),
+        )
+        self.addCleanup(client.close)
+        self.guest.compute = client
+        for status in (500, 503, 504):
+            with self.subTest(status=status):
+
+                def send(
+                    request: Any, status: int = status, **kwargs: Any
+                ) -> RequestsTransportResponse:
+                    response = requests.Response()
+                    response.status_code = status
+                    response.headers["Content-Type"] = "application/json"
+                    response._content = b'{"error":{"code":"ServerError"}}'
+                    return RequestsTransportResponse(request, response)
+
+                with patch.object(
+                    client._client._pipeline._transport, "send", side_effect=send
+                ) as transport:
+                    with self.assertRaises(HttpResponseError):
+                        self.guest.run(self.vm_id, "destructive-guest-command")
+                self.assertEqual(1, transport.call_count)
+                self.assertEqual("POST", transport.call_args.args[0].method)
+
+    def test_real_sdk_still_retries_polling_gets(self) -> None:
+        client = ComputeManagementClient(
+            Mock(),
+            "sub",
+            polling_interval=0,
+            authentication_policy=SansIOHTTPPolicy(),
+            retry_policy=_RunCommandRetryPolicy(retry_backoff_factor=0),
+        )
+        self.addCleanup(client.close)
+        self.guest.compute = client
+        methods = []
+        failed_get = False
+
+        def send(request: Any, **kwargs: Any) -> RequestsTransportResponse:
+            nonlocal failed_get
+            methods.append(request.method)
+            response = requests.Response()
+            response.headers["Content-Type"] = "application/json"
+            if request.method == "POST":
+                response.status_code = 202
+                response.headers[
+                    "Azure-AsyncOperation"
+                ] = "https://management.azure.com/operations/test?api-version=test"
+                body = {}
+            elif not failed_get:
+                failed_get = True
+                response.status_code = 503
+                body = {"error": {"code": "ServerBusy"}}
+            else:
+                response.status_code = 200
+                body = self._result("kernel\nLISA_RUN_COMMAND_test:0\n")
+                body["status"] = "Succeeded"
+            response._content = json.dumps(body).encode()
+            return RequestsTransportResponse(request, response)
+
+        with patch.object(
+            client._client._pipeline._transport, "send", side_effect=send
+        ):
+            self.assertEqual("kernel", self.guest.run(self.vm_id, "uname -r"))
+        self.assertEqual(1, methods.count("POST"))
+        self.assertTrue(failed_get)
+        self.assertGreaterEqual(methods.count("GET"), 2)
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.wait_operation")
     def test_checks_script_exit_code_not_just_successful_azure_operation(
@@ -699,7 +918,6 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.arm.wait.side_effect = lambda description, action: action()
         self.scenario.settings = _settings()
         self.scenario._delete_vault = Mock()
-        self.scenario._delete_bootstrap = Mock()
         self.scenario.log = Mock()
         self.scenario.item_id = _PRIMARY + "/replicationProtectedItems/test"
         self.scenario.item_ids = [self.scenario.item_id]
@@ -735,6 +953,7 @@ class Asr540ScenarioTestCase(TestCase):
         )
         self.scenario._network = Mock(return_value=(network, "default"))
         self.scenario._check_bootstrap_ownership = Mock()
+        self.scenario._check_guest = Mock()
         self.scenario._network.return_value = ("/shared-network", "default")
         with self.assertRaisesRegex(LisaException, "LISA-owned source network"):
             self.scenario._provision()
@@ -825,7 +1044,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.bootstrap_tag = "run"
         self.scenario.arm.get.return_value = {"tags": {"lisa-isolated-run": "other"}}
         with self.assertRaisesRegex(LisaException, "unowned bootstrap"):
-            _Scenario._delete_bootstrap(self.scenario)
+            _Scenario._check_bootstrap_ownership(self.scenario)
         self.scenario.arm.operation.assert_not_called()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
@@ -844,7 +1063,7 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._vm.assert_not_called()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
-    def test_guest_os_gate_rejects_other_releases_without_using_ssh(
+    def test_guest_os_gate_accepts_distro_families_without_using_ssh(
         self, context: Mock
     ) -> None:
         context.return_value.resource_group_is_specified = True
@@ -858,16 +1077,155 @@ class Asr540ScenarioTestCase(TestCase):
             }
         )
         self.scenario._command = Mock()
-        for identity in ("ubuntu\n22.10", "ubuntu\n24.04", "debian\n22.04"):
+        for identity in ("freebsd\n14\nx86_64", "ubuntu\n24.04\naarch64", "invalid"):
             with self.subTest(identity=identity):
                 self.scenario._command.return_value = identity
                 with self.assertRaises(SkippedException):
+                    self.scenario._check_guest()
+        for distro, version in (
+            ("ubuntu", "24.04"),
+            ("debian", "12"),
+            ("rhel", "9.6"),
+            ("sles", "15.6"),
+            ("sles_sap", "15.6"),
+            ("ol", "9.6"),
+            ("almalinux", "9.6"),
+            ("rocky", "9.6"),
+        ):
+            with self.subTest(distro=distro):
+                identity = f"{distro}\n{version}\nx86_64"
+                self.assertEqual((distro, version), _guest_identity(identity))
+                self.scenario._command.return_value = identity
+                self.scenario._check_guest()
+                with self.assertRaisesRegex(LisaException, "SCSI"):
                     self.scenario._preflight()
-        self.scenario._command.return_value = "ubuntu\n22.04"
-        with self.assertRaisesRegex(LisaException, "SCSI"):
-            self.scenario._preflight()
         self.scenario.source.execute.assert_not_called()
         self.scenario.arm.operation.assert_not_called()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
+    def test_unsupported_guest_skips_before_runtime_resources(
+        self, context: Mock
+    ) -> None:
+        context.return_value.resource_group_is_specified = True
+        self.scenario.platform = Mock()
+        self.scenario.platform.runbook.keep_environment = "failed"
+        self.scenario.environment = Mock()
+        self.scenario.source = Mock()
+        self.scenario._command = Mock(return_value="freebsd\n14\nx86_64")
+        self.scenario._phase = Mock(side_effect=lambda name, action: action())
+        self.scenario._runtime_network = Mock()
+        with self.assertRaises(SkippedException):
+            self.scenario.run()
+        self.scenario._runtime_network.assert_not_called()
+        self.scenario.arm.operation.assert_not_called()
+        self.scenario.arm.session.close.assert_called_once()
+
+    def test_kernel_preparation_reboots_and_sets_new_baseline(self) -> None:
+        self.scenario.source = Mock()
+        self.scenario.source_id = "/source"
+        self.scenario.protection_started = False
+        self.scenario.distro = "ubuntu"
+        self.scenario.image_kernel = "6.8.0-1070-azure"
+        self.scenario.settings.required_kernel = "6.8.0-1073-azure"
+        self.scenario._command = Mock(
+            side_effect=[
+                "LISA_ASR_KERNEL=6.8.0-1073-azure",
+                "old-boot",
+                "new-boot",
+                "6.8.0-1073-azure",
+            ]
+        )
+        self.scenario._prepare_kernel()
+        self.assertEqual("6.8.0-1073-azure", self.scenario.kernel)
+        self.scenario.arm.operation.assert_called_once_with(
+            "POST", "/source/restart", version="2023-09-01"
+        )
+        self.scenario.source.mark_dirty.assert_called_once()
+
+    def test_oracle_clock_preparation_is_scoped_and_reports_sync_separately(
+        self,
+    ) -> None:
+        self.scenario.source = Mock()
+        self.scenario.protection_started = False
+        self.scenario._command = Mock(
+            return_value="LISA_ASR_RTC=UTC\nLISA_ASR_CLOCK_SYNCHRONIZED=yes"
+        )
+        for distro in ("ubuntu", "debian", "rhel", "sles", "almalinux", "rocky"):
+            self.scenario.distro = distro
+            self.scenario._prepare_clock()
+        self.scenario._command.assert_not_called()
+        self.scenario.distro = "ol"
+        self.scenario._prepare_clock()
+        self.scenario._command.assert_called_once()
+        self.scenario.source.mark_dirty.assert_called_once()
+        self.scenario.log.warning.assert_not_called()
+        self.scenario._command.return_value = "LISA_ASR_RTC=UTC"
+        self.scenario._prepare_clock()
+        self.scenario.log.warning.assert_called_once()
+
+    def test_oracle_clock_preparation_rejects_protected_or_unverified_guest(
+        self,
+    ) -> None:
+        self.scenario.distro = "ol"
+        self.scenario.source = Mock()
+        self.scenario._command = Mock(return_value="no verification")
+        self.scenario.protection_started = True
+        with self.assertRaisesRegex(LisaException, "protected VM"):
+            self.scenario._prepare_clock()
+        self.scenario._command.assert_not_called()
+        self.scenario.protection_started = False
+        with self.assertRaisesRegex(LisaException, "unverified"):
+            self.scenario._prepare_clock()
+        self.scenario._command.side_effect = LisaException("RTC conversion failed")
+        with self.assertRaisesRegex(LisaException, "RTC conversion failed"):
+            self.scenario._prepare_clock()
+
+    def test_kernel_preparation_skips_reboot_for_current_release(self) -> None:
+        self.scenario.source = Mock()
+        self.scenario.protection_started = False
+        self.scenario.distro = "rhel"
+        self.scenario.image_kernel = "5.14.0-570.12.1.el9_6.x86_64"
+        self.scenario.settings.required_kernel = self.scenario.image_kernel
+        self.scenario._command = Mock(
+            side_effect=[
+                f"LISA_ASR_KERNEL={self.scenario.image_kernel}",
+                self.scenario.image_kernel,
+            ]
+        )
+        self.scenario._prepare_kernel()
+        self.scenario.arm.operation.assert_not_called()
+        self.assertEqual(self.scenario.image_kernel, self.scenario.kernel)
+
+    def test_kernel_preparation_rejects_wrong_boot_or_missing_result(self) -> None:
+        self.scenario.source = Mock()
+        self.scenario.source_id = "/source"
+        self.scenario.protection_started = False
+        self.scenario.distro = "ubuntu"
+        self.scenario.image_kernel = "6.8.0-1070-azure"
+        self.scenario.settings.required_kernel = "6.8.0-1073-azure"
+        for results, error in (
+            (["no result"], "one exact release"),
+            (
+                [
+                    "LISA_ASR_KERNEL=6.8.0-1073-azure",
+                    "old-boot",
+                    "new-boot",
+                    "6.8.0-1070-azure",
+                ],
+                "expected 6.8.0-1073-azure",
+            ),
+        ):
+            with self.subTest(results=results):
+                self.scenario._command = Mock(side_effect=results)
+                with self.assertRaisesRegex(LisaException, error):
+                    self.scenario._prepare_kernel()
+
+    def test_kernel_preparation_refuses_protected_vm(self) -> None:
+        self.scenario.protection_started = True
+        self.scenario._command = Mock()
+        with self.assertRaisesRegex(LisaException, "protected VM"):
+            self.scenario._prepare_kernel()
+        self.scenario._command.assert_not_called()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_node_context")
     def test_guest_commands_use_node_arm_identity_not_ssh(self, context: Mock) -> None:
@@ -1301,8 +1659,93 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual("/source-vm", self.scenario._switch.call_args_list[1].args[0])
         self.scenario._cleanup.assert_called_once()
 
+    def test_requested_kernel_precedes_disk_preparation_and_replication(self) -> None:
+        self.scenario.settings.required_kernel = "latest_6.8"
+        phases = []
+        self.scenario._phase = Mock(
+            side_effect=lambda name, action: phases.append(name)
+        )
+        self.scenario.recovery_rg = "/recovery"
+        self.scenario.run()
+        self.assertLess(phases.index("preflight"), phases.index("prepare_kernel"))
+        self.assertLess(
+            phases.index("prepare_kernel"), phases.index("prepare_scratch_data")
+        )
+        self.assertLess(
+            phases.index("prepare_kernel"), phases.index("enable_replication")
+        )
+
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    def setUp(self) -> None:
+        self.platform = object.__new__(AzurePlatform)
+        self.platform._log = Mock()
+        self.platform._rm_client = Mock()
+        self.platform._isolated_shared_resource_group = "bootstrap"
+        self.platform._isolated_run_id = "run"
+        self.platform._isolated_environment_groups = {"source-one", "source-two"}
+        self.groups = self.platform._rm_client.resource_groups
+        self.groups.check_existence.return_value = False
+        self.groups.get.return_value.tags = {"lisa-isolated-run": "run"}
+
+    @patch("lisa.sut_orchestrator.azure.platform_.get_environment_context")
+    def test_environment_is_tracked_before_deployment_can_fail(
+        self, context: Mock
+    ) -> None:
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub", isolated_shared_resources=True
+        )
+        self.platform.runbook = Mock()
+        self.platform._create_deployment_parameters = Mock(
+            side_effect=LisaException("deployment preparation failed")
+        )
+        with self.assertRaisesRegex(LisaException, "deployment preparation failed"):
+            self.platform._deploy_environment(Mock(id=3), Mock())
+        self.assertIn(
+            context.return_value.resource_group_name,
+            self.platform._isolated_environment_groups,
+        )
+
+    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    def test_bootstrap_teardown_waits_for_all_environment_groups(
+        self, wait: Mock
+    ) -> None:
+        self.groups.check_existence.side_effect = [False, True]
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+        self.groups.check_existence.side_effect = None
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_called_once_with("bootstrap")
+        wait.assert_called_once()
+
+    def test_bootstrap_retained_when_environment_query_fails(self) -> None:
+        self.groups.check_existence.side_effect = HttpResponseError("unavailable")
+        with self.assertRaises(HttpResponseError):
+            self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+
+    def test_bootstrap_retained_without_matching_ownership(self) -> None:
+        self.groups.get.return_value.tags = {"lisa-isolated-run": "other"}
+        with self.assertRaisesRegex(LisaException, "unowned bootstrap"):
+            self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+
+    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    def test_bootstrap_cleanup_without_scenario_or_deployment(self, wait: Mock) -> None:
+        self.platform._isolated_environment_groups.clear()
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_called_once_with("bootstrap")
+        wait.assert_called_once()
+
+    def test_shared_bootstrap_and_absent_isolated_group_are_not_deleted(self) -> None:
+        self.platform._isolated_shared_resource_group = ""
+        self.platform._cleanup()
+        self.groups.get.assert_not_called()
+        self.platform._isolated_shared_resource_group = "bootstrap"
+        self.groups.get.side_effect = ResourceNotFoundError("already gone")
+        self.platform._cleanup()
+        self.groups.begin_delete.assert_not_called()
+
     def test_storage_names_isolate_runs_without_changing_shared_defaults(self) -> None:
         self.assertEqual(
             "lisascentralus12345678",

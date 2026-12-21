@@ -25,6 +25,9 @@ variable:
   - name: asr_operation_timeout
     value: 7200
     is_case_visible: true
+  - name: asr_required_kernel
+    value: default
+    is_case_visible: true
 concurrency: 1
 notifier:
   - type: html
