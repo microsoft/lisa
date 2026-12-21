@@ -19,6 +19,8 @@ parameters:
 variables:
   - name: REGRESSION_SUMMARY
     value: 'Not executed or no guest tests required'
+  - name: CASE_RESULT_SUMMARY
+    value: 'No guest test results reported'
   - name: pythonVersion
     value: '3.12'
 
@@ -258,6 +260,15 @@ jobs:
         print(f"##vso[task.setvariable variable=RECOMMENDED_CASE_COUNT]{len(recommendations)}")
         execution_result = "Skipped" if not cases else "Not completed"
         print(f"##vso[task.setvariable variable=TEST_EXECUTION_RESULT]{execution_result}")
+        case_result_summary = (
+            "Selected; execution has not started"
+            if cases
+            else "No guest test cases selected"
+        )
+        print(
+            "##vso[task.setvariable variable=CASE_RESULT_SUMMARY]"
+            + case_result_summary
+        )
         manual_summary = recommendation_table(recommendations)
         encoded_summary = (
             manual_summary.replace("%", "%AZP25")
@@ -269,6 +280,8 @@ jobs:
         if recommendations:
             print("##vso[task.setvariable variable=REGRESSION_SUMMARY]"
                   "MANUAL REQUIRED; NOT EXECUTED; no regression verdict")
+            print("##vso[task.setvariable variable=CASE_RESULT_SUMMARY]"
+                  "NOT EXECUTED; dedicated-platform validation is required")
             summary_path = Path("ai_selection/manual-recommendations.md").resolve()
             summary_path.write_text(
                 "## Dedicated-platform validation required\n\n" + plan["reason"] +
@@ -308,16 +321,77 @@ jobs:
         results = json.loads(path.read_text())
         if not results or any(r["status"] == "running" for r in results):
             raise RuntimeError("Validation comparison report is incomplete.")
-        head_statuses = {
-            case["head"]["status"]
-            for group in results for case in group["cases"].values()
-        }
+        plan = json.loads(
+            Path("ai_selection/ai_selected_cases.json").read_text(encoding="utf-8")
+        )
+        comparison_counts = {}
+        case_summaries = []
+        head_statuses = set()
+        for index, planned_group in enumerate(plan["groups"]):
+            result = results[index] if index < len(results) else {}
+            reported_cases = result.get("cases", {})
+            for name in planned_group["cases"]:
+                case = reported_cases.get(name, {})
+                head = case.get("head", {})
+                head_status = head.get("status", "not_reported")
+                comparison = case.get("comparison", "inconclusive")
+                head_statuses.add(head_status)
+                comparison_counts[comparison] = (
+                    comparison_counts.get(comparison, 0) + 1
+                )
+
+                if head_status == "passed":
+                    explanation = "PR run PASSED; baseline rerun skipped"
+                elif head_status in ("failed", "error"):
+                    baseline_status = case.get("base", {}).get("status")
+                    if comparison == "different_failure":
+                        explanation = (
+                            "PR and baseline both failed differently; "
+                            "cause is undetermined"
+                        )
+                    elif comparison == "suspected_regression":
+                        explanation = "PR failed; baseline passed (possible regression)"
+                    elif comparison == "same_failure":
+                        explanation = (
+                            "PR and baseline had the same failure; "
+                            "this does not prove no regression"
+                        )
+                    elif baseline_status:
+                        explanation = (
+                            f"PR run {head_status}; baseline run {baseline_status}; "
+                            "comparison inconclusive"
+                        )
+                    else:
+                        explanation = (
+                            f"PR run {head_status}; baseline comparison did not complete"
+                        )
+                elif head_status == "skipped":
+                    explanation = "PR run SKIPPED; no baseline comparison"
+                elif head_status in ("missing", "not_reported"):
+                    explanation = (
+                        "No JUnit result for this selected case; "
+                        "execution is not confirmed"
+                    )
+                else:
+                    explanation = (
+                        f"PR result is {head_status}; baseline comparison inconclusive"
+                    )
+                case_summaries.append(f"{name}: {explanation}")
+
         unknown = head_statuses - {
-            "passed", "failed", "error", "skipped", "missing", "inconsistent"
+            "passed",
+            "failed",
+            "error",
+            "skipped",
+            "missing",
+            "inconsistent",
+            "not_reported",
         }
         if unknown:
             raise ValueError(f"Unknown head test statuses: {sorted(unknown)}")
-        if head_statuses == {"passed"}:
+        if not head_statuses:
+            execution_result = "Not completed"
+        elif head_statuses == {"passed"}:
             execution_result = "Passed"
         elif head_statuses.intersection({"failed", "error"}):
             execution_result = "Failed"
@@ -326,25 +400,50 @@ jobs:
         else:
             execution_result = "Incomplete"
         print(f"##vso[task.setvariable variable=TEST_EXECUTION_RESULT]{execution_result}")
-        counts = {}
         for group in results:
             print(group["image"], group["status"], group["details"])
-            for name, case in group["cases"].items():
-                verdict = case["comparison"]
-                counts[verdict] = counts.get(verdict, 0) + 1
-                print(name, verdict, "head:", case["head"]["status"],
-                      "base:", case.get("base", {}).get("status", "not run"))
-        summary = "; ".join(f"{key}: {value}" for key, value in sorted(counts.items()))
+        case_result_summary = "<br>".join(case_summaries)
+        if not case_result_summary:
+            case_result_summary = "No JUnit case results were reported"
+        print(
+            "##vso[task.setvariable variable=CASE_RESULT_SUMMARY]"
+            + case_result_summary
+        )
+
+        comparison_explanations = {
+            "different_failure": (
+                "PR and baseline failed differently; cause is undetermined"
+            ),
+            "inconclusive": "baseline comparison did not complete",
+            "not_required": "PR case passed; baseline rerun was skipped",
+            "same_failure": (
+                "same failure in PR and baseline; not proof of no regression"
+            ),
+            "suspected_regression": "PR failed while baseline passed",
+        }
+        summary_parts = [
+            f"{comparison_explanations.get(key, key)}: {value}"
+            for key, value in sorted(comparison_counts.items())
+        ]
         if any(r["status"] == "failed" for r in results):
-            summary = "BLOCKED; " + summary
+            summary = (
+                "Validation failed or comparison was incomplete for at least one "
+                "image group. "
+                + "; ".join(summary_parts)
+            )
         else:
-            summary = "No new failure observed; " + summary
+            summary = "; ".join(summary_parts) or "No baseline comparison was needed"
         print(f"##vso[task.setvariable variable=REGRESSION_SUMMARY]{summary}")
         summary_file = Path(os.environ["BUILD_ARTIFACTSTAGINGDIRECTORY"]) / "regression.md"
         summary_file.write_text(
-            "## Failure-triggered baseline comparison\n\n" + summary +
-            "\n\n`same_failure` is not a test PASS or proof of no regression. "
-            "A common failure can mask later failures. See the JSON/runtime artifacts.\n"
+            "## PR validation results\n\n"
+            f"Test execution: {execution_result}\n\n"
+            "### Case results\n\n"
+            + "\n".join(f"* {item}" for item in case_summaries)
+            + "\n\n### Baseline comparison\n\n"
+            + summary
+            + "\n\nA matching failure is not a test PASS or proof of no regression. "
+            "See the JSON/runtime artifacts for full details.\n"
         )
         print(f"##vso[task.uploadsummary]{summary_file}")
         PY
@@ -402,13 +501,19 @@ jobs:
           | Item | Result |
           |---|---|
           | Selection status | `$(SELECTION_STATUS)` |
-          | Selected for Azure execution | $(CASE_COUNT) |
+          | Cases selected (planned; not an execution count) | $(CASE_COUNT) |
           | Recommended, not executed | $(RECOMMENDED_CASE_COUNT) |
           | Marketplace image | $(MARKETPLACE_IMAGE) |
           | Test execution result | $(TEST_EXECUTION_RESULT) |
+          | Case-by-case results | $(CASE_RESULT_SUMMARY) |
           | Baseline comparison | $(REGRESSION_SUMMARY) |
 
-          **Selected cases:** $(CASE_NAMES)
+          **Selected cases (planned):** $(CASE_NAMES)
+
+          `PR run PASSED; baseline rerun skipped` means that case passed on the PR
+          branch, so the baseline was not rerun. `No JUnit result reported` means
+          execution is not confirmed. A blocked or different-failure comparison is
+          not evidence that the PR introduced a code regression.
 
           ### Recommended cases (NOT EXECUTED)
 
