@@ -70,6 +70,7 @@ platform:
         type: azcli
         tenant_id: $(asr_tenant_id)
         allow_all_tenants: false
+        require_tenant_id: true
       deploy: true
       wait_delete: true
       create_public_address: false

@@ -19,7 +19,7 @@ from dataclasses_json import dataclass_json
 from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD, Cloud
 
 from lisa import schema, secret
-from lisa.util import subclasses
+from lisa.util import LisaException, constants, subclasses
 from lisa.util.logger import Logger
 
 from .common import get_static_access_token
@@ -101,6 +101,7 @@ class AzureCredentialSchema(schema.TypedSchema, schema.ExtendableSchemaMixin):
     tenant_id: str = ""
     client_id: str = ""
     allow_all_tenants: bool = True
+    require_tenant_id: bool = False
 
 
 @dataclass_json()
@@ -170,12 +171,21 @@ class AzureCredential(subclasses.BaseClassWithRunbookMixin):
         self._log.debug(f"Credential type: {self._credential_type}")
         self._cloud = cloud
 
+        assert runbook, "azure_credential shouldn't be empty"
+        if runbook.require_tenant_id and (
+            not runbook.tenant_id
+            or not constants.GUID_REGEXP.fullmatch(runbook.tenant_id.lower())
+        ):
+            raise LisaException(
+                "This credential requires an explicit tenant UUID in its runbook; "
+                "environment and active CLI tenants are not accepted as substitutes."
+            )
+
         # parameters overwrite seq: env var <- runbook <- cmd
         self._tenant_id = os.environ.get("AZURE_TENANT_ID", "")
         self._client_id = os.environ.get("AZURE_CLIENT_ID", "")
         self._allow_all_tenants = False
 
-        assert runbook, "azure_credential shouldn't be empty"
         if runbook.tenant_id:
             self._tenant_id = runbook.tenant_id
             self._log.debug(f"Use defined tenant id: {self._tenant_id}")

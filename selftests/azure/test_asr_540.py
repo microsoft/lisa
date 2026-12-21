@@ -44,6 +44,7 @@ from lisa.sut_orchestrator.azure.common import (
     get_deployable_storage_path,
     get_storage_account_name,
 )
+from lisa.sut_orchestrator.azure.credential import AzureCredentialSchema
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
 from lisa.sut_orchestrator.azure.transformers import _load_platform
 from lisa.testselector import select_testcases
@@ -99,6 +100,70 @@ def _response(
 
 
 class Asr540SettingsTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
+    @patch("lisa.sut_orchestrator.azure.platform_.DefaultAzureCredential")
+    @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")
+    def test_pilot_rejects_missing_or_invalid_explicit_tenant(
+        self, cli: Mock, ambient: Mock, subscriptions: Mock
+    ) -> None:
+        runbook = (
+            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
+        )
+        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        with patch.dict(
+            "os.environ", {"AZURE_TENANT_ID": "11111111-2222-3333-4444-555555555555"}
+        ):
+            for tenant in ("", "common", "organizations", "not-a-uuid", " ", "1" * 32):
+                with self.subTest(tenant=tenant):
+                    resolved = replace_variables(
+                        copy.deepcopy(data),
+                        load_variables(
+                            data,
+                            ["asr_540_enabled:true", f"asr_tenant_id:{tenant}"],
+                        ),
+                    )
+                    platform = object.__new__(AzurePlatform)
+                    platform._azure_runbook = AzurePlatformSchema.from_dict(
+                        resolved["platform"][0]["azure"]
+                    )
+                    platform._log = Mock()
+                    platform._credentials = {}
+                    platform.subscription_id = "sub"
+                    platform.cloud = Mock()
+                    with self.assertRaisesRegex(LisaException, "explicit tenant UUID"):
+                        platform._initialize_credential()
+        cli.assert_not_called()
+        ambient.assert_not_called()
+        subscriptions.assert_not_called()
+
+    @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
+    @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")
+    def test_ordinary_cli_runbooks_preserve_ambient_tenant_defaults(
+        self, cli: Mock, subscriptions: Mock
+    ) -> None:
+        for tenant in ("", "11111111-2222-3333-4444-555555555555"):
+            with self.subTest(tenant=tenant), patch.dict(
+                "os.environ", {"AZURE_TENANT_ID": tenant}
+            ):
+                platform = object.__new__(AzurePlatform)
+                platform._azure_runbook = AzurePlatformSchema(
+                    subscription_id="sub",
+                    credential=AzureCredentialSchema(type="azcli"),
+                )
+                platform._log = Mock()
+                platform._credentials = {}
+                platform.subscription_id = "sub"
+                platform.cloud = Mock()
+                platform.cloud.endpoints.resource_manager = (
+                    "https://management.azure.com"
+                )
+                platform._initialize_credential()
+                cli.assert_called_with(
+                    logger=platform._log,
+                    tenant_id=tenant,
+                    additionally_allowed_tenants=["*"],
+                )
+
     @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
     @patch("lisa.sut_orchestrator.azure.platform_.DefaultAzureCredential")
     @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")

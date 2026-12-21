@@ -73,7 +73,11 @@ reusable test infrastructure.
 The supplied preview runbook explicitly selects ``AzureCliCredential`` rather
 than an ambient default credential chain. Use an already authorized Azure CLI
 profile and pass its approved tenant UUID with ``asr_tenant_id``; wildcard
-cross-tenant authentication is disabled. It does not log in or change the CLI's
+cross-tenant authentication is disabled. This runbook sets ``require_tenant_id``
+to require an explicit tenant UUID before credential initialization; neither
+``AZURE_TENANT_ID`` nor the active CLI tenant can supply a missing value.
+Ordinary credential runbooks retain their existing defaults.
+It does not log in or change the CLI's
 active subscription. Service-principal or other credential providers require a
 separately reviewed runbook, not implicit fallback from this one.
 
