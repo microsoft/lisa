@@ -65,6 +65,26 @@ def generate_runner(
 
 
 class RootRunnerCleanupTestCase(TestCase):
+    @patch("lisa.runner.transformer.run")
+    @patch("lisa.runner.flush_notifications")
+    def test_notifier_failure_preserves_close_errors_and_runs_transformers(
+        self, flush: MagicMock, transform: MagicMock
+    ) -> None:
+        root = RootRunner(MagicMock())
+        root._log = MagicMock()
+        first = MagicMock(id="first")
+        first.close.side_effect = LisaException("runner failure")
+        root._runners = [first]
+        flush.side_effect = LisaException("notifier failure")
+        transform.side_effect = LisaException("transformer failure")
+        with self.assertRaises(LisaException) as raised:
+            root._cleanup()
+        for message in ("runner failure", "notifier failure", "transformer failure"):
+            self.assertIn(message, str(raised.exception))
+        first.close.assert_called_once()
+        transform.assert_called_once()
+        self.assertEqual([], root._runners)
+
     def test_second_sigint_forces_teardown_even_across_nested_scopes(self) -> None:
         script = textwrap.dedent(
             """

@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import requests
 import yaml
+from azure.core.credentials import AccessToken
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
@@ -43,6 +44,7 @@ from lisa.sut_orchestrator.azure.common import (
     _generate_sas_token_for_vhd,
     get_deployable_storage_path,
     get_storage_account_name,
+    get_vhd_details,
 )
 from lisa.sut_orchestrator.azure.credential import AzureCredentialSchema
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
@@ -100,6 +102,39 @@ def _response(
 
 
 class Asr540SettingsTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
+    @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")
+    def test_cli_cache_separates_wildcard_tenant_policies(
+        self, cli: Mock, subscriptions: Mock
+    ) -> None:
+        for first in (True, False):
+            with self.subTest(first=first):
+                platform = object.__new__(AzurePlatform)
+                platform._log = Mock()
+                platform._credentials = {}
+                platform.subscription_id = "sub"
+                platform.cloud = Mock()
+                platform.cloud.endpoints.resource_manager = (
+                    "https://management.azure.com"
+                )
+                expected = [Mock(), Mock()]
+                cli.side_effect = expected
+                for index, allow_all in enumerate((first, not first)):
+                    platform._azure_runbook = AzurePlatformSchema(
+                        subscription_id="sub",
+                        credential=AzureCredentialSchema(
+                            type="azcli",
+                            tenant_id="11111111-2222-3333-4444-555555555555",
+                            allow_all_tenants=allow_all,
+                        ),
+                    )
+                    platform._initialize_credential()
+                    self.assertIs(expected[index], platform.credential)
+                    self.assertEqual(
+                        ["*"] if allow_all else None,
+                        cli.call_args.kwargs["additionally_allowed_tenants"],
+                    )
+
     @patch("lisa.sut_orchestrator.azure.platform_.SubscriptionClient")
     @patch("lisa.sut_orchestrator.azure.platform_.DefaultAzureCredential")
     @patch("lisa.sut_orchestrator.azure.credential._RetryingAzureCliCredential")
@@ -948,6 +983,61 @@ class Asr540ArmTestCase(TestCase):
 
 
 class Asr540RunCommandTestCase(TestCase):
+    def test_real_sdk_rechecks_cancellation_and_deadline_after_auth(self) -> None:
+        for failure in ("cancelled", "deadline", "remaining-budget"):
+            with self.subTest(failure=failure):
+                self._assert_sdk_auth_guard(failure)
+
+    def _assert_sdk_auth_guard(self, failure: str) -> None:
+        clock = [0.0]
+        cancelled = [False]
+        credential = Mock(spec=["get_token"])
+
+        def token(*args: Any, **kwargs: Any) -> AccessToken:
+            cancelled[0] = failure == "cancelled"
+            clock[0] = 11 if failure == "deadline" else 9
+            return AccessToken("test-token", 2524608000)
+
+        def check() -> None:
+            if cancelled[0]:
+                raise LisaException("cancelled during authentication")
+
+        def send(request: Any, **kwargs: Any) -> RequestsTransportResponse:
+            for timeout in ("connection_timeout", "read_timeout"):
+                self.assertLessEqual(kwargs[timeout], 1)
+            response = requests.Response()
+            response.status_code = 200
+            response.headers["Content-Type"] = "application/json"
+            response._content = json.dumps(
+                self._result("ok\nLISA_RUN_COMMAND_test:0\n")
+            ).encode()
+            return RequestsTransportResponse(request, response)
+
+        credential.get_token.side_effect = token
+        platform = Mock(credential=credential, subscription_id="sub")
+        platform.cloud.endpoints.resource_manager = "https://management.azure.com"
+        guest = _RunCommand(platform, self.guest.arm)
+        self.addCleanup(guest.compute.close)
+        with patch.object(
+            guest.compute._client._pipeline._transport, "send", side_effect=send
+        ) as transport, patch(
+            "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+            side_effect=check,
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ):
+            if failure == "remaining-budget":
+                self.assertEqual(
+                    "ok", guest.run(self.vm_id, "fake-transport-only", deadline=10)
+                )
+                transport.assert_called_once()
+            else:
+                with self.assertRaisesRegex(LisaException, "cancelled|Timed out"):
+                    guest.run(self.vm_id, "destructive-command", deadline=10)
+                transport.assert_not_called()
+        credential.get_token.assert_called_once()
+
     def setUp(self) -> None:
         patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep").start()
         self.guest = object.__new__(_RunCommand)
@@ -2435,6 +2525,37 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.common.find_storage_account")
+    @patch("lisa.sut_orchestrator.azure.common.get_vhd_details_by_resource_graph")
+    @patch("lisa.sut_orchestrator.azure.common.get_storage_client")
+    def test_isolated_staged_vhd_resolves_without_graph_or_cached_inventory(
+        self, storage: Mock, graph: Mock, cached: Mock
+    ) -> None:
+        self.platform.subscription_id = "sub"
+        self.platform.cloud = Mock()
+        self.platform.credential = Mock()
+        self.platform._azure_runbook = AzurePlatformSchema(
+            subscription_id="sub",
+            isolated_shared_resources=True,
+            shared_resource_group_name="bootstrap",
+        )
+        storage.return_value.storage_accounts.get_properties.return_value = Mock(
+            id="/subscriptions/sub/resourceGroups/bootstrap/providers/"
+            "Microsoft.Storage/storageAccounts/staged",
+            location="centralus",
+        )
+        details = get_vhd_details(
+            self.platform, "https://staged.blob.core.windows.net/images/opaque.vhd"
+        )
+        self.assertEqual("bootstrap", details["resource_group_name"])
+        self.assertEqual("staged", details["account_name"])
+        self.assertEqual("opaque.vhd", details["blob_name"])
+        storage.return_value.storage_accounts.get_properties.assert_called_once_with(
+            "bootstrap", "staged"
+        )
+        graph.assert_not_called()
+        cached.assert_not_called()
+
     @patch("lisa.sut_orchestrator.azure.common.copy_vhd_to_storage")
     @patch("lisa.sut_orchestrator.azure.common.check_or_create_storage_account")
     def test_staged_blob_name_never_persists_signed_url_material(

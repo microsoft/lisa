@@ -504,6 +504,16 @@ class _RequestLoggingPolicy(SansIOHTTPPolicy):  # type: ignore[misc]
     def on_request(self, request: Any) -> None:
         request.context["asr_http_started"] = time.monotonic()
         http = request.http_request
+        if http.method == "POST":
+            check_cancelled()
+            deadline = request.context.get("asr_deadline")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LisaException("Timed out submitting Azure Run Command")
+                options = request.context.options
+                for timeout in ("connection_timeout", "read_timeout"):
+                    options[timeout] = min(options.get(timeout, 60), 60, remaining)
         self.arm._log_http(
             "request", http.method, http.url, http.headers["x-ms-client-request-id"]
         )
@@ -558,6 +568,7 @@ class _RunCommandRetryPolicy(RetryPolicy):  # type: ignore[misc]
 
     def send(self, request: Any) -> Any:
         deadline = request.context.options.get("asr_deadline")
+        request.context["asr_deadline"] = deadline
         if request.http_request.method != "POST":
             result = super().send(request)
             if deadline is not None and time.monotonic() >= deadline:

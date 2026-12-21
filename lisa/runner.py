@@ -534,7 +534,11 @@ class RootRunner(Action):
                 self._close_runner(runner)
             errors = self.__dict__.pop("_close_errors", [])
             self._log.debug("waiting for all test result messages to be processed")
-            flush_notifications()
+            try:
+                flush_notifications()
+            except Exception as e:
+                self._log.warning(f"error on flush notifications: {e}")
+                errors.append(f"notifications: {e}")
             try:
                 transformer.run(
                     self._runbook_builder, constants.TRANSFORMER_PHASE_CLEANUP

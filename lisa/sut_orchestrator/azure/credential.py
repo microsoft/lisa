@@ -503,3 +503,6 @@ class AzureCliCredentialImpl(AzureCredential):
             tenant_id=self._tenant_id,
             additionally_allowed_tenants=additionally_allowed_tenants,
         )
+
+    def _get_key(self) -> str:
+        return f"{super()._get_key()}_{self._allow_all_tenants}"

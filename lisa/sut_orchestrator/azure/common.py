@@ -29,7 +29,11 @@ from typing import (
 import requests
 from assertpy import assert_that
 from azure.core.credentials import AccessToken, TokenCredential
-from azure.core.exceptions import HttpResponseError, ResourceExistsError
+from azure.core.exceptions import (
+    HttpResponseError,
+    ResourceExistsError,
+    ResourceNotFoundError,
+)
 from azure.keyvault.certificates import (
     CertificateClient,
     CertificatePolicy,
@@ -2831,18 +2835,27 @@ def get_vhd_details_by_resource_graph(
 
 
 def get_vhd_details(platform: "AzurePlatform", vhd_path: str) -> Any:
-    # Prefer Resource Graph lookup for faster and more reliable resolution.
-    rg_result = get_vhd_details_by_resource_graph(platform, vhd_path)
-    if rg_result:
-        return rg_result
-
     matched = STORAGE_CONTAINER_BLOB_PATTERN.match(vhd_path)
     assert matched, f"fail to get matched info from {vhd_path}"
     sc_name = matched.group("sc")
     container_name = matched.group("container")
     blob_name = matched.group("blob")
     subscription_id = platform.subscription_id
-    found_sc = find_storage_account(platform, sc_name, subscription_id)
+    found_sc = None
+    if platform._azure_runbook.isolated_shared_resources:
+        try:
+            found_sc = get_storage_client(
+                platform.credential, subscription_id, platform.cloud
+            ).storage_accounts.get_properties(
+                platform.get_shared_resource_group_name(), sc_name
+            )
+        except ResourceNotFoundError:
+            pass
+    if not found_sc:
+        rg_result = get_vhd_details_by_resource_graph(platform, vhd_path)
+        if rg_result:
+            return rg_result
+        found_sc = find_storage_account(platform, sc_name, subscription_id)
     if not found_sc:
         subscription_client = SubscriptionClient(platform.credential)
         for subscription in subscription_client.subscriptions.list():
