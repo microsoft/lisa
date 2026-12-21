@@ -1,12 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 import re
-from typing import Any, Dict, List, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from assertpy import assert_that
 from microsoft.testsuites.network.common import initialize_nic_info
 from microsoft.testsuites.xdp.common import get_dropped_count, get_xdpdump
-from microsoft.testsuites.xdp.xdpdump import BuildType
+from microsoft.testsuites.xdp.xdpdump import BuildType, XdpDump
 from microsoft.testsuites.xdp.xdptools import XdpTool
 
 from lisa import (
@@ -322,13 +322,7 @@ class XdpFunctional(TestSuite):
     ) -> None:
         # expect no response from the ping source side.
         captured_node = environment.nodes[0]
-        default_nic = captured_node.nics.get_primary_nic()
-        original_count = get_dropped_count(
-            node=captured_node,
-            nic=default_nic,
-            previous_count=0,
-            log=log,
-        )
+        drop_counts: List[int] = []
         self._test_with_build_type(
             environment=environment,
             captured_node=captured_node,
@@ -338,26 +332,17 @@ class XdpFunctional(TestSuite):
             failure_message="DROP mode must have and only have sent packets "
             "at the send side.",
             expected_ping_success=False,
+            before_unload=self._create_dropped_count_reader(
+                captured_node, log, drop_counts
+            ),
         )
-        drop_count = get_dropped_count(
-            node=captured_node,
-            nic=default_nic,
-            previous_count=original_count,
-            log=log,
-        )
-        assert_that(drop_count).described_as(
+        assert_that(drop_counts[0]).described_as(
             "the source side should have 5 dropped packets."
         ).is_equal_to(5)
 
         # expect no packet from the ping target side
         captured_node = environment.nodes[1]
-        default_nic = captured_node.nics.get_primary_nic()
-        original_count = get_dropped_count(
-            node=captured_node,
-            nic=default_nic,
-            previous_count=0,
-            log=log,
-        )
+        drop_counts = []
         self._test_with_build_type(
             environment=environment,
             captured_node=captured_node,
@@ -366,14 +351,11 @@ class XdpFunctional(TestSuite):
             expected_tcp_packet_count=0,
             failure_message="DROP mode must have no packet at target side.",
             expected_ping_success=False,
+            before_unload=self._create_dropped_count_reader(
+                captured_node, log, drop_counts
+            ),
         )
-        drop_count = get_dropped_count(
-            node=captured_node,
-            nic=default_nic,
-            previous_count=original_count,
-            log=log,
-        )
-        assert_that(drop_count).described_as(
+        assert_that(drop_counts[0]).described_as(
             "the target side should have 5 dropped packets."
         ).is_equal_to(5)
 
@@ -512,29 +494,10 @@ class XdpFunctional(TestSuite):
 
         nic_name = node.nics.default_nic
         nic_feature = node.features[NetworkInterface]
-        default_nic = node.nics.get_primary_nic()
 
         try:
             # validate xdp works with VF
-            original_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=0,
-                log=log,
-            )
-            output = xdpdump.test_by_ping(
-                nic_name=nic_name,
-                build_type=BuildType.ACTION_DROP,
-                expected_ping_success=False,
-                remote_address=INTERNET_PING_ADDRESS,
-            )
-            self._verify_xdpdump_result(output)
-            drop_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=original_count,
-                log=log,
-            )
+            drop_count = self._test_drop_by_ping(xdpdump, node, nic_name, log)
             assert_that(drop_count).described_as(
                 "the source side should have 5 dropped packets when VF is enabled."
             ).is_equal_to(5)
@@ -542,27 +505,8 @@ class XdpFunctional(TestSuite):
             # disable VF
             nic_feature.switch_sriov(False)
 
-            default_nic = node.nics.get_primary_nic()
             # validate xdp works with synthetic
-            original_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=0,
-                log=log,
-            )
-            output = xdpdump.test_by_ping(
-                nic_name=nic_name,
-                build_type=BuildType.ACTION_DROP,
-                expected_ping_success=False,
-                remote_address=INTERNET_PING_ADDRESS,
-            )
-            self._verify_xdpdump_result(output)
-            drop_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=original_count,
-                log=log,
-            )
+            drop_count = self._test_drop_by_ping(xdpdump, node, nic_name, log)
             assert_that(drop_count).described_as(
                 "There should be 5 dropped packets when VF is disabled."
             ).is_equal_to(5)
@@ -570,26 +514,7 @@ class XdpFunctional(TestSuite):
             # enable VF and validate xdp works with VF again
             nic_feature.switch_sriov(True)
 
-            default_nic = node.nics.get_primary_nic()
-            original_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=0,
-                log=log,
-            )
-            output = xdpdump.test_by_ping(
-                nic_name=nic_name,
-                build_type=BuildType.ACTION_DROP,
-                expected_ping_success=False,
-                remote_address=INTERNET_PING_ADDRESS,
-            )
-            self._verify_xdpdump_result(output)
-            drop_count = get_dropped_count(
-                node=node,
-                nic=default_nic,
-                previous_count=original_count,
-                log=log,
-            )
+            drop_count = self._test_drop_by_ping(xdpdump, node, nic_name, log)
             assert_that(drop_count).described_as(
                 "the source side should have 5 dropped packets when VF back again."
             ).is_equal_to(5)
@@ -679,6 +604,7 @@ class XdpFunctional(TestSuite):
         expected_tcp_packet_count: int,
         failure_message: str,
         expected_ping_success: bool,
+        before_unload: Optional[Callable[[], None]] = None,
     ) -> None:
         ping_source_node = environment.nodes[0]
 
@@ -698,6 +624,7 @@ class XdpFunctional(TestSuite):
             build_type=build_type,
             expected_ping_success=expected_ping_success,
             ping_source_node=ping_source_node,
+            before_unload=before_unload,
         )
 
         kill = captured_node.tools[Kill]
@@ -714,6 +641,40 @@ class XdpFunctional(TestSuite):
         assert_that(packets).described_as(failure_message).is_length(
             expected_tcp_packet_count
         )
+
+    def _create_dropped_count_reader(
+        self, node: Node, log: Logger, drop_counts: List[int]
+    ) -> Callable[[], None]:
+        # Returns a callback for XdpDump.test_by_ping, which reads the XDP drop
+        # count while the program is attached. Drivers like MANA reset the
+        # counters when the program is detached.
+        nic = node.nics.get_primary_nic()
+        original_count = get_dropped_count(
+            node=node, nic=nic, previous_count=0, log=log
+        )
+
+        def _read_dropped_count() -> None:
+            drop_counts.append(
+                get_dropped_count(
+                    node=node, nic=nic, previous_count=original_count, log=log
+                )
+            )
+
+        return _read_dropped_count
+
+    def _test_drop_by_ping(
+        self, xdpdump: XdpDump, node: Node, nic_name: str, log: Logger
+    ) -> int:
+        drop_counts: List[int] = []
+        output = xdpdump.test_by_ping(
+            nic_name=nic_name,
+            build_type=BuildType.ACTION_DROP,
+            expected_ping_success=False,
+            remote_address=INTERNET_PING_ADDRESS,
+            before_unload=self._create_dropped_count_reader(node, log, drop_counts),
+        )
+        self._verify_xdpdump_result(output)
+        return drop_counts[0]
 
     def _get_ping_address(self, environment: Environment) -> str:
         ping_node = environment.nodes[1]
