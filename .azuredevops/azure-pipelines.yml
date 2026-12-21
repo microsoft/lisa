@@ -510,11 +510,6 @@ jobs:
 
           **Selected cases (planned):** $(CASE_NAMES)
 
-          `PR run PASSED; baseline rerun skipped` means that case passed on the PR
-          branch, so the baseline was not rerun. `No JUnit result reported` means
-          execution is not confirmed. A blocked or different-failure comparison is
-          not evidence that the PR introduced a code regression.
-
           ### Recommended cases (NOT EXECUTED)
 
           $(MANUAL_RECOMMENDATIONS)
