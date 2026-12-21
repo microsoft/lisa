@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import (
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -34,6 +35,7 @@ from typing import (
 
 import requests
 from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
+from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.compute.models import (
     CommunityGalleryImage,
@@ -292,6 +294,21 @@ class CloudSchema:
     name: str
     endpoints: CloudEndpointsSchema
     suffixes: CloudSuffixesSchema
+
+
+class _IsolatedDeleteCancelled(LisaException):
+    pass
+
+
+class _IsolatedDeletePolicy(SansIOHTTPPolicy):  # type: ignore[misc]
+    def __init__(self, guard: Callable[[Any], None]) -> None:
+        self._guard = guard
+
+    def on_request(self, request: Any) -> None:
+        if request.context.options.pop("lisa_isolated_delete", False):
+            request.context["lisa_isolated_delete"] = True
+        if request.context.get("lisa_isolated_delete", False):
+            self._guard(request)
 
 
 @dataclass_json()
@@ -846,12 +863,14 @@ class AzurePlatform(Platform):
             if self._isolated_cleanup_cancelled():
                 return
             wait_operation(
-                groups.begin_delete(group_name),
+                groups.begin_delete(group_name, lisa_isolated_delete=True),
                 time_out=1800,
                 failure_identity=f"delete isolated source group {group_name}",
             )
             if groups.check_existence(group_name):
                 raise LisaException("Source group still exists after deletion")
+        except _IsolatedDeleteCancelled:
+            return
         except Exception as error:
             self._isolated_delete_failures[group_name] = str(error)
             raise LisaException(
@@ -867,6 +886,15 @@ class AzurePlatform(Platform):
         if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
             raise LisaException("Refusing to use or delete an unowned isolated group")
         return True
+
+    def _guard_isolated_delete(self, request: Any) -> None:
+        if (
+            request.http_request.method == "DELETE"
+            and self._isolated_cleanup_cancelled()
+        ):
+            raise _IsolatedDeleteCancelled(
+                "Retaining isolated group after cancellation"
+            )
 
     def _isolated_cleanup_cancelled(self) -> bool:
         try:
@@ -915,11 +943,16 @@ class AzurePlatform(Platform):
             raise LisaException("Refusing to delete an unowned bootstrap group")
         if self._isolated_cleanup_cancelled():
             return
-        wait_operation(
-            groups.begin_delete(group_name),
-            time_out=1800,
-            failure_identity=f"delete isolated bootstrap resource group {group_name}",
-        )
+        try:
+            wait_operation(
+                groups.begin_delete(group_name, lisa_isolated_delete=True),
+                time_out=1800,
+                failure_identity=(
+                    f"delete isolated bootstrap resource group {group_name}"
+                ),
+            )
+        except _IsolatedDeleteCancelled:
+            pass
 
     def get_shared_resource_group_name(self) -> str:
         return self._azure_runbook.shared_resource_group_name
@@ -1443,8 +1476,13 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
+        resource_client_options: Dict[str, Any] = {}
+        if azure_runbook.isolated_shared_resources:
+            resource_client_options["per_retry_policies"] = [
+                _IsolatedDeletePolicy(self._guard_isolated_delete)
+            ]
         self._rm_client = get_resource_management_client(
-            self.credential, self.subscription_id, self.cloud
+            self.credential, self.subscription_id, self.cloud, **resource_client_options
         )
         self._isolated_shared_resource_group = ""
         self._isolated_run_id = ""

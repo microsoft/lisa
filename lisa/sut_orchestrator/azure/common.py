@@ -1774,13 +1774,14 @@ def get_storage_client(
 
 
 def get_resource_management_client(
-    credential: Any, subscription_id: str, cloud: Cloud
+    credential: Any, subscription_id: str, cloud: Cloud, **kwargs: Any
 ) -> ResourceManagementClient:
     return ResourceManagementClient(
         credential=credential,
         subscription_id=subscription_id,
         base_url=cloud.endpoints.resource_manager,
         credential_scopes=[cloud.endpoints.resource_manager + "/.default"],
+        **kwargs,
     )
 
 

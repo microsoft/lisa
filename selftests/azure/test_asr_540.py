@@ -16,10 +16,11 @@ import requests
 import yaml
 from azure.core.credentials import AccessToken
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
-from azure.core.pipeline.policies import SansIOHTTPPolicy
+from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from azure.mgmt.compute import ComputeManagementClient
 from func_timeout import FunctionTimedOut
+from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from lisa import schema
@@ -43,11 +44,16 @@ from lisa.runner import RootRunner
 from lisa.sut_orchestrator.azure.common import (
     _generate_sas_token_for_vhd,
     get_deployable_storage_path,
+    get_resource_management_client,
     get_storage_account_name,
     get_vhd_details,
 )
 from lisa.sut_orchestrator.azure.credential import AzureCredentialSchema
-from lisa.sut_orchestrator.azure.platform_ import AzurePlatform, AzurePlatformSchema
+from lisa.sut_orchestrator.azure.platform_ import (
+    AzurePlatform,
+    AzurePlatformSchema,
+    _IsolatedDeletePolicy,
+)
 from lisa.sut_orchestrator.azure.transformers import _load_platform
 from lisa.testselector import select_testcases
 from lisa.testsuite import _call_with_timeout, get_cases_metadata
@@ -2525,6 +2531,72 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    def test_isolated_sdk_deletes_retain_on_auth_or_retry_cancellation(self) -> None:
+        for group in ("source", "bootstrap"):
+            for phase in ("authentication", "retry"):
+                with self.subTest(group=group, phase=phase):
+                    self._assert_cancelled_sdk_delete_retains(group, phase)
+
+    def _assert_cancelled_sdk_delete_retains(self, group: str, phase: str) -> None:
+        cancelled = [False]
+        credential = Mock(spec=["get_token"])
+
+        def token(*args: Any, **kwargs: Any) -> AccessToken:
+            if phase == "authentication":
+                cancelled[0] = True
+            return AccessToken("test-token", 2524608000)
+
+        def check() -> None:
+            if cancelled[0]:
+                raise LisaException("cancelled")
+
+        def retry(*args: Any, **kwargs: Any) -> None:
+            cancelled[0] = True
+
+        def send(request: Any, **kwargs: Any) -> RequestsTransportResponse:
+            self.assertEqual("DELETE", request.method)
+            self.assertNotIn("lisa_isolated_delete", kwargs)
+            response = requests.Response()
+            response.status_code = 503
+            response.headers["Content-Type"] = "application/json"
+            response._content = b'{"error":{"code":"ServerBusy"}}'
+            return RequestsTransportResponse(request, response)
+
+        credential.get_token.side_effect = token
+        policy = RetryPolicy()
+        client = get_resource_management_client(
+            credential,
+            "sub",
+            AZURE_PUBLIC_CLOUD,
+            retry_policy=policy,
+            per_retry_policies=[
+                _IsolatedDeletePolicy(self.platform._guard_isolated_delete)
+            ],
+        )
+        self.addCleanup(client.close)
+        self.platform._rm_client = client
+        self.platform.runbook.keep_environment = "failed"
+        self.platform._isolated_environment_groups = set()
+        self.platform._isolated_delete_failures.clear()
+        with patch.object(
+            client._client._pipeline._transport, "send", side_effect=send
+        ) as transport, patch.object(policy, "sleep", side_effect=retry), patch.object(
+            type(client.resource_groups),
+            "get",
+            return_value=Mock(tags={"lisa-isolated-run": "run"}),
+        ), patch.object(
+            type(client.resource_groups), "check_existence", return_value=True
+        ), patch(
+            "lisa.sut_orchestrator.azure.platform_.check_cancelled", side_effect=check
+        ):
+            if group == "source":
+                self.platform._delete_isolated_source_group("source-one")
+            else:
+                self.platform._cleanup()
+        self.assertEqual(0 if phase == "authentication" else 1, transport.call_count)
+        self.assertFalse(self.platform._isolated_delete_failures)
+        self.assertEqual("always", self.platform.runbook.keep_environment)
+
     @patch("lisa.sut_orchestrator.azure.common.find_storage_account")
     @patch("lisa.sut_orchestrator.azure.common.get_vhd_details_by_resource_graph")
     @patch("lisa.sut_orchestrator.azure.common.get_storage_client")
@@ -2837,6 +2909,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         create.side_effect = accepted_then_lost
         with self.assertRaisesRegex(HttpResponseError, "response lost"):
             self.platform._initialize()
+        self.assertIsInstance(
+            client.call_args.kwargs["per_retry_policies"][0], _IsolatedDeletePolicy
+        )
         self.platform._cleanup()
         client.return_value.resource_groups.begin_delete.assert_not_called()
 
@@ -2904,7 +2979,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             context.return_value.resource_group_name = "source"
             context.return_value.resource_group_is_specified = True
             self.platform._delete_environment(Mock(), Mock())
-        self.groups.begin_delete.assert_called_once_with("source")
+        self.groups.begin_delete.assert_called_once_with(
+            "source", lisa_isolated_delete=True
+        )
         wait.assert_called_once()
 
     def test_isolated_source_delete_failure_is_reported_at_final_cleanup(self) -> None:
@@ -2914,7 +2991,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             self.platform._delete_isolated_source_group("source-one")
         with self.assertRaisesRegex(LisaException, "incomplete.*source-one"):
             self.platform._cleanup()
-        self.groups.begin_delete.assert_called_once_with("source-one")
+        self.groups.begin_delete.assert_called_once_with(
+            "source-one", lisa_isolated_delete=True
+        )
 
     def test_source_absent_at_ownership_lookup_is_never_deleted(self) -> None:
         self.groups.get.side_effect = ResourceNotFoundError("gone")
@@ -3008,7 +3087,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.groups.begin_delete.assert_not_called()
         self.groups.check_existence.side_effect = None
         self.platform._cleanup()
-        self.groups.begin_delete.assert_called_once_with("bootstrap")
+        self.groups.begin_delete.assert_called_once_with(
+            "bootstrap", lisa_isolated_delete=True
+        )
         wait.assert_called_once()
 
     def test_bootstrap_retained_when_environment_query_fails(self) -> None:
@@ -3027,7 +3108,9 @@ class Asr540IsolatedPlatformTestCase(TestCase):
     def test_bootstrap_cleanup_without_scenario_or_deployment(self, wait: Mock) -> None:
         self.platform._isolated_environment_groups.clear()
         self.platform._cleanup()
-        self.groups.begin_delete.assert_called_once_with("bootstrap")
+        self.groups.begin_delete.assert_called_once_with(
+            "bootstrap", lisa_isolated_delete=True
+        )
         wait.assert_called_once()
 
     def test_shared_bootstrap_and_absent_isolated_group_are_not_deleted(self) -> None:
