@@ -234,6 +234,7 @@ class RootRunner(Action):
         await super().start()
 
         self._results_collector: Optional[RunnerResult] = None
+        failure: Optional[BaseException] = None
         try:
             transformer.run(
                 self._runbook_builder, phase=constants.TRANSFORMER_PHASE_INIT
@@ -254,17 +255,26 @@ class RootRunner(Action):
             register_notifier(self._results_collector)
 
             self._start_loop()
-        except Exception as e:
+        except (Exception, KeyboardInterrupt) as e:
+            failure = e
             self._log.exception("canceling runner due to exception", exc_info=e)
             cancel()
-            raise e
+            raise
         finally:
             try:
-                self._cleanup()
+                try:
+                    self._cleanup()
+                except Exception as cleanup_error:
+                    if failure is None:
+                        raise
+                    self._log.error(f"Additional teardown failure: {cleanup_error}")
             finally:
                 if self._results_collector:
                     results: List[TestResultMessageBase] = [
-                        x for x in self._results_collector.results.values()
+                        x
+                        for x in getattr(
+                            self._results_collector, "results", {}
+                        ).values()
                     ]
                     print_results(results, self._log.info)
 

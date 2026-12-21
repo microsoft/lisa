@@ -1646,7 +1646,11 @@ class Asr540ScenarioTestCase(TestCase):
         node = Mock()
         self.scenario._attach = Mock(return_value=node)
         self.scenario._validate = Mock()
-        actual = self.scenario._failover(original_id, "/point")
+        self.scenario._vm = Mock()
+        self.scenario._network = Mock(return_value=("/SOURCE-NETWORK", "SOURCE"))
+        actual = self.scenario._failover(
+            original_id, "/point", "/source-network", "source"
+        )
         self.assertIs(node, actual)
         self.scenario._attach.assert_called_once_with(original_id.upper())
         self.scenario._validate.assert_called_once_with(node)
@@ -1659,9 +1663,27 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario._recovered_id = Mock(return_value="/wrong")
         self.scenario._attach = Mock()
         with self.assertRaisesRegex(LisaException, "wrong VM"):
-            self.scenario._failover("/original", "/point")
+            self.scenario._failover("/original", "/point", "/network", "default")
         self.scenario._attach.assert_not_called()
         self.scenario.arm.operation.assert_called_once()
+
+    def test_failover_rejects_wrong_primary_network_before_payload_or_commit(
+        self,
+    ) -> None:
+        self.scenario._recovered_id = Mock(return_value="/expected")
+        self.scenario._vm = Mock()
+        self.scenario._network = Mock()
+        self.scenario._attach = Mock()
+        self.scenario._validate = Mock()
+        for network, subnet in (("/recovery", "target"), ("/source", "original")):
+            for actual in (("/wrong", subnet), (network, "wrong")):
+                self.scenario.arm.operation.reset_mock()
+                self.scenario._network.return_value = actual
+                with self.assertRaisesRegex(LisaException, "primary NIC subnet"):
+                    self.scenario._failover("/expected", "/point", network, subnet)
+                self.scenario._attach.assert_not_called()
+                self.scenario._validate.assert_not_called()
+                self.scenario.arm.operation.assert_called_once()
 
     def test_reverse_replication_writes_are_validated(self) -> None:
         self.scenario.kernel = "kernel"
@@ -2185,7 +2207,14 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.run()
         self.assertEqual(2, self.scenario._failover.call_count)
         self.assertEqual(
-            ("/source-vm", "/fresh-point"),
+            (
+                self.scenario.settings.recovery_network_id,
+                self.scenario.settings.recovery_subnet,
+            ),
+            self.scenario._failover.call_args_list[0].args[2:],
+        )
+        self.assertEqual(
+            ("/source-vm", "/fresh-point", "/source-network", "source-subnet"),
             self.scenario._failover.call_args_list[-1].args,
         )
         self.assertEqual(2, self.scenario._switch.call_count)

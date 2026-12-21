@@ -1621,7 +1621,9 @@ class _Scenario:
             {"properties": {"comments": f"LISA ASR 540 {self.run_id}"}},
         )
 
-    def _failover(self, expected_vm_id: str, point: str) -> Node:
+    def _failover(
+        self, expected_vm_id: str, point: str, network: str, subnet: str
+    ) -> Node:
         self.arm.operation(
             "POST",
             self.item_id + "/unplannedFailover",
@@ -1640,6 +1642,14 @@ class _Scenario:
         if vm_id.lower() != expected_vm_id.lower():
             raise LisaException(
                 f"ASR recovered the wrong VM: {vm_id}; expected {expected_vm_id}"
+            )
+        actual_network, actual_subnet = self._network(self._vm(vm_id))
+        if (
+            actual_network.lower() != network.lower()
+            or actual_subnet.lower() != subnet.lower()
+        ):
+            raise LisaException(
+                "Recovered VM is not on the expected primary NIC subnet"
             )
         node = self._attach(vm_id)
         self._validate(node)
@@ -1792,7 +1802,10 @@ class _Scenario:
             recovery_node = self._phase(
                 "failover_and_commit",
                 lambda: self._failover(
-                    recovery_id, self._recovery_point(datetime.now(timezone.utc))
+                    recovery_id,
+                    self._recovery_point(datetime.now(timezone.utc)),
+                    self.settings.recovery_network_id,
+                    self.settings.recovery_subnet,
                 ),
             )
             self._phase(
@@ -1814,7 +1827,12 @@ class _Scenario:
             )
             self._phase(
                 "failback_to_original_vm_and_commit",
-                lambda: self._failover(self.source_id, self._recovery_point(written)),
+                lambda: self._failover(
+                    self.source_id,
+                    self._recovery_point(written),
+                    self.source_network_id,
+                    self.source_subnet,
+                ),
             )
             self._phase(
                 "reprotect_to_recovery",

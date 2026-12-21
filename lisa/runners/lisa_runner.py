@@ -273,22 +273,28 @@ class LisaRunner(BaseRunner):
         return None
 
     def close(self) -> None:
-        if hasattr(self, "environments") and self.environments:
-            if any(
-                environment.is_in_use for environment in self.environments
-            ) and getattr(
-                getattr(self.platform, "_azure_runbook", None),
-                "isolated_shared_resources",
-                False,
-            ):
-                self.platform.runbook.keep_environment = (
-                    constants.ENVIRONMENT_KEEP_ALWAYS
-                )
-            for environment in self.environments:
-                self._delete_environment_task(environment, [])
+        cancelled = False
+        try:
+            check_cancelled()
+        except LisaException:
+            cancelled = True
+        environments = getattr(self, "environments", None) or []
+        in_use = any(environment.is_in_use for environment in environments)
+        if (cancelled or in_use) and getattr(
+            getattr(getattr(self, "platform", None), "_azure_runbook", None),
+            "isolated_shared_resources",
+            False,
+        ):
+            self.platform.runbook.keep_environment = constants.ENVIRONMENT_KEEP_ALWAYS
+        for environment in environments:
+            if environment.is_in_use:
+                self._log.warning("Retaining in-use environment and its logs")
+                continue
+            self._delete_environment_task(environment, [])
         if hasattr(self, "platform"):
             self.platform.cleanup()
-        super().close()
+        if not in_use:
+            super().close()
 
     def _dispatch_test_result(
         self, environment: Environment, test_results: List[TestResult]

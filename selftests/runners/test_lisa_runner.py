@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Optional, Union, cast
@@ -99,14 +100,74 @@ class RootRunnerCleanupTestCase(TestCase):
         runner.platform._azure_runbook.isolated_shared_resources = True
         runner.platform.runbook.keep_environment = "failed"
         runner.environments = [MagicMock(is_in_use=True)]
-        runner._delete_environment_task = MagicMock(
-            side_effect=lambda *args: self.assertEqual(
-                "always", runner.platform.runbook.keep_environment
-            )
-        )
-        runner.close()
+        runner._delete_environment_task = MagicMock()
+        with patch("lisa.runners.lisa_runner.BaseRunner.close") as close:
+            runner.close()
+        close.assert_not_called()
         self.assertEqual("always", runner.platform.runbook.keep_environment)
+        runner._delete_environment_task.assert_not_called()
         runner.platform.cleanup.assert_called_once()
+
+    @patch("lisa.runners.lisa_runner.check_cancelled")
+    def test_cancelled_idle_isolated_environment_is_retained(
+        self, cancelled: MagicMock
+    ) -> None:
+        cancelled.side_effect = LisaException("Tasks are cancelled")
+        for environments in ([], [MagicMock(is_in_use=False)]):
+            runner = generate_runner()
+            runner.platform = MagicMock()
+            runner.platform._azure_runbook.isolated_shared_resources = True
+            runner.platform.runbook.keep_environment = "failed"
+            runner.environments = environments
+            runner._delete_environment_task = MagicMock(
+                side_effect=lambda *args, runner=runner: self.assertEqual(
+                    "always", runner.platform.runbook.keep_environment
+                )
+            )
+            runner.close()
+            self.assertEqual("always", runner.platform.runbook.keep_environment)
+            self.assertEqual(
+                len(environments), runner._delete_environment_task.call_count
+            )
+
+    @patch("lisa.runner.cancel")
+    @patch("lisa.runner.register_notifier")
+    @patch("lisa.runner.transformer.run")
+    def test_start_preserves_failure_and_cancels_before_failed_teardown(
+        self, transform: MagicMock, register: MagicMock, cancel: MagicMock
+    ) -> None:
+        for failure in (
+            None,
+            KeyboardInterrupt("interrupted"),
+            LisaException("original"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                root = RootRunner(MagicMock())
+                root._log = MagicMock()
+                root._runbook_builder.raw_data = {}
+                root._runbook_builder._variables = {}
+                root._start_loop = MagicMock(side_effect=failure)
+
+                def fail_cleanup(failure: Optional[BaseException] = failure) -> None:
+                    if failure:
+                        cancel.assert_called_once()
+                    else:
+                        cancel.assert_not_called()
+                    raise LisaException("teardown")
+
+                root._cleanup = MagicMock(side_effect=fail_cleanup)
+                expected = type(failure) if failure else LisaException
+                with self.assertRaises(expected) as caught:
+                    asyncio.run(root.start())
+                if failure:
+                    self.assertIs(failure, caught.exception)
+                    root._log.error.assert_called_once_with(
+                        "Additional teardown failure: teardown"
+                    )
+                else:
+                    self.assertEqual("teardown", str(caught.exception))
+                    root._log.error.assert_not_called()
+                cancel.reset_mock()
 
     @patch("lisa.runner.transformer.run")
     @patch("lisa.runner.flush_notifications")
