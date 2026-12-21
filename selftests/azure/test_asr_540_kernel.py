@@ -316,16 +316,21 @@ grubby() {
         target: str = "/dev/sdd",
         probe: str = "",
         uuid_mode: str = "skip",
+        late_block: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         setup = (
             f"link={int(link)}\ntarget={shlex.quote(target)}\n"
             f"mount_probe={shlex.quote(probe)}\n"
             f"uuid_mode={shlex.quote(uuid_mode)}\n"
+            f"late_block={int(late_block)}\n"
+            "slept=0\n"
             + r"""
 test() {
     case "$1" in
         -L) builtin test "$link" = 1 ;;
-        -b) builtin test -n "$2" ;;
+        -b) builtin test -n "$2" && {
+            builtin test "$late_block" = 0 || builtin test "$slept" = 1
+        } ;;
         *) builtin test "$@" ;;
     esac
 }
@@ -339,7 +344,7 @@ lsblk() {
     fi
 }
 seq() { echo 1; }
-sleep() { :; }
+sleep() { slept=1; }
 blkid() {
     if [ "$1" = -p ]; then return 2; fi
     case "$uuid_mode" in
@@ -397,6 +402,14 @@ set -eu
                 result = self._run_scratch_probe(probe=probe)
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("FORMAT", result.stdout)
+
+    def test_disk_appearing_after_final_poll_never_bypasses_identity_check(
+        self,
+    ) -> None:
+        for target in ("/dev/sda", "/dev/sdd"):
+            result = self._run_scratch_probe(target=target, late_block=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertNotIn("FORMAT", result.stdout)
 
     def test_scratch_uuid_must_resolve_before_persisting_mount(self) -> None:
         for mode in ("failed", "empty", "value"):

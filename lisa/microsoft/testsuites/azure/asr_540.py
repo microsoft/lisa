@@ -676,11 +676,7 @@ class _RunCommand:
                     r"(operation|extension).*(progress|conflict)",
                     str(error),
                 )
-                agent_unavailable = (
-                    getattr(error.error, "code", "")
-                    == "VMAgentStatusCommunicationError"
-                )
-                if attempt == 3 or not (busy or agent_unavailable):
+                if attempt == 3 or not busy:
                     raise
                 _sleep(
                     _retry_after(getattr(error.response, "headers", {}) or {}, 60),
@@ -1407,18 +1403,17 @@ class _Scenario:
             "for attempt in $(seq 1 60); do\n"
             f"  if test -L /dev/disk/azure/scsi1/lun{lun}; then\n"
             f"    path=$(readlink -f /dev/disk/azure/scsi1/lun{lun}) || exit 1\n"
-            '    if test -b "$path"; then\n'
-            "      name=${path##*/}\n"
-            '      if printf \'%s\\n\' "$existing" | grep -Fxq "$name"; then\n'
-            '        echo "Azure scratch disk resolves to an existing disk"; exit 1\n'
-            "      fi\n"
-            "      break\n"
-            "    fi\n"
+            '    if test -b "$path"; then break; fi\n'
             "  fi\n"
+            "  path=\n"
             "  sleep 5\n"
             "done\n"
             'test -n "$path" || { echo "Azure data-disk link unavailable"; exit 1; }\n'
             'test -b "$path" || exit 1\n'
+            "name=${path##*/}\n"
+            'if printf \'%s\\n\' "$existing" | grep -Fxq "$name"; then\n'
+            '  echo "Azure scratch disk resolves to an existing disk"; exit 1\n'
+            "fi\n"
             'mounts=$(lsblk -nr -o MOUNTPOINT "$path") || exit 1\n'
             'test -z "${mounts//[[:space:]]/}" || exit 1\n'
             "probe=0\n"
@@ -1801,6 +1796,7 @@ class _Scenario:
                 if group.get("tags", {}).get("lisa-asr-540-run") != self.run_id:
                     raise LisaException("Refusing to delete an unowned recovery group")
                 self._delete_vault()
+                self._check_recovery_ownership()
                 self.arm.operation(
                     "DELETE", self.recovery_rg, version=_RESOURCE_VERSION
                 )

@@ -2953,6 +2953,7 @@ def _generate_sas_token_for_vhd(
         cloud=platform.cloud,
         account_name=sc_name,
         container_name=container_name,
+        allow_create=False,
         platform=platform,
     )
     source_blob = source_container_client.get_blob_client(blob_name)

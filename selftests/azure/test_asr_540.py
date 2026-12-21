@@ -34,8 +34,13 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     _Scenario,
     _Settings,
 )
+from lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common import (
+    retrieve_storage_account_name_and_key,
+    retrieve_storage_blob_url,
+)
 from lisa.runner import RootRunner
 from lisa.sut_orchestrator.azure.common import (
+    _generate_sas_token_for_vhd,
     get_deployable_storage_path,
     get_storage_account_name,
 )
@@ -974,16 +979,20 @@ class Asr540RunCommandTestCase(TestCase):
         )
         self.addCleanup(client.close)
         self.guest.compute = client
-        for status in (500, 503, 504):
-            with self.subTest(status=status):
+        for status, code in (
+            (status, code)
+            for status in (500, 503, 504)
+            for code in ("ServerError", "VMAgentStatusCommunicationError")
+        ):
+            with self.subTest(status=status, code=code):
 
                 def send(
-                    request: Any, status: int = status, **kwargs: Any
+                    request: Any, status: int = status, code: str = code, **kwargs: Any
                 ) -> RequestsTransportResponse:
                     response = requests.Response()
                     response.status_code = status
                     response.headers["Content-Type"] = "application/json"
-                    response._content = b'{"error":{"code":"ServerError"}}'
+                    response._content = json.dumps({"error": {"code": code}}).encode()
                     return RequestsTransportResponse(request, response)
 
                 with patch.object(
@@ -2056,6 +2065,7 @@ class Asr540ScenarioTestCase(TestCase):
             {"properties": {"allowedOperations": []}},
             {},
             {"tags": {"lisa-asr-540-run": "run"}},
+            {"tags": {"lisa-asr-540-run": "run"}},
         ]
         self.scenario._cleanup()
         calls = self.scenario.arm.operation.call_args_list
@@ -2142,6 +2152,7 @@ class Asr540ScenarioTestCase(TestCase):
             succeeded,
             _response(404, {}),
             _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
+            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
             accepted,
             running,
             succeeded,
@@ -2224,6 +2235,23 @@ class Asr540ScenarioTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "unowned"):
             self.scenario._cleanup()
         self.scenario._disable.assert_called_once()
+        self.scenario.arm.operation.assert_not_called()
+
+    def test_cleanup_rechecks_ownership_after_vault_teardown(self) -> None:
+        self.scenario.nodes = []
+        self.scenario.protection_started = True
+        self.scenario.recovery_rg_created = True
+        self.scenario._disable = Mock()
+        self.scenario._delete_vault = Mock()
+        owned = {"tags": {"lisa-asr-540-run": "run"}}
+        self.scenario.arm.get.side_effect = [
+            owned,
+            owned,
+            {"tags": {"lisa-asr-540-run": "other"}},
+        ]
+        with self.assertRaisesRegex(LisaException, "unowned"):
+            self.scenario._cleanup()
+        self.scenario._delete_vault.assert_called_once()
         self.scenario.arm.operation.assert_not_called()
 
     def test_cleanup_retains_recovery_resources_if_disable_fails(self) -> None:
@@ -2342,6 +2370,78 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    @patch("lisa.sut_orchestrator.azure.common.get_blob_service_client")
+    @patch("lisa.sut_orchestrator.azure.common.generate_user_delegation_sas_token")
+    def test_source_vhd_container_lookup_never_creates_artifact_resources(
+        self, sas: Mock, blob_service: Mock
+    ) -> None:
+        self.platform._azure_runbook = AzurePlatformSchema(subscription_id="sub")
+        self.platform.cloud = Mock()
+        self.platform.credential = Mock()
+        container = blob_service.return_value.get_container_client.return_value
+        container.exists.return_value = False
+        with self.assertRaisesRegex(LisaException, "does not exist"):
+            _generate_sas_token_for_vhd(
+                self.platform,
+                {
+                    "account_name": "artifact",
+                    "container_name": "missing",
+                    "blob_name": "os.vhd",
+                },
+            )
+        container.create_container.assert_not_called()
+        sas.assert_not_called()
+
+    @patch(
+        "lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common."
+        "get_storage_credential"
+    )
+    @patch(
+        "lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common."
+        "get_or_create_storage_container"
+    )
+    def test_runtime_extensions_use_effective_account_and_group(
+        self, container: Mock, credential: Mock
+    ) -> None:
+        node = Mock()
+        node.capability.get_extended_runbook.return_value.location = "centralus"
+        environment = Mock(platform=self.platform)
+        self.platform.subscription_id = "sub"
+        self.platform.cloud = Mock()
+        self.platform.credential = Mock()
+        for isolated in (False, True):
+            self.platform._azure_runbook = AzurePlatformSchema(
+                subscription_id="sub",
+                isolated_shared_resources=isolated,
+                shared_resource_group_name="bootstrap" if isolated else "custom-shared",
+            )
+            account = self.platform.get_shared_storage_account_name("centralus")
+            retrieve_storage_blob_url(node, environment, container_name="scripts")
+            self.assertEqual(account, container.call_args.kwargs["account_name"])
+            retrieve_storage_account_name_and_key(node, environment)
+            self.assertEqual(account, credential.call_args.kwargs["account_name"])
+            self.assertEqual(
+                self.platform.get_shared_resource_group_name(),
+                credential.call_args.kwargs["resource_group_name"],
+            )
+
+    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    def test_isolated_deletions_have_bounded_named_waits(self, wait: Mock) -> None:
+        def timeout(operation: Any, time_out: int, failure_identity: str) -> None:
+            self.assertEqual(1800, time_out)
+            raise LisaException(f"{failure_identity} timed out")
+
+        wait.side_effect = timeout
+        self.groups.check_existence.return_value = True
+        with self.assertRaisesRegex(LisaException, "source-one"):
+            self.platform._delete_isolated_source_group("source-one")
+        self.assertIn("source-one", self.platform._isolated_delete_failures)
+        self.platform._isolated_delete_failures.clear()
+        self.groups.check_existence.return_value = False
+        with self.assertRaisesRegex(LisaException, "bootstrap"):
+            self.platform._cleanup()
+        self.assertEqual(2, wait.call_count)
+
     @patch("lisa.sut_orchestrator.azure.platform_.check_cancelled")
     def test_cancellation_after_bootstrap_ownership_check_retains_group(
         self, cancelled: Mock

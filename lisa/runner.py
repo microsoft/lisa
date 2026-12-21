@@ -26,14 +26,19 @@ from lisa.variable import VariableEntry, get_case_variables, replace_variables
 
 
 @contextmanager
-def _cancel_on_sigint() -> Iterator[None]:
+def _cancel_on_sigint(defer: bool = False) -> Iterator[None]:
     if current_thread() is not main_thread():
         yield
         return
     previous = signal.getsignal(signal.SIGINT)
+    interrupted = False
 
     def interrupt(signum: int, frame: Any) -> None:
+        nonlocal interrupted
         cancel()
+        if defer:
+            interrupted = True
+            return
         if callable(previous):
             previous(signum, frame)
         # A synchronous scheduler cannot observe pending asyncio cancellation.
@@ -47,6 +52,8 @@ def _cancel_on_sigint() -> Iterator[None]:
         yield
     finally:
         signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt()
 
 
 def parse_testcase_filters(raw_filters: List[Any]) -> List[schema.BaseTestCaseFilter]:
@@ -256,6 +263,7 @@ class RootRunner(Action):
         self._runners: List[BaseRunner] = []
         self._runner_count: int = 0
         self._idle_logged: bool = False
+        self._close_errors: List[str] = []
 
     async def start(self) -> None:
         await super().start()
@@ -294,7 +302,7 @@ class RootRunner(Action):
             try:
                 try:
                     self._cleanup()
-                except Exception as cleanup_error:
+                except (Exception, KeyboardInterrupt) as cleanup_error:
                     if failure is None:
                         raise
                     self._log.error(f"Additional teardown failure: {cleanup_error}")
@@ -470,9 +478,9 @@ class RootRunner(Action):
                 for runner in remaining_runners[:]:
                     has_task = self._submit_runner_tasks(runner, task_manager)
                     if runner.is_done:
-                        runner.close()
+                        with _cancel_on_sigint(defer=True):
+                            self._close_runner(runner)
                         remaining_runners.remove(runner)
-                        self._runners.remove(runner)
                     if has_task:
                         # This makes the loop is deep first. It intends to
                         # complete the prior runners firstly, instead of start
@@ -508,22 +516,27 @@ class RootRunner(Action):
                             self._idle_logged = True
                         break
 
-    def _cleanup(self) -> None:
-        errors: List[str] = []
-        for runner in self._runners:
-            try:
-                runner.close()
-            except Exception as e:
-                self._log.warning(f"error on close runner {runner.id}: {e}")
-                errors.append(f"{runner.id}: {e}")
-
-        # wait for all test result messages are processed and notified
-        self._log.debug("waiting for all test result messages to be processed")
-        flush_notifications()
+    def _close_runner(self, runner: BaseRunner) -> None:
+        self._runners.remove(runner)
         try:
-            transformer.run(self._runbook_builder, constants.TRANSFORMER_PHASE_CLEANUP)
+            runner.close()
         except Exception as e:
-            self._log.warning(f"error on run cleanup transformers: {e}")
-            errors.append(f"cleanup transformers: {e}")
-        if errors:
-            raise LisaException("Runner teardown failed: " + "; ".join(errors))
+            self._log.warning(f"error on close runner {runner.id}: {e}")
+            self.__dict__.setdefault("_close_errors", []).append(f"{runner.id}: {e}")
+
+    def _cleanup(self) -> None:
+        with _cancel_on_sigint(defer=True):
+            for runner in self._runners[:]:
+                self._close_runner(runner)
+            errors = self.__dict__.pop("_close_errors", [])
+            self._log.debug("waiting for all test result messages to be processed")
+            flush_notifications()
+            try:
+                transformer.run(
+                    self._runbook_builder, constants.TRANSFORMER_PHASE_CLEANUP
+                )
+            except Exception as e:
+                self._log.warning(f"error on run cleanup transformers: {e}")
+                errors.append(f"cleanup transformers: {e}")
+            if errors:
+                raise LisaException("Runner teardown failed: " + "; ".join(errors))

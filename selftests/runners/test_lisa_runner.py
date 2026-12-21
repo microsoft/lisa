@@ -65,6 +65,105 @@ def generate_runner(
 
 
 class RootRunnerCleanupTestCase(TestCase):
+    def test_sigint_during_teardown_finishes_all_cleanup_and_preserves_failure(
+        self,
+    ) -> None:
+        script = textwrap.dedent(
+            """
+            import asyncio, signal, sys
+            from unittest.mock import MagicMock, patch
+            from lisa.runner import RootRunner
+            from lisa.util import LisaException, constants
+            root = RootRunner(MagicMock())
+            root._log = MagicMock()
+            root._runbook_builder.raw_data = {}
+            root._runbook_builder._variables = {}
+            original = LisaException("original") if sys.argv[1] == "failed" else None
+            root._start_loop = MagicMock(side_effect=original)
+            events = []
+            def first_close():
+                events.append("first")
+                signal.raise_signal(signal.SIGINT)
+                events.append("after-interrupt")
+            first = MagicMock(id="first")
+            first.close.side_effect = first_close
+            second = MagicMock(id="second")
+            second.close.side_effect = lambda: events.append("second")
+            root._runners = [first, second]
+            def transform(*args, **kwargs):
+                if len(args) > 1 and args[1] == constants.TRANSFORMER_PHASE_CLEANUP:
+                    events.append("transformer")
+            previous = signal.getsignal(signal.SIGINT)
+            with patch("lisa.runner.transformer.run", side_effect=transform), patch(
+                "lisa.runner.flush_notifications"
+            ), patch("lisa.runner.register_notifier"):
+                try:
+                    asyncio.run(root.start())
+                except BaseException as error:
+                    if original:
+                        assert error is original, error
+                    else:
+                        assert isinstance(error, KeyboardInterrupt), error
+                else:
+                    raise AssertionError("Expected failure was not propagated")
+            expected = ["first", "after-interrupt", "second", "transformer"]
+            assert events == expected, events
+            assert root._runners == []
+            assert signal.getsignal(signal.SIGINT) == previous
+            first.close.assert_called_once()
+            second.close.assert_called_once()
+            print("SIGINT teardown verified")
+            """
+        )
+        for state in ("successful", "failed"):
+            result = subprocess.run(
+                [sys.executable, "-c", script, state],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn("SIGINT teardown verified", result.stdout + result.stderr)
+
+    @patch("lisa.runner.transformer.run")
+    @patch("lisa.runner.flush_notifications")
+    @patch("lisa.runner.notifier.notify")
+    @patch("lisa.runner.set_global_task_manager")
+    @patch("lisa.runner.TaskManager")
+    def test_scheduler_records_close_error_and_finishes_other_runners(
+        self,
+        manager: MagicMock,
+        global_manager: MagicMock,
+        notify: MagicMock,
+        flush: MagicMock,
+        transform: MagicMock,
+    ) -> None:
+        root = RootRunner(MagicMock())
+        root._log = MagicMock()
+        root._max_concurrency = 2
+        first = MagicMock(id="first", is_done=True)
+        first.close.side_effect = LisaException("bootstrap delete failed")
+        second = MagicMock(id="second", is_done=False)
+        root._runners = [first, second]
+        root._fetch_runners = MagicMock(return_value=iter([first, second]))
+
+        def finish(runner: Any, task_manager: Any) -> bool:
+            runner.is_done = True
+            return False
+
+        root._submit_runner_tasks = MagicMock(side_effect=finish)
+        manager.__getitem__.return_value = manager
+        manager.return_value.wait_worker.return_value = False
+        manager.return_value.has_idle_worker.return_value = True
+        root._start_loop()
+        with self.assertRaisesRegex(LisaException, "Runner teardown failed.*first"):
+            root._cleanup()
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+        self.assertEqual([], root._runners)
+        transform.assert_called_once()
+
     def test_first_sigint_under_asyncio_cancels_before_teardown(self) -> None:
         script = textwrap.dedent(
             """

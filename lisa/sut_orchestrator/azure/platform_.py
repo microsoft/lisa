@@ -847,6 +847,7 @@ class AzurePlatform(Platform):
                 return
             wait_operation(
                 groups.begin_delete(group_name),
+                time_out=1800,
                 failure_identity=f"delete isolated source group {group_name}",
             )
             if groups.check_existence(group_name):
@@ -916,7 +917,23 @@ class AzurePlatform(Platform):
             return
         wait_operation(
             groups.begin_delete(group_name),
-            failure_identity="delete isolated bootstrap resource group",
+            time_out=1800,
+            failure_identity=f"delete isolated bootstrap resource group {group_name}",
+        )
+
+    def get_shared_resource_group_name(self) -> str:
+        return self._azure_runbook.shared_resource_group_name
+
+    def get_shared_storage_account_name(self, location: str, type_: str = "s") -> str:
+        return get_storage_account_name(
+            self.subscription_id,
+            location,
+            type_,
+            namespace=(
+                self.get_shared_resource_group_name()
+                if self._azure_runbook.isolated_shared_resources
+                else ""
+            ),
         )
 
     def _delete_nodes_resources(self, environment: Environment, log: Logger) -> None:
@@ -1826,15 +1843,8 @@ class AzurePlatform(Platform):
             arm_parameters.admin_password = self.runbook.admin_password
 
         arm_parameters.nodes = nodes_parameters
-        arm_parameters.vhd_storage_name = get_storage_account_name(
-            self.subscription_id,
-            arm_parameters.location,
-            "t",
-            namespace=(
-                self._azure_runbook.shared_resource_group_name
-                if self._azure_runbook.isolated_shared_resources
-                else ""
-            ),
+        arm_parameters.vhd_storage_name = self.get_shared_storage_account_name(
+            arm_parameters.location, "t"
         )
 
         # In Azure, each VM should have only one nic in one subnet. So calculate
@@ -2220,15 +2230,7 @@ class AzurePlatform(Platform):
         _attempt: int = 1,
     ) -> None:
         resource_group_name = deployment_parameters[AZURE_RG_NAME_KEY]
-        storage_account_name = get_storage_account_name(
-            self.subscription_id,
-            location,
-            namespace=(
-                self._azure_runbook.shared_resource_group_name
-                if self._azure_runbook.isolated_shared_resources
-                else ""
-            ),
-        )
+        storage_account_name = self.get_shared_storage_account_name(location)
         check_or_create_storage_account(
             self.credential,
             self.subscription_id,
