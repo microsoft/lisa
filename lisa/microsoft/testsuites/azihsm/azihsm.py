@@ -932,6 +932,9 @@ class AziHsm(TestSuite):
             # hardware and results in UnmaskingBk3Failed. Match the SDK
             # tests below, which already set this.
             update_envs={"AZIHSM_USE_TPM": "1"},
+            # The driver restricts device reset ioctls to callers with
+            # CAP_SYS_ADMIN, which the abort/reset tests exercise.
+            sudo=True,
             timeout=1800,  # Allow up to 30 minutes for the driver tests.
             # Don't assert here so we can log full output/diagnostics below
             # before failing, whether the failure is a bad exit code or
@@ -993,6 +996,9 @@ class AziHsm(TestSuite):
             # The rust based tests only work single threaded
             params = "--test-threads 1"
             failed_tests = []
+            # These tests reset the device, which the driver restricts to
+            # callers with CAP_SYS_ADMIN.
+            privileged_tests = {"azihsm_api_tests", "azihsm_ddi_tests"}
 
             for test in sdk_test_list:
                 log.info(f"Running {test}")
@@ -1000,6 +1006,7 @@ class AziHsm(TestSuite):
                     result = node.execute(
                         f"{node.get_pure_path(AZIHSM_BIN_DIR) / test} {params}",
                         update_envs={"AZIHSM_USE_TPM": "1"},
+                        sudo=test in privileged_tests,
                         timeout=1800,
                         # Don't assert here; the exit code is checked manually
                         # below so we can log full output/diagnostics first.
@@ -1054,6 +1061,8 @@ class AziHsm(TestSuite):
                         "AZIHSM_USE_TPM": "1",
                         "AZIHSM_DISABLE_MULTI_PROCESS_TESTS": "1",
                     },
+                    # Partition reset requires CAP_SYS_ADMIN.
+                    sudo=True,
                     timeout=1800,
                     expected_exit_code=None,
                     no_info_log=False,
