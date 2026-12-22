@@ -178,6 +178,24 @@ class XdpTool(Tool):
         # use xdpdump to detect if the tool is installed or not.
         self._command = self._code_path / "xdp-dump" / "xdpdump"
 
+        if (
+            isinstance(self.node.os, Fedora)
+            and self.node.os.information.version < "9.0.0"
+        ):
+            # iputils on RHEL 8 parses "ping -W" as an integer, so the tests'
+            # "-W 0.1" becomes 0 and ping waits forever if no reply comes,
+            # which hangs every check that expects a dropped packet.
+            self.node.execute(
+                "grep -rlZ --include='*.sh' -e '-W 0\\.' . | "
+                "xargs -0 -r sed -i 's/-W 0\\.[0-9]*/-W 1/g'",
+                cwd=code_root_path,
+                shell=True,
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    "failed to patch the ping wait time in xdp-tools tests."
+                ),
+            )
+
         configure_cmd = "./configure"
         if arch == "aarch64":
             configure_cmd += f" --build={arch}-unknown-linux-gnu"
@@ -284,7 +302,24 @@ class XdpTool(Tool):
         # Extra tools required by the xdp-tools test runner. They are
         # probed individually because the package names are not available
         # on every Fedora derivative, and a missing one must not abort
-        # the whole installation.
-        for package in ["ethtool", "nftables", "socat", "ndisc6", "iputils"]:
+        # the whole installation. The test runner refuses to run any tool
+        # test if ndisc6 is missing, and configure needs bpftool to build
+        # xdp-filter, xdp-loader and xdp-dump completely.
+        if not os.is_package_in_repo("ndisc6"):
+            # ndisc6 is only shipped in EPEL on RHEL-family distros.
+            try:
+                os.install_epel()
+            except LisaException as e:
+                self._log.info(f"failed to enable EPEL for ndisc6: {e}")
+        for package in [
+            "ethtool",
+            "nftables",
+            "socat",
+            "ndisc6",
+            "iputils",
+            "bpftool",
+        ]:
             if os.is_package_in_repo(package):
                 os.install_packages(package)
+            else:
+                self._log.info(f"{package} is not available, skip installing it.")

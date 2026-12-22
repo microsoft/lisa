@@ -81,7 +81,7 @@ Usage Example:
     finally:
         runner.cleanup_workers()
 """
-
+import os
 import re
 from dataclasses import dataclass, field
 from functools import partial
@@ -90,7 +90,7 @@ from typing import Any, Callable, Dict, List, Optional, Type, cast
 
 from assertpy import assert_that
 
-from lisa import Logger
+from lisa import Logger, Node
 from lisa.executable import Tool
 from lisa.messages import TestStatus, send_sub_test_result_message
 from lisa.operating_system import (
@@ -573,9 +573,9 @@ class Xfstests(Tool):
     MOUNT_WRAPPER_PATH = Path(__file__).parent / "scripts" / "mount_wrapper.sh"
 
     # This is the default repo and branch for xfstests.
-    # Override this via _install method if needed.
+    # Override per node via node.tools.get(Xfstests, repo=..., branch=...).
     repo = "https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git"
-    branch = "master"
+    branch = ""  # empty = not specified; resolved in _install()
     # This hash table contains recommended tags for different OS versions
     # that require specific xfstests versions due to build or compatibility issues.
     # NOTE: Most distros should work with master branch after the autoreconf fix.
@@ -595,8 +595,9 @@ class Xfstests(Tool):
     # recommended tag for the OS version.
     # If the OS Version is not detected, the method "get_os_id_version" will return
     # "unknown" and a corresponding value will be used from the hash table.
-    # If the OS Version is not found in the hash table,
-    # the default branch will be used from line 45 (master).
+    # If the OS Version is not found in the hash table, the "master" branch
+    # will be used. A user-specified branch (runbook variable xfstests_branch)
+    # always takes precedence over this table.
     # NOTE: This table is retained for fallback purposes. Add distros here only
     # if they fail to build with master branch even after running autoreconf.
     os_recommended_tags: Dict[str, str] = {
@@ -609,7 +610,7 @@ class Xfstests(Tool):
         "unknown": "v2024.02.09",  # Default tag for distros that cannot be identified
     }
     # for all other distros not part of the above hash table,
-    # the default branch will be used from line 45
+    # the "master" branch will be used (see _install)
     # these are dependencies for xfstests. Update on regular basis.
     common_dep = [
         "acl",
@@ -769,7 +770,10 @@ class Xfstests(Tool):
     def command(self) -> str:
         # The command is not used
         # _check_exists is overwritten to check tool existence
-        return str(self.get_tool_path(use_global=True) / "xfstests-dev" / "check")
+        return (
+            f"{str(self.get_tool_path(use_global=True))}/"
+            f"{self.get_xfstests_repo_name()}/check"
+        )
 
     @property
     def can_install(self) -> bool:
@@ -922,9 +926,21 @@ class Xfstests(Tool):
             run_result.fail_info = f"Execution error: {e}"
         return run_result
 
+    def __init__(
+        self, node: Node, *args: Any, repo: str = "", branch: str = "", **kwargs: Any
+    ) -> None:
+        super().__init__(node, *args, **kwargs)
+        # Instance attributes, so concurrent cases never share them via the class.
+        if repo:
+            self.repo = repo
+        if branch:
+            self.branch = branch
+
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         super()._initialize(*args, **kwargs)
-        self._code_path = self.get_tool_path(use_global=True) / "xfstests-dev"
+        self._code_path = (
+            self.get_tool_path(use_global=True) / self.get_xfstests_repo_name()
+        )
 
     def _install_dep(self) -> None:
         """
@@ -1045,15 +1061,17 @@ class Xfstests(Tool):
         Dependencies are installed based on the OS type from _install_dep method.
         The test users are added to the node using _add_test_users method.
         This method allows you to specify custom repo and branch for xfstest.
-        Else this defaults to:
-        https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git:master
+        Branch resolution order: branch argument -> self.branch (user-specified)
+        -> os_recommended_tags (exact, then prefix match) -> "master".
+        Repo defaults to self.repo.
         Example:
         xfstest._install(
                          branch="master",
                          repo="https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git"
         )
         """
-        # Set the branch to the recommended tag for the OS if not provided
+        # explicit argument -> user-specified self.branch -> OS recommended tag
+        branch = branch or self.branch
         if not branch:
             os_id_version = self.get_os_id_version()
             # First try full match
@@ -1062,7 +1080,7 @@ class Xfstests(Tool):
             else:
                 # Try partial match - check if any key is a prefix of os_id_version
                 # example: "Ubuntu_20.04" match with "Ubuntu_20" from hash table.
-                branch = self.branch  # default fallback
+                branch = "master"  # default fallback
                 for key in self.os_recommended_tags:
                     if os_id_version.startswith(key):
                         branch = self.os_recommended_tags[key]
@@ -1075,7 +1093,7 @@ class Xfstests(Tool):
         git = self.node.tools[Git]
         git.clone(url=repo, cwd=tool_path, ref=branch)
         make = self.node.tools[Make]
-        code_path = tool_path.joinpath("xfstests-dev")
+        code_path = tool_path.joinpath(self.get_xfstests_repo_name())
 
         # Remove source files that have kernel header compatibility issues.
         # splice2pipe.c and rw_hint.c use kernel macros that may not exist
@@ -1223,6 +1241,10 @@ class Xfstests(Tool):
         self._log.debug(f"Cleaning up worker {worker_id} directory: {worker_path}")
         self.node.execute(f"rm -rf {worker_path}", sudo=True)
 
+    def get_xfstests_repo_name(self) -> str:
+        repo = self.repo
+        return os.path.basename(repo.rstrip("/")).removesuffix(".git")
+
     def set_local_config(
         self,
         file_system: str,
@@ -1341,21 +1363,24 @@ class Xfstests(Tool):
         exclude_tests (str): The test cases to be excluded from testing
         xfstests_path (PurePath): (O)Custom xfstests directory path for worker
             execution. If not provided, uses the default path from get_xfstests_path().
+        Empty/whitespace exclude_tests removes any existing exclude.txt.
         Example Usage:
         xfstest.set_excluded_tests(exclude_tests="generic/001 generic/002")
         """
-        if exclude_tests:
-            # Use custom path if provided, otherwise use default installation path
-            working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
-            exclude_file_path = working_path / "exclude.txt"
-            if self.node.shell.exists(exclude_file_path):
-                self.node.shell.remove(exclude_file_path)
+        # Use custom path if provided, otherwise use default installation path
+        working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
+        exclude_file_path = working_path / "exclude.txt"
+        # Always drop a stale exclude.txt (worker copies inherit it via cp -a);
+        # check ignores a missing -E file, so an empty list excludes nothing.
+        if self.node.shell.exists(exclude_file_path):
+            self.node.shell.remove(exclude_file_path)
 
+        exclude_list = exclude_tests.split()
+        if exclude_list:
             # Write all exclusions in a single command for efficiency.
             # Previous implementation used one echo per test case, causing
             # 50+ SSH roundtrips for typical exclusion lists.
             # Now we join all tests with newlines and write once.
-            exclude_list = exclude_tests.split()
             content = "\n".join(exclude_list)
             echo = self.node.tools[Echo]
             echo.write_to_file(content, exclude_file_path, append=False)

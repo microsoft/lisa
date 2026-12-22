@@ -176,8 +176,11 @@ def _load_from_env() -> Dict[str, VariableEntry]:
 def _load_from_runbook(
     runbook_data: Any, higher_level_variables: Dict[str, VariableEntry]
 ) -> Dict[str, VariableEntry]:
-    # make a copy to prevent modifying existing dict
-    current_variables = higher_level_variables.copy()
+    # copy each entry, not just the dict, so resolving runbook variables cannot
+    # modify the caller's VariableEntry objects in place
+    current_variables = {
+        name: entry.copy() for name, entry in higher_level_variables.items()
+    }
 
     if constants.VARIABLE in runbook_data:
         variable_entries: List[schema.Variable] = schema.load_by_type_many(
