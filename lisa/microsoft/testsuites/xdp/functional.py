@@ -749,7 +749,19 @@ class XdpFunctional(TestSuite):
                 force_run=True,
                 expected_exit_code=0,
             )
-            if json.loads(route.stdout)[0]["dev"] in (nic.name, vf):
+            addresses = ip.run(
+                "-json address show", force_run=True, expected_exit_code=0
+            )
+            local_addresses = {
+                address["local"]
+                for device in json.loads(addresses.stdout)
+                if device["ifname"] in (nic.name, vf)
+                for address in device.get("addr_info", [])
+            }
+            if ssh[2] in local_addresses or json.loads(route.stdout)[0]["dev"] in (
+                nic.name,
+                vf,
+            ):
                 raise SkippedException(
                     f"{vf} or its synthetic NIC carries SSH traffic."
                 )
