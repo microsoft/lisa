@@ -146,16 +146,16 @@ class StressNg(Tool):
 
     def _install_required_packages(self) -> None:
         if isinstance(self.node.os, CBLMariner):
-            self.node.os.install_packages(
-                [
-                    "gcc",
-                    "glibc-devel",
-                    "kernel-headers",
-                    "binutils",
-                    "make",
-                    "libapparmor-devel",
-                ]
-            )
+            packages = ["gcc", "glibc-devel", "kernel-headers", "binutils", "make"]
+            # AppArmor support is optional for stress-ng, and Azure Linux 4 does
+            # not ship libapparmor-devel.
+            if self.node.os.is_package_in_repo("libapparmor-devel"):
+                packages.append("libapparmor-devel")
+            else:
+                self._log.debug(
+                    "libapparmor-devel is unavailable, building without AppArmor"
+                )
+            self.node.os.install_packages(packages)
         elif isinstance(self.node.os, Debian):
             self.node.os.install_packages(["libc6-dev", "libapparmor-dev"])
 
