@@ -46,6 +46,9 @@ param data_disks array
 @description('whether to use ultra disk')
 param is_ultradisk bool = false
 
+@description('whether to use empty premium ssd v2 data disk')
+param is_premiumv2_disk bool = false
+
 @description('whether to use data disk with vhd')
 param is_data_disk_with_vhd bool = false
 
@@ -145,7 +148,9 @@ func getAttachDisk(disk object, diskName string, index int) object => {
   }
 }
 
-func shouldAttachDataDisk(dataDisk object) bool => bool(dataDisk.type == 'UltraSSD_LRS' || (dataDisk.vhd_details != null && !empty(dataDisk.vhd_details) && (!empty(dataDisk.vhd_details.vhd_uri))))
+func hasPerformanceSettings(dataDisk object) bool => bool(dataDisk.type == 'UltraSSD_LRS' || (dataDisk.type == 'PremiumV2_LRS' && dataDisk.create_option == 'Empty'))
+
+func shouldAttachDataDisk(dataDisk object) bool => bool(hasPerformanceSettings(dataDisk) || (dataDisk.vhd_details != null && !empty(dataDisk.vhd_details) && (!empty(dataDisk.vhd_details.vhd_uri))))
 
 func getOsDiskSharedGallery(shared_gallery object) object => {
   id: resourceId(shared_gallery.subscription_id, empty(shared_gallery.resource_group_name) ? 'None' : shared_gallery.resource_group_name, 'Microsoft.Compute/galleries/images/versions', shared_gallery.image_gallery, shared_gallery.image_definition, shared_gallery.image_version)
@@ -413,12 +418,14 @@ resource nodes_disk 'Microsoft.Compute/disks@2025-01-02' = [for i in range(0, no
 
 resource nodes_data_disks 'Microsoft.Compute/disks@2022-03-02' = [
   /*
-    Create ultra data disks with setting iops and throughput, and attach them to the VMs.
+    Create ultra and premium ssd v2 data disks with setting iops and throughput, and
+    attach them to the VMs.
     There is no way to use getCreateDisk with setting iops and throughput.
-    Use conditional count (0 when not ultra) instead of loop-level 'if' condition,
-    so ARM won't register resource names or evaluate body expressions when not needed.
+    Use conditional count (0 when neither is used) in addition to loop-level 'if'
+    condition, so ARM won't register resource names or evaluate body expressions when
+    not needed.
   */
-  for i in range(0, is_ultradisk ? (length(data_disks) * node_count) : 0): {
+  for i in range(0, (is_ultradisk || is_premiumv2_disk) ? (length(data_disks) * node_count) : 0): if (hasPerformanceSettings(data_disks[(i % length(data_disks))])) {
     name: '${nodes[(i / length(data_disks))].name}-data-disk-${(i % length(data_disks))}'
     location: location
     tags: tags

@@ -1687,6 +1687,13 @@ class AzurePlatform(Platform):
                 node, node_arm_parameters
             )
 
+            arm_parameters.is_premiumv2_disk = any(
+                x.type == features.get_azure_disk_type(schema.DiskType.PremiumV2SSDLRS)
+                and x.create_option
+                == DataDiskCreateOption.DATADISK_CREATE_OPTION_TYPE_EMPTY
+                for x in arm_parameters.data_disks
+            )
+
             arm_parameters.is_data_disk_with_vhd = any(
                 [
                     x

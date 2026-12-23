@@ -974,6 +974,10 @@ def perf_premium_datadisks(
     assert_that(disk_count).described_as(
         "At least 1 data disk for fio testing."
     ).is_greater_than(0)
+    if disk_type == DiskType.premiumv2ssd:
+        # Premium SSD v2 performance is a setting, not implied by the disk size. It
+        # silently falls back to 3000 IOPS and 125 MB/s if the setting is missed.
+        disk.check_data_disk_performance()
     partition_disks = reset_partitions(node, data_disks)
     filename = ":".join(partition_disks)
     cpu = node.tools[Lscpu]

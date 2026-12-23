@@ -1303,6 +1303,7 @@ class AzureArmParameter:
     virtual_network_name: str = AZURE_VIRTUAL_NETWORK_NAME
     subnet_prefix: str = AZURE_SUBNET_PREFIX
     is_ultradisk: bool = False
+    is_premiumv2_disk: bool = False
     is_data_disk_with_vhd: bool = False
     use_ipv6: bool = False
     enable_vm_nat: bool = False

@@ -1410,16 +1410,20 @@ _disk_size_performance_map: Dict[schema.DiskType, List[Tuple[int, int, int]]] = 
         (16384, 18000, 750),
         (32767, 20000, 900),
     ],
+    # Maximum settings per size: 500 IOPS per GiB (at least 3000, at most 80000), and
+    # 0.25 MB/s per IOPS (at most 2000). Azure rejects anything higher.
+    # https://learn.microsoft.com/en-us/azure/virtual-machines/disks-types#premium-ssd-v2-performance # noqa: E501
     schema.DiskType.PremiumV2SSDLRS: [
-        (4, 1200, 300),
-        (8, 2400, 600),
-        (16, 4800, 1200),
-        (32, 9600, 2400),
-        (64, 19200, 4000),
-        (128, 38400, 4000),
-        (256, 76800, 4000),
-        (512, 153600, 4000),
-        (1024, 160000, 4000),
+        (4, 3000, 750),
+        (8, 4000, 1000),
+        (16, 8000, 2000),
+        (32, 16000, 2000),
+        (64, 32000, 2000),
+        (128, 64000, 2000),
+        (160, 80000, 2000),
+        (256, 80000, 2000),
+        (512, 80000, 2000),
+        (1024, 80000, 2000),
     ],
     schema.DiskType.StandardHDDLRS: [
         (32, 500, 60),
@@ -2095,6 +2099,44 @@ class Disk(AzureFeatureMixin, features.Disk):
         assert self._node.capability.disk
         self._node.capability.disk.data_disk_count = len(vm.storage_profile.data_disks)
         return vm
+
+    def check_data_disk_performance(self) -> None:
+        assert self._node.capability.disk
+        expected_iops = search_space.count_space_to_int_range(
+            self._node.capability.disk.data_disk_iops
+        ).min
+        expected_throughput = search_space.count_space_to_int_range(
+            self._node.capability.disk.data_disk_throughput
+        ).min
+
+        platform: AzurePlatform = self._platform  # type: ignore
+        vm = self._get_vm_with_disk_state()
+        managed_disks = {
+            disk.name: disk
+            for disk in get_compute_client(platform).disks.list_by_resource_group(
+                self._resource_group_name
+            )
+        }
+        for data_disk in vm.storage_profile.data_disks:
+            managed_disk = managed_disks.get(data_disk.name)
+            if managed_disk is None:
+                raise LisaException(
+                    f"Cannot find data disk {data_disk.name} in resource group "
+                    f"{self._resource_group_name} to check its performance settings."
+                )
+            iops = managed_disk.disk_iops_read_write or 0
+            throughput = managed_disk.disk_m_bps_read_write or 0
+            self._log.debug(
+                f"data disk {data_disk.name} is provisioned with {iops} IOPS, "
+                f"{throughput} MB/s"
+            )
+            if iops < expected_iops or throughput < expected_throughput:
+                raise LisaException(
+                    f"Data disk {data_disk.name} is provisioned with {iops} IOPS and "
+                    f"{throughput} MB/s, but {expected_iops} IOPS and "
+                    f"{expected_throughput} MB/s are expected. Performance results "
+                    "would be limited by the disk settings."
+                )
 
     def add_data_disk(
         self,

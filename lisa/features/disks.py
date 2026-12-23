@@ -54,6 +54,13 @@ class Disk(Feature):
     def get_hardware_disk_controller_type(self) -> schema.DiskControllerType:
         raise NotImplementedError
 
+    def check_data_disk_performance(self) -> None:
+        """
+        Raise an exception if the platform provisioned the data disks with lower
+        IOPS or throughput than the node capability. The guest can't see these limits.
+        """
+        raise NotImplementedError
+
     def add_data_disk(
         self,
         count: int,
