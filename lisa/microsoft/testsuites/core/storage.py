@@ -426,7 +426,9 @@ class Storage(TestSuite):
                 and get_matched_str(
                     fstab,
                     re.compile(
-                        rf".*LABEL={re.escape(os_partition_info.label)}\s+/\s",
+                        rf"^[ \t]*LABEL={re.escape(os_partition_info.label)}"
+                        r"[ \t]+/[ \t]",
+                        re.M,
                     ),
                 )
             )
