@@ -1543,13 +1543,21 @@ class Asr540ScenarioTestCase(TestCase):
             self.scenario._provision()
         self.scenario.arm.operation.assert_not_called()
         self.scenario._network.return_value = (network, "default")
-        self.scenario.arm.get.side_effect = lambda resource, *args, **kwargs: (
-            {"properties": {"addressPrefix": "10.0.0.0/24"}}
-            if resource.endswith("/subnets/default")
-            else {"tags": {"lisa-isolated-run": "run"}}
-            if resource == self.scenario.source_rg
-            else {}
-        )
+
+        def get_resource(resource: str, *args: Any, **kwargs: Any) -> Any:
+            if resource.endswith("/subnets/default"):
+                return {"properties": {"addressPrefix": "10.0.0.0/24"}}
+            if resource == self.scenario.source_rg:
+                return {"tags": {"lisa-isolated-run": "run"}}
+            if (
+                resource == self.scenario.recovery_rg
+                and self.scenario.arm.operation.call_args
+                and self.scenario.arm.operation.call_args.args[1] == resource
+            ):
+                return {"tags": {"lisa-asr-540-run": "run"}}
+            return {}
+
+        self.scenario.arm.get.side_effect = get_resource
         self.scenario._provision()
         calls = self.scenario.arm.operation.call_args_list
         resources = [call.args[1] for call in calls]
@@ -1589,6 +1597,24 @@ class Asr540ScenarioTestCase(TestCase):
             call.args[2] for call in calls if call.args[1].endswith("/subnets/default")
         )
         self.assertNotIn("defaultOutboundAccess", source_subnet["properties"])
+
+    def test_recovery_group_collision_after_guest_check_is_not_overwritten(
+        self,
+    ) -> None:
+        self.scenario.arm.get.return_value = {"tags": {"owner": "another-run"}}
+        with self.assertRaisesRegex(LisaException, "Refusing to reuse"):
+            self.scenario._create_recovery_group()
+        self.scenario.arm.operation.assert_not_called()
+        self.assertFalse(self.scenario.recovery_rg_created)
+
+    def test_recovery_group_ownership_is_verified_after_creation(self) -> None:
+        for group in ({}, {"tags": {"lisa-asr-540-run": "another-run"}}):
+            with self.subTest(group=group):
+                self.scenario.arm.get.side_effect = [{}, group]
+                self.scenario.arm.operation.reset_mock()
+                with self.assertRaisesRegex(LisaException, "unowned recovery group"):
+                    self.scenario._create_recovery_group()
+                self.scenario.arm.operation.assert_called_once()
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.get_environment_context")
     def test_full_source_disk_capacity_fails_before_runtime_allocation(

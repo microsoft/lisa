@@ -1131,6 +1131,22 @@ class _Scenario:
         )
         return network_id
 
+    def _create_recovery_group(self) -> None:
+        # Resource-group PUT has no documented create-only precondition.
+        if self.arm.get(self.recovery_rg, _RESOURCE_VERSION, allow_missing=True):
+            raise LisaException("Refusing to reuse an existing recovery resource group")
+        self.recovery_rg_created = True
+        self.arm.operation(
+            "PUT",
+            self.recovery_rg,
+            {
+                "location": self.settings.recovery_location,
+                "tags": {"lisa-asr-540-run": self.run_id},
+            },
+            _RESOURCE_VERSION,
+        )
+        self._check_recovery_ownership()
+
     def _provision(self) -> None:
         runbook = self.platform._azure_runbook
         if (
@@ -1175,16 +1191,7 @@ class _Scenario:
             self.source_subnet,
         )
         self._check_guest()
-        self.recovery_rg_created = True
-        self.arm.operation(
-            "PUT",
-            self.recovery_rg,
-            {
-                "location": self.settings.recovery_location,
-                "tags": {"lisa-asr-540-run": self.run_id},
-            },
-            _RESOURCE_VERSION,
-        )
+        self._create_recovery_group()
         self.settings.recovery_network_id = self._runtime_network(
             self.recovery_rg, self.settings.recovery_location, "recovery", "10.214"
         )
