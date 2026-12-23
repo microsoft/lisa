@@ -156,10 +156,11 @@ def flush_notifications() -> None:
 
 
 def finalize() -> None:
-    flush_notifications()
-
-    for notifier in _notifiers:
-        try:
-            notifier.finalize()
-        except Exception as e:
-            notifier._log.exception(e)
+    try:
+        flush_notifications()
+    finally:
+        for notifier in _notifiers:
+            try:
+                notifier.finalize()
+            except Exception as e:
+                notifier._log.exception(e)

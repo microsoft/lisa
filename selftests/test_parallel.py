@@ -8,6 +8,7 @@ from unittest import TestCase
 
 from assertpy import assert_that
 
+from lisa.util import LisaException
 from lisa.util.parallel import Task, TaskManager, run_in_parallel
 
 
@@ -358,12 +359,8 @@ class TaskManagerTestCase(TestCase):
                 "at least one successful task should have completed"
             ).is_not_empty()
 
-    def test_multiple_exceptions_first_one_raised(self) -> None:
-        """Test that when multiple tasks fail, the first exception encountered
-        is raised in main thread"""
+    def test_multiple_exceptions_are_drained_and_reported(self) -> None:
         main_thread_id = threading.current_thread().ident
-        exception_thread_id: List[int] = []
-        lock = threading.Lock()
 
         def failing_task_1() -> int:
             time.sleep(0.05)
@@ -382,23 +379,10 @@ class TaskManagerTestCase(TestCase):
             Task(task_id=1, task=failing_task_2, parent_logger=None)
         )
 
-        # One of the exceptions should be raised in the main thread
-        exception_caught = False
-        try:
+        with self.assertRaises(LisaException) as raised:
             task_manager.wait_for_all_workers()
-        except (ValueError, TypeError) as e:
-            exception_caught = True
-            with lock:
-                exception_thread_id.append(threading.current_thread().ident)
-            # Should be one of the two exceptions
-            assert_that(str(e)).is_in("First failure", "Second failure")
-
-        assert_that(exception_caught).described_as(
-            "one of the exceptions should have been raised"
-        ).is_true()
-
-        # Verify it was caught in main thread
-        with lock:
-            assert_that(exception_thread_id[0]).described_as(
-                "exception should be raised in main thread"
-            ).is_equal_to(main_thread_id)
+        self.assertIn("First failure", str(raised.exception))
+        self.assertIn("Second failure", str(raised.exception))
+        self.assertIsInstance(raised.exception.__cause__, (ValueError, TypeError))
+        self.assertEqual(main_thread_id, threading.current_thread().ident)
+        task_manager.wait_for_all_workers()

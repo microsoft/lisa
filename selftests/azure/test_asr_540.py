@@ -15,7 +15,11 @@ from unittest.mock import Mock, patch
 import requests
 import yaml
 from azure.core.credentials import AccessToken
-from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
+from azure.core.exceptions import (
+    HttpResponseError,
+    ResourceNotFoundError,
+    ServiceResponseError,
+)
 from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from azure.mgmt.compute import ComputeManagementClient
@@ -262,6 +266,40 @@ class Asr540SettingsTestCase(TestCase):
             case_deadline=result.deadline,
         )
         scenario.return_value.run.assert_called_once_with()
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540._Scenario")
+    def test_setup_errors_retain_environment_but_opt_out_does_not(
+        self, scenario: Mock
+    ) -> None:
+        for failure in ("settings", "deadline", "construction", "opt-out"):
+            with self.subTest(failure=failure):
+                environment = Mock(status=EnvironmentStatus.Deployed)
+                variables = _variables()
+                if failure == "settings":
+                    variables["asr_policy_id"] = "retired-resource"
+                elif failure == "opt-out":
+                    variables["asr_540_enabled"] = False
+                scenario.side_effect = (
+                    LisaException("setup failed") if failure == "construction" else None
+                )
+                error = SkippedException if failure == "opt-out" else LisaException
+                with self.assertRaises(error):
+                    Asr540.verify_asr_540(
+                        Mock(),
+                        environment=environment,
+                        node=Mock(),
+                        log=Mock(),
+                        variables=variables,
+                        result=Mock(
+                            deadline=None if failure == "deadline" else 12345.0
+                        ),
+                    )
+                self.assertEqual(
+                    EnvironmentStatus.Deployed
+                    if failure == "opt-out"
+                    else EnvironmentStatus.Bad,
+                    environment.status,
+                )
 
     def test_pilot_runbook_selects_the_preview_case(self) -> None:
         runbook = (
@@ -794,9 +832,54 @@ class Asr540ArmTestCase(TestCase):
             "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
             side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
         ):
-            with self.assertRaises(requests.ConnectionError):
+            with self.assertRaisesRegex(LisaException, "Timed out"):
                 self.arm.request("POST", "/commit")
         self.assertLessEqual(clock[0], 300)
+
+    def test_dns_retry_budget_is_rechecked_after_backoff_and_authentication(
+        self,
+    ) -> None:
+        for backoff, auth_delay, succeeds in (
+            (300, 0, False),
+            (299, 1, False),
+            (299, 0, True),
+        ):
+            with self.subTest(backoff=backoff, auth_delay=auth_delay):
+                self._assert_dns_retry_budget(backoff, auth_delay, succeeds)
+
+    def _assert_dns_retry_budget(
+        self, backoff: int, auth_delay: int, succeeds: bool
+    ) -> None:
+        clock = [0.0]
+        self.arm.timeout = 7200
+        self.arm.session.request.reset_mock()
+        self.arm.session.request.side_effect = [
+            requests.ConnectionError(socket.gaierror(11001, "DNS failed")),
+            _response(200, {}),
+        ]
+
+        def token(*args: Any, **kwargs: Any) -> AccessToken:
+            if clock[0]:
+                clock[0] += auth_delay
+            return AccessToken("test-token", 2524608000)
+
+        self.arm.platform.credential.get_token.side_effect = token
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda _: clock.__setitem__(0, backoff),
+        ):
+            if succeeds:
+                self.arm.request("POST", "/commit")
+                self.assertEqual(
+                    1, self.arm.session.request.call_args.kwargs["timeout"]
+                )
+            else:
+                with self.assertRaisesRegex(LisaException, "Timed out"):
+                    self.arm.request("POST", "/commit")
+            self.assertEqual(2 if succeeds else 1, self.arm.session.request.call_count)
 
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
     def test_initial_vault_registration_error_is_retried_before_policy_creation(
@@ -2557,13 +2640,17 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
-    def test_isolated_sdk_deletes_retain_on_auth_or_retry_cancellation(self) -> None:
+    def test_isolated_sdk_deletes_retain_on_authentication_cancellation(self) -> None:
         for group in ("source", "bootstrap"):
-            for phase in ("authentication", "retry"):
-                with self.subTest(group=group, phase=phase):
-                    self._assert_cancelled_sdk_delete_retains(group, phase)
+            self._assert_isolated_sdk_delete(group, "authentication")
 
-    def _assert_cancelled_sdk_delete_retains(self, group: str, phase: str) -> None:
+    def test_isolated_sdk_deletes_never_replay_ambiguous_submissions(self) -> None:
+        for group in ("source", "bootstrap"):
+            for phase in ("response", "connection"):
+                with self.subTest(group=group, phase=phase):
+                    self._assert_isolated_sdk_delete(group, phase)
+
+    def _assert_isolated_sdk_delete(self, group: str, phase: str) -> None:
         cancelled = [False]
         credential = Mock(spec=["get_token"])
 
@@ -2576,12 +2663,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             if cancelled[0]:
                 raise LisaException("cancelled")
 
-        def retry(*args: Any, **kwargs: Any) -> None:
-            cancelled[0] = True
-
         def send(request: Any, **kwargs: Any) -> RequestsTransportResponse:
             self.assertEqual("DELETE", request.method)
             self.assertNotIn("lisa_isolated_delete", kwargs)
+            if phase == "connection":
+                raise ServiceResponseError("response lost after submission")
             response = requests.Response()
             response.status_code = 503
             response.headers["Content-Type"] = "application/json"
@@ -2606,22 +2692,38 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._isolated_delete_failures.clear()
         with patch.object(
             client._client._pipeline._transport, "send", side_effect=send
-        ) as transport, patch.object(policy, "sleep", side_effect=retry), patch.object(
+        ) as transport, patch.object(policy, "sleep") as sleep, patch.object(
             type(client.resource_groups),
             "get",
             return_value=Mock(tags={"lisa-isolated-run": "run"}),
-        ), patch.object(
+        ) as ownership, patch.object(
             type(client.resource_groups), "check_existence", return_value=True
         ), patch(
             "lisa.sut_orchestrator.azure.platform_.check_cancelled", side_effect=check
         ):
-            if group == "source":
-                self.platform._delete_isolated_source_group("source-one")
+
+            def delete() -> None:
+                if group == "source":
+                    self.platform._delete_isolated_source_group("source-one")
+                else:
+                    self.platform._cleanup()
+
+            if phase == "authentication":
+                delete()
             else:
-                self.platform._cleanup()
+                with self.assertRaises(
+                    (LisaException, HttpResponseError, ServiceResponseError)
+                ):
+                    delete()
+                ownership.return_value.tags = {"lisa-isolated-run": "another-run"}
+                with self.assertRaises(LisaException):
+                    delete()
+                self.assertEqual(2, ownership.call_count)
+            sleep.assert_not_called()
         self.assertEqual(0 if phase == "authentication" else 1, transport.call_count)
-        self.assertFalse(self.platform._isolated_delete_failures)
-        self.assertEqual("always", self.platform.runbook.keep_environment)
+        if phase == "authentication":
+            self.assertFalse(self.platform._isolated_delete_failures)
+            self.assertEqual("always", self.platform.runbook.keep_environment)
 
     @patch("lisa.sut_orchestrator.azure.common.find_storage_account")
     @patch("lisa.sut_orchestrator.azure.common.get_vhd_details_by_resource_graph")
@@ -3006,7 +3108,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             context.return_value.resource_group_is_specified = True
             self.platform._delete_environment(Mock(), Mock())
         self.groups.begin_delete.assert_called_once_with(
-            "source", lisa_isolated_delete=True
+            "source", lisa_isolated_delete=True, retry_total=0
         )
         wait.assert_called_once()
 
@@ -3018,7 +3120,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "incomplete.*source-one"):
             self.platform._cleanup()
         self.groups.begin_delete.assert_called_once_with(
-            "source-one", lisa_isolated_delete=True
+            "source-one", lisa_isolated_delete=True, retry_total=0
         )
 
     def test_source_absent_at_ownership_lookup_is_never_deleted(self) -> None:
@@ -3114,7 +3216,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.groups.check_existence.side_effect = None
         self.platform._cleanup()
         self.groups.begin_delete.assert_called_once_with(
-            "bootstrap", lisa_isolated_delete=True
+            "bootstrap", lisa_isolated_delete=True, retry_total=0
         )
         wait.assert_called_once()
 
@@ -3135,7 +3237,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._isolated_environment_groups.clear()
         self.platform._cleanup()
         self.groups.begin_delete.assert_called_once_with(
-            "bootstrap", lisa_isolated_delete=True
+            "bootstrap", lisa_isolated_delete=True, retry_total=0
         )
         wait.assert_called_once()
 

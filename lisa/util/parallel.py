@@ -126,14 +126,25 @@ class TaskManager(Generic[T_RESULT]):
         return len(self._futures) > 0
 
     def wait_for_all_workers(self) -> None:
+        errors = []
         while True:
             self._process_pending_tasks()
-            has_remaining = not self._pending_tasks.empty() or self.wait_worker()
+            try:
+                has_remaining = not self._pending_tasks.empty() or self.wait_worker()
+            except Exception as error:
+                errors.append(error)
+                continue
             if not has_remaining:
                 break
             time.sleep(0)
 
         assert_that(has_remaining).is_false()
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise LisaException(
+                "Parallel tasks failed: " + "; ".join(str(error) for error in errors)
+            ) from errors[0]
 
     def join_exceptions(self) -> None:
         # Delay join exceptions to main thread.

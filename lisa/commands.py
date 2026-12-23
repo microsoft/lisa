@@ -3,6 +3,7 @@
 
 import asyncio
 import functools
+import sys
 from argparse import Namespace
 from typing import Iterable, Optional, cast
 
@@ -46,14 +47,23 @@ def run(args: Namespace) -> int:
         run_status = messages.TestRunStatus.SUCCESS
     except Exception as e:
         run_error_message = str(e)
-        raise e
+        raise
     finally:
-        run_message.status = run_status
-        run_message.elapsed = run_timer.elapsed()
-        run_message.message = run_error_message
-        notifier.notify(run_message)
-        notifier.finalize()
-        run_finalize()
+        run_failed = sys.exc_info()[0] is not None
+        try:
+            run_message.status = run_status
+            run_message.elapsed = run_timer.elapsed()
+            run_message.message = run_error_message
+            notifier.notify(run_message)
+            notifier.finalize()
+        except Exception:
+            if not run_failed:
+                raise
+            _get_init_logger("notifier").exception(
+                "Notifier finalization failed; preserving the original run error"
+            )
+        finally:
+            run_finalize()
 
     return runner.exit_code
 

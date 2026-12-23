@@ -328,6 +328,8 @@ class _Arm:
                     error_type=type(error).__name__,
                 )
                 dns_failure = _is_dns_failure(error)
+                if dns_failure:
+                    deadline = min(deadline, readiness_deadline)
                 # DNS fails before submission; other lost mutations are ambiguous.
                 if (dns_failure and time.monotonic() >= readiness_deadline) or (
                     not dns_failure and (method != "GET" or transport_failures >= 3)
@@ -1406,9 +1408,8 @@ class _Scenario:
             "fi\n"
             'mounts=$(lsblk -nr -o MOUNTPOINT "$path") || exit 1\n'
             'test -z "${mounts//[[:space:]]/}" || exit 1\n'
-            "probe=0\n"
-            'blkid -p "$path" >/dev/null 2>&1 || probe=$?\n'
-            'test "$probe" = 2 || exit 1\n'
+            'signatures=$(wipefs --no-act "$path") || exit 1\n'
+            'test -z "$signatures" || exit 1\n'
             f'mkfs.ext4 -L {self.run_id} "$path" && mkdir -p {self.mount} && '
             f'mount "$path" {self.mount} || exit 1\n'
             'disk_uuid=$(blkid -s UUID -o value "$path") || exit 1\n'
@@ -1919,14 +1920,20 @@ class Asr540(TestSuite):
         variables: Dict[str, Any],
         result: TestResult,
     ) -> None:
-        settings = _Settings.from_variables(variables)
-        if result.deadline is None:
-            raise LisaException("ASR requires the actual testcase deadline")
-        _Scenario(
-            cast(AzurePlatform, environment.platform),
-            environment,
-            node,
-            log,
-            settings,
-            case_deadline=result.deadline,
-        ).run()
+        try:
+            settings = _Settings.from_variables(variables)
+            if result.deadline is None:
+                raise LisaException("ASR requires the actual testcase deadline")
+            _Scenario(
+                cast(AzurePlatform, environment.platform),
+                environment,
+                node,
+                log,
+                settings,
+                case_deadline=result.deadline,
+            ).run()
+        except SkippedException:
+            raise
+        except Exception:
+            environment.status = EnvironmentStatus.Bad
+            raise

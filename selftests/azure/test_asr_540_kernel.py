@@ -318,6 +318,7 @@ grubby() {
         uuid_mode: str = "skip",
         late_block: bool = False,
         device_type: str = "disk",
+        signature_probe: str = "",
     ) -> subprocess.CompletedProcess[str]:
         setup = (
             f"link={int(link)}\ntarget={shlex.quote(target)}\n"
@@ -325,6 +326,7 @@ grubby() {
             f"uuid_mode={shlex.quote(uuid_mode)}\n"
             f"late_block={int(late_block)}\n"
             f"device_type={shlex.quote(device_type)}\n"
+            f"signature_probe={shlex.quote(signature_probe)}\n"
             "slept=0\n"
             + r"""
 test() {
@@ -350,8 +352,12 @@ lsblk() {
 }
 seq() { echo 1; }
 sleep() { slept=1; }
+wipefs() {
+    [ "$1" = --no-act ] || { echo 'UNEXPECTED MUTATION'; return 1; }
+    if [ "$signature_probe" = failed ]; then return 2; fi
+    printf '%s' "$signature_probe"
+}
 blkid() {
-    if [ "$1" = -p ]; then return 2; fi
     case "$uuid_mode" in
         failed) return 1 ;;
         empty) return 0 ;;
@@ -414,6 +420,13 @@ set -eu
         for probe in ("failed", "/", " /mnt/data \n"):
             with self.subTest(probe=probe):
                 result = self._run_scratch_probe(probe=probe)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("FORMAT", result.stdout)
+
+    def test_scratch_disk_probe_errors_and_signatures_never_format(self) -> None:
+        for probe in ("failed", "DEVICE OFFSET TYPE\nsdd 0x438 ext4"):
+            with self.subTest(probe=probe):
+                result = self._run_scratch_probe(signature_probe=probe)
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("FORMAT", result.stdout)
 

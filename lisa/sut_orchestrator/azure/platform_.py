@@ -863,7 +863,9 @@ class AzurePlatform(Platform):
             if self._isolated_cleanup_cancelled():
                 return
             wait_operation(
-                groups.begin_delete(group_name, lisa_isolated_delete=True),
+                groups.begin_delete(
+                    group_name, lisa_isolated_delete=True, retry_total=0
+                ),
                 time_out=1800,
                 failure_identity=f"delete isolated source group {group_name}",
             )
@@ -945,7 +947,9 @@ class AzurePlatform(Platform):
             return
         try:
             wait_operation(
-                groups.begin_delete(group_name, lisa_isolated_delete=True),
+                groups.begin_delete(
+                    group_name, lisa_isolated_delete=True, retry_total=0
+                ),
                 time_out=1800,
                 failure_identity=(
                     f"delete isolated bootstrap resource group {group_name}"
