@@ -1,8 +1,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
+import json
 import re
+import shlex
 from decimal import Decimal
 from functools import partial
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
@@ -914,6 +917,38 @@ class NetworkPerformance(TestSuite):
         # Run script once to catch noexec mount issues early.
         node.execute(f"'{config_script}'", sudo=True, shell=True)
 
+    @staticmethod
+    def _preserve_ssh_route(node: Node, interface_name: str) -> None:
+        # A new connected subnet can redirect replies to the SSH peer. Match
+        # both addresses so traffic from the passthrough IP still uses the NIC.
+        connection = node.execute(
+            'printf "%s" "${SSH_CONNECTION:?missing management SSH connection}"',
+            shell=True,
+            expected_exit_code=0,
+        ).stdout.split()
+        peer, local = ip_address(connection[0]), ip_address(connection[2])
+        if peer.version != 4:
+            return
+        lookup = f"ip -j -4 route get {peer} from {local}"
+        (route,) = json.loads(node.execute(lookup, expected_exit_code=0).stdout)
+        device = route["dev"]
+        if device == interface_name:
+            raise LisaException(f"Cannot use management NIC {device} for passthrough")
+        if str(route.get("table")) == "10333":
+            return
+        gateway = (
+            f" via {ip_address(route['gateway'])}" if "gateway" in route else ""
+        )
+        node.execute(
+            f"ip -4 route add {peer}/32{gateway} dev {shlex.quote(device)}"
+            " table 10333 && "
+            f"ip -4 rule add from {local}/32 to {peer}/32 lookup 10333",
+            shell=True,
+            sudo=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Cannot preserve management SSH route",
+        )
+
     def _run_dhcp_on_iface(
         self, node: Node, interface_name: str, keep_unmanaged: bool = True
     ) -> Any:
@@ -940,6 +975,7 @@ class NetworkPerformance(TestSuite):
                 "fi'"
             )
 
+        self._preserve_ssh_route(node, interface_name)
         self._install_dhclient_scripts(node, config_script)
 
         # Isolate only the target interface from competing DHCP managers.
