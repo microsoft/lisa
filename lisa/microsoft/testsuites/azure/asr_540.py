@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
 from urllib.parse import urlparse
 
@@ -60,40 +61,9 @@ _RESOURCE_VERSION = "2021-04-01"
 _VAULT_VERSION = "2025-02-01"
 _T = TypeVar("_T")
 
-_ORACLE_RTC_SCRIPT = r"""
-set -eu
-[ "$(id -u)" -eq 0 ] || { echo "RTC configuration requires root"; exit 1; }
-command -v timedatectl >/dev/null
-local_rtc=$(timedatectl show --property=LocalRTC --value)
-if [ "$local_rtc" = yes ]; then
-    timedatectl set-local-rtc 0
-fi
-[ "$(timedatectl show --property=LocalRTC --value)" = no ] ||
-    { echo "Hardware clock is not configured for UTC"; exit 1; }
-if [ -f /etc/adjtime ]; then
-    [ "$(tail -n 1 /etc/adjtime)" = UTC ] ||
-        { echo "/etc/adjtime does not indicate UTC"; exit 1; }
-fi
-echo "LISA_ASR_RTC=UTC"
-if ! command -v chronyc >/dev/null; then
-    echo "WARNING: chronyc unavailable; system clock synchronization unverified"
-elif ! systemctl is-active --quiet chronyd && ! systemctl start chronyd; then
-    echo "WARNING: chronyd unavailable; system clock synchronization unverified"
-elif systemctl is-active --quiet chronyd; then
-    if ! chronyc makestep; then
-        echo "WARNING: chronyc makestep failed"
-    fi
-    if chronyc waitsync 60 0.5; then
-        echo "LISA_ASR_CLOCK_SYNCHRONIZED=yes"
-    else
-        chronyc tracking || true
-        chronyc sources -v || true
-        echo "WARNING: system clock synchronization unconfirmed after 10 minutes"
-    fi
-else
-    echo "WARNING: chronyd inactive; system clock synchronization unverified"
-fi
-"""
+_ORACLE_RTC_SCRIPT = (
+    Path(__file__).with_name("scripts") / "asr_540_configure_rtc_utc.sh"
+).read_text(encoding="utf-8")
 
 
 def _is_dns_failure(error: BaseException) -> bool:
