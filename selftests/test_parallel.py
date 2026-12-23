@@ -8,7 +8,7 @@ from unittest import TestCase
 
 from assertpy import assert_that
 
-from lisa.util import LisaException
+from lisa.util import KernelPanicException, LisaException
 from lisa.util.parallel import Task, TaskManager, run_in_parallel
 
 
@@ -380,9 +380,24 @@ class TaskManagerTestCase(TestCase):
         )
 
         with self.assertRaises(LisaException) as raised:
-            task_manager.wait_for_all_workers()
+            task_manager.wait_for_all_workers(aggregate_errors=True)
         self.assertIn("First failure", str(raised.exception))
         self.assertIn("Second failure", str(raised.exception))
         self.assertIsInstance(raised.exception.__cause__, (ValueError, TypeError))
         self.assertEqual(main_thread_id, threading.current_thread().ident)
         task_manager.wait_for_all_workers()
+
+    def test_multiple_kernel_panics_preserve_their_type_without_opt_in(self) -> None:
+        def panic() -> None:
+            raise KernelPanicException("boot", ["kernel panic"])
+
+        with self.assertRaises(KernelPanicException):
+            run_in_parallel([panic, panic])
+        manager = TaskManager[None](max_workers=2)
+        with manager:
+            for index in range(2):
+                manager.submit_task(Task(index, panic, None))
+        for _ in range(2):
+            with self.assertRaises(KernelPanicException):
+                manager.wait_for_all_workers()
+        manager.wait_for_all_workers()

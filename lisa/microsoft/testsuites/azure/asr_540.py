@@ -983,8 +983,8 @@ class _Scenario:
         self.distro, self.os_version = _guest_identity(identity)
         self._command(
             self.source,
-            "for tool in lsblk blkid mkfs.ext4 mount mountpoint sha256sum dd "
-            "awk sort grep seq tr sync mkdir cat; do "
+            "for tool in lsblk blkid wipefs readlink mkfs.ext4 mount mountpoint "
+            "sha256sum dd awk sort grep seq tr sync mkdir cat; do "
             'command -v "$tool" >/dev/null || '
             '{ echo "Missing required guest tool: $tool"; exit 1; }; done',
         )

@@ -143,7 +143,8 @@ def _notify(message: MessageBase) -> None:
                         message=copy.deepcopy(message),
                     )
                     for x in notifiers
-                ]
+                ],
+                aggregate_errors=True,
             )
         if message_type == MessageBase:
             # skip base class type: object
@@ -152,7 +153,7 @@ def _notify(message: MessageBase) -> None:
 
 def flush_notifications() -> None:
     assert _message_manager, "The message manager is not initialized"
-    _message_manager.wait_for_all_workers()
+    _message_manager.wait_for_all_workers(aggregate_errors=True)
 
 
 def finalize() -> None:

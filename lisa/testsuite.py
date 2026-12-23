@@ -46,6 +46,10 @@ _all_suites: Dict[str, TestSuiteMetadata] = {}
 _all_cases: Dict[str, TestCaseMetadata] = {}
 
 
+class _IsolatedTimeoutError(TimeoutError):
+    pass
+
+
 def _call_with_timeout(
     method: Callable[..., Any],
     timeout: int,
@@ -77,6 +81,7 @@ def _call_with_timeout(
             False,
         ):
             environment.status = EnvironmentStatus.Bad
+            raise _IsolatedTimeoutError(f"time out in {timeout} seconds.")
         raise TimeoutError(f"time out in {timeout} seconds.")
 
 
@@ -937,7 +942,9 @@ class TestSuite:
                 test_kwargs=test_kwargs,
             )
         except Exception as e:
-            # after case doesn't impact test case result.
+            if isinstance(e, _IsolatedTimeoutError):
+                case_result.stacktrace = traceback.format_exc()
+                case_result.set_status(TestStatus.FAILED, f"after_case failed. {e}")
             log.error("after_case failed", exc_info=e)
         log.debug(f"after_case end in {timer}")
 

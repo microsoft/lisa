@@ -295,6 +295,29 @@ grubby() {
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("LISA_ASR_KERNEL=", result.stdout)
 
+    def test_missing_disk_probe_tools_fail_guest_eligibility(self) -> None:
+        scenario = object.__new__(_Scenario)
+        scenario.source = Mock()
+        scenario.log = Mock()
+        scenario._command = Mock(side_effect=["ubuntu\n24.04\nx86_64", "", "kernel"])
+        scenario._check_guest()
+        script = scenario._command.call_args_list[1].args[1]
+        for missing in ("wipefs", "readlink"):
+            with self.subTest(missing=missing):
+                setup = (
+                    f"missing={shlex.quote(missing)}\n"
+                    'command() { [ "$2" != "$missing" ]; }\n'
+                )
+                result = subprocess.run(
+                    [str(_BASH), "--noprofile", "--norc", "-c", setup + script],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(f"Missing required guest tool: {missing}", result.stdout)
+
     def _scratch_disk_script(self) -> str:
         scenario = object.__new__(_Scenario)
         scenario.source = Mock()

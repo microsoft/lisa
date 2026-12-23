@@ -3,8 +3,10 @@
 
 from typing import Any, Dict, List, Optional, cast
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from assertpy import assert_that
+from func_timeout import FunctionTimedOut
 
 from lisa import LisaException, PassedException, SkippedException, constants, schema
 from lisa.environment import EnvironmentStatus, load_environments
@@ -258,6 +260,37 @@ class TestSuiteTestCase(TestCase):
         for result in self.case_results:
             self.assertEqual(TestStatus.PASSED, result.status)
             self.assertEqual("", result.message)
+
+    def test_only_isolated_after_case_timeouts_fail_a_passing_case(self) -> None:
+        suite = self.generate_suite_instance()
+        for isolated, error in (
+            (True, FunctionTimedOut()),
+            (False, FunctionTimedOut()),
+            (True, LisaException("ordinary hook failure")),
+            (True, TimeoutError("hook-reported timeout")),
+        ):
+            with self.subTest(isolated=isolated, error=error):
+                environment = Mock(status=EnvironmentStatus.Deployed)
+                environment.platform._azure_runbook.isolated_shared_resources = isolated
+                result = TestResult("test", self.case_results[0].runtime_data)
+                result.runtime_data.ignore_failure = True
+                result.set_status(TestStatus.PASSED, "")
+                with patch("lisa.testsuite.func_timeout", side_effect=error):
+                    suite._TestSuite__after_case(  # type: ignore[attr-defined]
+                        case_result=result,
+                        timeout=1,
+                        test_kwargs={"environment": environment, "result": result},
+                        log=Mock(),
+                    )
+                timed_out = isolated and isinstance(error, FunctionTimedOut)
+                self.assertEqual(
+                    TestStatus.FAILED if timed_out else TestStatus.PASSED,
+                    result.status,
+                )
+                self.assertEqual(
+                    EnvironmentStatus.Bad if timed_out else EnvironmentStatus.Deployed,
+                    environment.status,
+                )
 
     def test_skip_case_failed(self) -> None:
         test_suite = self.generate_suite_instance()
