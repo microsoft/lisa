@@ -305,15 +305,20 @@ class TestSuiteTestCase(TestCase):
                 self._assert_terminal_notification(isolated, hook_error)
 
     def _assert_terminal_notification(
-        self, isolated: bool, hook_error: Optional[BaseException]
-    ) -> None:
+        self,
+        isolated: bool,
+        hook_error: Optional[BaseException],
+        *,
+        fail_body: bool = False,
+    ) -> TestResult:
         cleanup_cases_metadata()
         suite = self.generate_suite_instance()
+        suite.set_fail_phase(fail_case_count=1 if fail_body else 0)
         self.default_env.platform = Mock()
         self.default_env.platform._azure_runbook.isolated_shared_resources = isolated
         self.default_env.status = EnvironmentStatus.Deployed
         result = self.case_results[0]
-        result.runtime_data.ignore_failure = True
+        result.runtime_data.ignore_failure = not fail_body
         output = TextResult(TextResultSchema(type="text_result"))
         output._received_messages = []
         hook_called = []
@@ -350,8 +355,24 @@ class TestSuiteTestCase(TestCase):
         self.assertEqual(
             [expected], [item.status for item in output._received_messages]
         )
+        self.assertEqual(result.stacktrace, output._received_messages[0].stacktrace)
         if expected == TestStatus.FAILED:
             self.assertEqual(EnvironmentStatus.Bad, self.default_env.status)
+        return result
+
+    def test_isolated_hook_timeout_preserves_original_failure_traceback(self) -> None:
+        result = self._assert_terminal_notification(
+            True, FunctionTimedOut(), fail_body=True
+        )
+        stacktrace = result.stacktrace or ""
+        self.assertIn("in mock_ut1", stacktrace)
+        self.assertIn("LisaException: mock_ut1 failed", stacktrace)
+        self.assertIn("_IsolatedTimeoutError: time out", stacktrace)
+        self.assertLess(
+            stacktrace.index("in mock_ut1"), stacktrace.index("__after_case")
+        )
+        self.assertIn("failed. LisaException: mock_ut1 failed", result.message)
+        self.assertIn("after_case failed.", result.message)
 
     def test_skip_case_failed(self) -> None:
         test_suite = self.generate_suite_instance()

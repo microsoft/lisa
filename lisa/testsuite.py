@@ -964,7 +964,10 @@ class TestSuite:
             )
         except Exception as e:
             if isinstance(e, _IsolatedTimeoutError):
-                case_result.stacktrace = traceback.format_exc()
+                timeout_traceback = traceback.format_exc()
+                if case_result.stacktrace:
+                    timeout_traceback = f"{case_result.stacktrace}\n{timeout_traceback}"
+                case_result.stacktrace = timeout_traceback
                 case_result.set_status(TestStatus.FAILED, f"after_case failed. {e}")
             log.error("after_case failed", exc_info=e)
         log.debug(f"after_case end in {timer}")
