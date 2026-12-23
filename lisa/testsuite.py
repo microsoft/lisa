@@ -6,11 +6,12 @@ from __future__ import annotations
 import copy
 import logging
 import traceback
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Type, Union
 
 from func_timeout import FunctionTimedOut, func_timeout
 from retry import retry
@@ -103,6 +104,7 @@ class TestResult:
 
     def __post_init__(self, *args: Any, **kwargs: Any) -> None:
         self.log = get_logger(f"case[{self.name}]", self.id_)
+        self._defer_terminal_notifications = False
 
         self._send_result_message()
         self._timer: Timer
@@ -199,7 +201,20 @@ class TestResult:
             if new_status == TestStatus.RUNNING:
                 self._timer = create_timer()
             send_result = True
-        if send_result:
+        if send_result and not (
+            self._defer_terminal_notifications and self.is_completed
+        ):
+            self._send_result_message(self.stacktrace)
+
+    @contextmanager
+    def defer_terminal_result(self) -> Iterator[None]:
+        previous = self._defer_terminal_notifications
+        self._defer_terminal_notifications = True
+        try:
+            yield
+        finally:
+            self._defer_terminal_notifications = previous
+        if not previous and self.is_completed:
             self._send_result_message(self.stacktrace)
 
     def check_environment(
@@ -838,31 +853,37 @@ class TestSuite:
                 else case_result.runtime_data.metadata.timeout
             )
 
-            if is_continue:
-                is_continue = self.__before_case(
-                    case_result=case_result,
-                    timeout=case_timeout,
-                    test_kwargs=case_kwargs,
-                    log=case_log,
-                )
-            else:
-                case_result.stacktrace = suite_error_stacktrace
-                case_result.set_status(TestStatus.SKIPPED, suite_error_message)
-
-            if is_continue:
-                self.__run_case(
-                    case_result=case_result,
-                    timeout=case_timeout,
-                    test_kwargs=case_kwargs,
-                    log=case_log,
-                )
-
-            self.__after_case(
-                case_result=case_result,
-                timeout=case_timeout,
-                test_kwargs=case_kwargs,
-                log=case_log,
+            isolated = getattr(
+                getattr(environment.platform, "_azure_runbook", None),
+                "isolated_shared_resources",
+                False,
             )
+            with case_result.defer_terminal_result() if isolated else nullcontext():
+                if is_continue:
+                    is_continue = self.__before_case(
+                        case_result=case_result,
+                        timeout=case_timeout,
+                        test_kwargs=case_kwargs,
+                        log=case_log,
+                    )
+                else:
+                    case_result.stacktrace = suite_error_stacktrace
+                    case_result.set_status(TestStatus.SKIPPED, suite_error_message)
+
+                if is_continue:
+                    self.__run_case(
+                        case_result=case_result,
+                        timeout=case_timeout,
+                        test_kwargs=case_kwargs,
+                        log=case_log,
+                    )
+
+                self.__after_case(
+                    case_result=case_result,
+                    timeout=case_timeout,
+                    test_kwargs=case_kwargs,
+                    log=case_log,
+                )
 
             if case_result.status == TestStatus.FAILED:
                 try:

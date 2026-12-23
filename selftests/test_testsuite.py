@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -10,6 +10,8 @@ from func_timeout import FunctionTimedOut
 
 from lisa import LisaException, PassedException, SkippedException, constants, schema
 from lisa.environment import EnvironmentStatus, load_environments
+from lisa.messages import TestResultMessage
+from lisa.notifiers.text_result import TextResult, TextResultSchema
 from lisa.operating_system import Posix, Windows
 from lisa.parameter_parser.runbook import RunbookBuilder
 from lisa.runner import parse_testcase_filters
@@ -291,6 +293,65 @@ class TestSuiteTestCase(TestCase):
                     EnvironmentStatus.Bad if timed_out else EnvironmentStatus.Deployed,
                     environment.status,
                 )
+
+    def test_isolated_terminal_result_is_published_once_after_the_hook(self) -> None:
+        for isolated, hook_error in (
+            (True, None),
+            (True, FunctionTimedOut()),
+            (True, LisaException("ordinary hook failure")),
+            (False, FunctionTimedOut()),
+        ):
+            with self.subTest(isolated=isolated, hook_error=hook_error):
+                self._assert_terminal_notification(isolated, hook_error)
+
+    def _assert_terminal_notification(
+        self, isolated: bool, hook_error: Optional[BaseException]
+    ) -> None:
+        cleanup_cases_metadata()
+        suite = self.generate_suite_instance()
+        self.default_env.platform = Mock()
+        self.default_env.platform._azure_runbook.isolated_shared_resources = isolated
+        self.default_env.status = EnvironmentStatus.Deployed
+        result = self.case_results[0]
+        result.runtime_data.ignore_failure = True
+        output = TextResult(TextResultSchema(type="text_result"))
+        output._received_messages = []
+        hook_called = []
+
+        def receive(message: Any) -> None:
+            if isinstance(message, TestResultMessage):
+                output._received_message(message)
+
+        def invoke(
+            timeout: int, func: Callable[..., Any], kwargs: Dict[str, Any]
+        ) -> None:
+            if func.__name__ == "after_case":
+                hook_called.append(True)
+                self.assertEqual(0 if isolated else 1, len(output._received_messages))
+                if hook_error is not None:
+                    raise hook_error
+            func(**kwargs)
+
+        with patch("lisa.testsuite.func_timeout", side_effect=invoke), patch(
+            "lisa.testsuite.notifier.notify", side_effect=receive
+        ):
+            suite.start(
+                environment=self.default_env,
+                case_results=[result],
+                case_variables={},
+            )
+        self.assertEqual([True], hook_called)
+        expected = (
+            TestStatus.FAILED
+            if isolated and isinstance(hook_error, FunctionTimedOut)
+            else TestStatus.PASSED
+        )
+        self.assertEqual(expected, result.status)
+        self.assertEqual(
+            [expected], [item.status for item in output._received_messages]
+        )
+        if expected == TestStatus.FAILED:
+            self.assertEqual(EnvironmentStatus.Bad, self.default_env.status)
 
     def test_skip_case_failed(self) -> None:
         test_suite = self.generate_suite_instance()
