@@ -1017,6 +1017,8 @@ class Debian(Linux):
         VM extensions, don't race with them. LISA's own package installation
         does this already.
         """
+        if isinstance(self, Ubuntu):
+            self.wait_cloud_init_finish()
         self._disable_unattended_upgrades()
         self.wait_running_package_process()
 
