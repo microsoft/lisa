@@ -29,11 +29,7 @@ from typing import (
 import requests
 from assertpy import assert_that
 from azure.core.credentials import AccessToken, TokenCredential
-from azure.core.exceptions import (
-    HttpResponseError,
-    ResourceExistsError,
-    ResourceNotFoundError,
-)
+from azure.core.exceptions import HttpResponseError, ResourceExistsError
 from azure.keyvault.certificates import (
     CertificateClient,
     CertificatePolicy,
@@ -1800,11 +1796,8 @@ def get_managed_service_identity_client(
 
 
 def get_storage_account_name(
-    subscription_id: str, location: str, type_: str = "s", namespace: str = ""
+    subscription_id: str, location: str, type_: str = "s"
 ) -> str:
-    if namespace:
-        suffix = hashlib.sha256(f"{namespace}/{location}".encode()).hexdigest()[:18]
-        return f"lisa{type_}{suffix}"
     subscription_id_postfix = subscription_id[-8:]
     # name should be shorter than 24 character
     return f"lisa{type_}{location[:11]}{subscription_id_postfix}"
@@ -2836,27 +2829,22 @@ def get_vhd_details_by_resource_graph(
 
 
 def get_vhd_details(platform: "AzurePlatform", vhd_path: str) -> Any:
+    scoped_details = platform.get_vhd_details(vhd_path)
+    if scoped_details:
+        return scoped_details
+
+    # Prefer Resource Graph lookup for faster and more reliable resolution.
+    rg_result = get_vhd_details_by_resource_graph(platform, vhd_path)
+    if rg_result:
+        return rg_result
+
     matched = STORAGE_CONTAINER_BLOB_PATTERN.match(vhd_path)
     assert matched, f"fail to get matched info from {vhd_path}"
     sc_name = matched.group("sc")
     container_name = matched.group("container")
     blob_name = matched.group("blob")
     subscription_id = platform.subscription_id
-    found_sc = None
-    if platform._azure_runbook.isolated_shared_resources:
-        try:
-            found_sc = get_storage_client(
-                platform.credential, subscription_id, platform.cloud
-            ).storage_accounts.get_properties(
-                platform.get_shared_resource_group_name(), sc_name
-            )
-        except ResourceNotFoundError:
-            pass
-    if not found_sc:
-        rg_result = get_vhd_details_by_resource_graph(platform, vhd_path)
-        if rg_result:
-            return rg_result
-        found_sc = find_storage_account(platform, sc_name, subscription_id)
+    found_sc = find_storage_account(platform, sc_name, subscription_id)
     if not found_sc:
         subscription_client = SubscriptionClient(platform.credential)
         for subscription in subscription_client.subscriptions.list():
@@ -2995,28 +2983,11 @@ def get_deployable_storage_path(
     if not vhd_path:
         return ""
 
-    storage_name = get_storage_account_name(
-        subscription_id=platform.subscription_id,
-        location=location,
-        type_="t",
-        namespace=(
-            platform._azure_runbook.shared_resource_group_name
-            if platform._azure_runbook.isolated_shared_resources
-            else ""
-        ),
-    )
     matches = SAS_URL_PATTERN.match(vhd_path)
     if not matches:
         vhd_details = get_vhd_details(platform, vhd_path)
         vhd_location = vhd_details["location"]
-        if (
-            location == vhd_location
-            and vhd_details["subscription"] == platform.subscription_id
-            and (
-                not platform._azure_runbook.isolated_shared_resources
-                or vhd_details["account_name"] == storage_name
-            )
-        ):
+        if platform.can_reuse_vhd(vhd_details, location):
             return vhd_path
         else:
             vhd_path = _generate_sas_token_for_vhd(platform, vhd_details)
@@ -3034,6 +3005,8 @@ def get_deployable_storage_path(
 
     original_vhd_path = vhd_path
 
+    storage_name = platform.get_shared_storage_account_name(location, "t")
+
     check_or_create_storage_account(
         platform.credential,
         platform.subscription_id,
@@ -3044,7 +3017,7 @@ def get_deployable_storage_path(
         log,
     )
 
-    normalized_vhd_name = hashlib.sha256(vhd_path.encode("utf-8")).hexdigest()
+    normalized_vhd_name = platform.get_vhd_blob_name(vhd_path)
     year = matches["year"] if matches["year"] else "9999"
     month = matches["month"] if matches["month"] else "01"
     day = matches["day"] if matches["day"] else "01"

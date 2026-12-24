@@ -16,11 +16,14 @@ cache accounts, mappings, resource groups, or networks.
 
 * LISA deploys the disposable source VM, managed disks, NIC, NSG, and source
   VNet/subnet in a generated source resource group.
-* ``isolated_shared_resources: true`` gives this platform instance a unique
+* The dedicated ``asr_540`` runner and ``asr_azure`` platform give this run a unique
   bootstrap resource group and namespaced storage accounts. This avoids
   reusing LISA's normal subscription/region-shared storage, including when
   candidate VHD artifacts need staging. Normal Azure platform behavior remains
-  unchanged when this option is false.
+  unchanged. Resource ownership, cancellation, timeout retention and terminal
+  result handling are implemented by ASR-specific extensions, not enabled for
+  ordinary LISA testcases. The ASR platform requires its lifecycle runner and
+  cannot be initialized by the ordinary runner or Azure transformers.
 * The testcase creates a tagged recovery resource group, Recovery Services
   vault, A2A policy, regional fabrics and protection containers, and protection
   container/network mappings in both directions.
@@ -73,8 +76,8 @@ reusable test infrastructure.
 The supplied preview runbook explicitly selects ``AzureCliCredential`` rather
 than an ambient default credential chain. Use an already authorized Azure CLI
 profile and pass its approved tenant UUID with ``asr_tenant_id``; wildcard
-cross-tenant authentication is disabled. This runbook sets ``require_tenant_id``
-to require an explicit tenant UUID before credential initialization; neither
+cross-tenant authentication is disabled. The ASR-only ``asr_azcli`` credential
+requires an explicit tenant UUID before credential initialization; neither
 ``AZURE_TENANT_ID`` nor the active CLI tenant can supply a missing value.
 Ordinary credential runbooks retain their existing defaults.
 It does not log in or change the CLI's

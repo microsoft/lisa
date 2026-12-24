@@ -40,8 +40,9 @@ from lisa.microsoft.testsuites.azure.asr_540_kernel import (
     kernel_install_script,
     validate_kernel_request,
 )
+from lisa.microsoft.testsuites.azure.asr_540_platform import ASR_AZURE
+from lisa.microsoft.testsuites.azure.asr_540_runner import register_asr_runner
 from lisa.operating_system import Debian, Redhat, Suse
-from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
     get_environment_context,
     get_node_context,
@@ -60,6 +61,8 @@ _STORAGE_VERSION = "2023-05-01"
 _RESOURCE_VERSION = "2021-04-01"
 _VAULT_VERSION = "2025-02-01"
 _T = TypeVar("_T")
+
+register_asr_runner()
 
 _ORACLE_RTC_SCRIPT = (
     Path(__file__).with_name("scripts") / "asr_540_configure_rtc_utc.sh"
@@ -1154,7 +1157,7 @@ class _Scenario:
         if (
             not runbook.deploy
             or not get_environment_context(self.environment).resource_group_is_specified
-            or not runbook.isolated_shared_resources
+            or not getattr(runbook, "isolated_shared_resources", False)
             or self.platform.runbook.keep_environment != "failed"
         ):
             raise LisaException(
@@ -1901,7 +1904,7 @@ class Asr540(TestSuite):
         timeout=86400,
         use_new_environment=True,
         requirement=simple_requirement(
-            supported_platform_type=[AZURE],
+            supported_platform_type=[ASR_AZURE],
             supported_os=[Debian, Redhat, Suse],
             disk=schema.DiskOptionSettings(
                 data_disk_type=schema.DiskType.StandardSSDLRS,

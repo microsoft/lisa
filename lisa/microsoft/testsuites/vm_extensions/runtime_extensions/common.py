@@ -11,9 +11,11 @@ from lisa import Node
 from lisa.environment import Environment
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
+    AZURE_SHARED_RG_NAME,
     AzureNodeSchema,
     generate_user_delegation_sas_token,
     get_or_create_storage_container,
+    get_storage_account_name,
     get_storage_credential,
 )
 from lisa.sut_orchestrator.azure.features import AzureExtension
@@ -86,9 +88,12 @@ def retrieve_storage_blob_url(
     platform = environment.platform
     assert isinstance(platform, AzurePlatform)
 
+    subscription_id = platform.subscription_id
     node_context = node.capability.get_extended_runbook(AzureNodeSchema, AZURE)
     location = node_context.location
-    storage_account_name = platform.get_shared_storage_account_name(location)
+    storage_account_name = get_storage_account_name(
+        subscription_id=subscription_id, location=location
+    )
     is_public_container = container_name.endswith("-public")
     blob_data = script or f"touch {test_file}"
 
@@ -149,12 +154,14 @@ def retrieve_storage_account_name_and_key(
     subscription_id = platform.subscription_id
     node_context = node.capability.get_extended_runbook(AzureNodeSchema, AZURE)
     location = node_context.location
-    storage_account_name = platform.get_shared_storage_account_name(location)
+    storage_account_name = get_storage_account_name(
+        subscription_id=subscription_id, location=location
+    )
 
     return get_storage_credential(
         credential=platform.credential,
         subscription_id=subscription_id,
         cloud=platform.cloud,
         account_name=storage_account_name,
-        resource_group_name=platform.get_shared_resource_group_name(),
+        resource_group_name=AZURE_SHARED_RG_NAME,
     )

@@ -378,8 +378,8 @@ class DeployTransformer(Transformer):
         ]
 
     def _internal_run(self) -> Dict[str, Any]:
-        runbook: DeployTransformerSchema = self.runbook
         platform = _load_platform(self._runbook_builder, self.type_name())
+        runbook: DeployTransformerSchema = self.runbook
 
         envs = Environments()
         environment_requirement = EnvironmentSpace()
@@ -456,11 +456,6 @@ def _load_platform(
         platform, AzurePlatform
     ), f"'{transformer_name}' support only Azure platform"
 
-    azure = platform.runbook.get_extended_runbook(AzurePlatformSchema)
-    if azure.isolated_shared_resources:
-        raise LisaException(
-            "Azure transformers do not support isolated_shared_resources"
-        )
     platform.initialize()
     return platform
 

@@ -25,7 +25,7 @@ from lisa.environment import (
     load_environments,
 )
 from lisa.messages import TestStatus
-from lisa.platform_ import PlatformMessage, load_platform
+from lisa.platform_ import Platform, PlatformMessage, load_platform
 from lisa.runner import BaseRunner
 from lisa.testselector import select_testcases
 from lisa.testsuite import TestCaseRequirement, TestResult, TestSuite
@@ -119,6 +119,8 @@ def _resolve_target_capabilities(variables: Any) -> Optional[List[str]]:
 
 
 class LisaRunner(BaseRunner):
+    test_result_type = TestResult
+
     @classmethod
     def type_name(cls) -> str:
         return constants.TESTCASE_TYPE_LISA
@@ -150,11 +152,11 @@ class LisaRunner(BaseRunner):
 
         # create test results
         self.test_results = [
-            TestResult(f"{self.id}_{index}", runtime_data=case)
+            self.test_result_type(f"{self.id}_{index}", runtime_data=case)
             for index, case in enumerate(selected_test_cases)
         ]
         # load predefined environments
-        self.platform = load_platform(self._runbook.platform)
+        self.platform = self._load_platform()
         self.platform.initialize()
         platform_message = PlatformMessage(name=self.platform.type_name())
         notifier.notify(platform_message)
@@ -181,6 +183,9 @@ class LisaRunner(BaseRunner):
             f"Candidate environment count: {len(self.environments)}. "
             f"Guest enabled: {self._guest_enabled}."
         )
+
+    def _load_platform(self) -> Platform:
+        return load_platform(self._runbook.platform)
 
     @property
     def is_done(self) -> bool:
@@ -273,29 +278,11 @@ class LisaRunner(BaseRunner):
         return None
 
     def close(self) -> None:
-        cancelled = False
-        try:
-            check_cancelled()
-        except LisaException:
-            cancelled = True
-        environments = getattr(self, "environments", None) or []
-        in_use = any(environment.is_in_use for environment in environments)
-        isolated = getattr(
-            getattr(getattr(self, "platform", None), "_azure_runbook", None),
-            "isolated_shared_resources",
-            False,
-        )
-        if (cancelled or in_use) and isolated:
-            self.platform.runbook.keep_environment = constants.ENVIRONMENT_KEEP_ALWAYS
-        for environment in environments:
-            if isolated and environment.is_in_use:
-                self._log.warning("Retaining in-use environment and its logs")
-                continue
-            self._delete_environment_task(environment, [])
-        if hasattr(self, "platform"):
-            self.platform.cleanup()
-        if not (isolated and in_use):
-            super().close()
+        if hasattr(self, "environments") and self.environments:
+            for environment in self.environments:
+                self._delete_environment_task(environment, [])
+        self.platform.cleanup()
+        super().close()
 
     def _dispatch_test_result(
         self, environment: Environment, test_results: List[TestResult]
@@ -712,14 +699,13 @@ class LisaRunner(BaseRunner):
         **kwargs: Any,
     ) -> None:
         assert environment.is_in_use
-        try:
-            task_method(environment=environment, test_results=test_results, **kwargs)
-            for test_result in test_results:
-                # return assigned but not run cases
-                if test_result.status == TestStatus.ASSIGNED:
-                    test_result.set_status(TestStatus.QUEUED, "")
-        finally:
-            environment.is_in_use = False
+        task_method(environment=environment, test_results=test_results, **kwargs)
+
+        for test_result in test_results:
+            # return assigned but not run cases
+            if test_result.status == TestStatus.ASSIGNED:
+                test_result.set_status(TestStatus.QUEUED, "")
+        environment.is_in_use = False
 
     def _match_failed_environment_with_result(
         self,

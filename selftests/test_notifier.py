@@ -28,6 +28,11 @@ from lisa.util.parallel import Task, TaskManager
 
 
 class NotifierFailureTestCase(TestCase):
+    def setUp(self) -> None:
+        scope = patch.object(notifier, "_aggregate_errors", True)
+        scope.start()
+        self.addCleanup(scope.stop)
+
     def test_flush_drains_all_errors_and_finishes_remaining_messages(self) -> None:
         manager = TaskManager[None](max_workers=1)
         finished: List[str] = []

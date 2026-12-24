@@ -10,7 +10,6 @@ import re
 import subprocess
 import sys
 import threading
-import uuid
 from copy import deepcopy
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
@@ -20,7 +19,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import (
     Any,
-    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -35,7 +33,6 @@ from typing import (
 
 import requests
 from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
-from azure.core.pipeline.policies import SansIOHTTPPolicy
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.compute.models import (
     CommunityGalleryImage,
@@ -111,7 +108,7 @@ from lisa.util import (
     truncate_keep_prefix,
 )
 from lisa.util.logger import Logger, get_logger
-from lisa.util.parallel import check_cancelled, run_in_parallel
+from lisa.util.parallel import run_in_parallel
 from lisa.util.perf_timer import create_timer
 from lisa.util.shell import wait_tcp_port_ready
 
@@ -296,21 +293,6 @@ class CloudSchema:
     suffixes: CloudSuffixesSchema
 
 
-class _IsolatedDeleteCancelled(LisaException):
-    pass
-
-
-class _IsolatedDeletePolicy(SansIOHTTPPolicy):  # type: ignore[misc]
-    def __init__(self, guard: Callable[[Any], None]) -> None:
-        self._guard = guard
-
-    def on_request(self, request: Any) -> None:
-        if request.context.options.pop("lisa_isolated_delete", False):
-            request.context["lisa_isolated_delete"] = True
-        if request.context.get("lisa_isolated_delete", False):
-            self._guard(request)
-
-
 @dataclass_json()
 @dataclass
 class AzurePlatformSchema:
@@ -345,7 +327,6 @@ class AzurePlatformSchema:
     _cloud: InitVar[Cloud] = None
 
     shared_resource_group_name: str = AZURE_SHARED_RG_NAME
-    isolated_shared_resources: bool = False
     resource_group_name: str = field(default="")
     # specify shared resource group location
     shared_resource_group_location: str = field(default=RESOURCE_GROUP_LOCATION)
@@ -691,39 +672,14 @@ class AzurePlatform(Platform):
     def _deploy_environment(self, environment: Environment, log: Logger) -> None:
         assert self._rm_client
         assert self._azure_runbook
-        if self._azure_runbook.isolated_shared_resources and (
-            not self._azure_runbook.deploy or self._azure_runbook.resource_group_name
-        ):
-            raise LisaException(
-                "Isolation requires deployment into a generated source group"
-            )
 
         environment_context = get_environment_context(environment=environment)
-        if self._azure_runbook.resource_group_name:
-            resource_group_name = self._azure_runbook.resource_group_name
-        else:
-            normalized_name = constants.NORMALIZE_PATTERN.sub("-", constants.RUN_NAME)
-            # Take last chars to make sure the length is to exceed max 90 chars
-            # allowed in resource group name.
-            resource_group_name = truncate_keep_prefix(
-                f"{normalized_name}-e{environment.id}", 80
-            )
-            if self._azure_runbook.isolated_shared_resources:
-                resource_group_name = (
-                    f"{normalized_name[:20]}-{self._isolated_run_id}-"
-                    f"e{environment.id}-{uuid.uuid4().hex[:12]}"
-                )
-            environment_context.resource_group_is_specified = True
-
+        resource_group_name = self._get_environment_resource_group_name(environment)
         environment_context.resource_group_name = resource_group_name
-        if self._azure_runbook.isolated_shared_resources:
-            self._isolated_environment_groups.add(resource_group_name)
-            self._check_isolated_group_ownership(resource_group_name)
 
         if self._azure_runbook.dry_run:
             log.info(f"dry_run: {self._azure_runbook.dry_run}")
         else:
-            preparing = True
             try:
                 if (
                     not self._azure_runbook.deploy
@@ -743,26 +699,9 @@ class AzurePlatform(Platform):
                     log.info(
                         f"creating or updating resource group: [{resource_group_name}]"
                     )
-                    check_or_create_resource_group(
-                        self.credential,
-                        subscription_id=self.subscription_id,
-                        cloud=self.cloud,
-                        resource_group_name=resource_group_name,
-                        location=location,
-                        log=log,
-                        managed_by=self.resource_group_managed_by,
-                        resource_group_tags=self._azure_runbook.resource_group_tags,
-                    )
-                    if self._azure_runbook.isolated_shared_resources:
-                        if not self._check_isolated_group_ownership(
-                            resource_group_name
-                        ):
-                            raise LisaException(
-                                "Created isolated source group is absent"
-                            )
+                    self._create_resource_group(resource_group_name, location, log)
                 else:
                     log.info(f"reusing resource group: [{resource_group_name}]")
-                preparing = False
 
                 if self._azure_runbook.deploy:
                     self._validate_template(deployment_parameters, log)
@@ -772,17 +711,22 @@ class AzurePlatform(Platform):
                 # Even skipped deploy, try best to initialize nodes
                 self.initialize_environment(environment, log)
             except Exception as e:
-                if (
-                    preparing
-                    and self._azure_runbook.isolated_shared_resources
-                    and self.runbook.keep_environment
-                    in (
-                        constants.ENVIRONMENT_KEEP_FAILED,
-                        constants.ENVIRONMENT_KEEP_ALWAYS,
-                    )
-                ):
-                    self._isolated_preparation_failures.add(resource_group_name)
                 raise e
+
+    def _get_environment_resource_group_name(self, environment: Environment) -> str:
+        environment_context = get_environment_context(environment=environment)
+        if self._azure_runbook.resource_group_name:
+            resource_group_name = self._azure_runbook.resource_group_name
+        else:
+            normalized_name = constants.NORMALIZE_PATTERN.sub("-", constants.RUN_NAME)
+            # Take last chars to make sure the length is to exceed max 90 chars
+            # allowed in resource group name.
+            resource_group_name = truncate_keep_prefix(
+                f"{normalized_name}-e{environment.id}", 80
+            )
+            environment_context.resource_group_is_specified = True
+
+        return resource_group_name
 
     def _delete_environment(self, environment: Environment, log: Logger) -> None:
         environment_context = get_environment_context(environment=environment)
@@ -826,9 +770,6 @@ class AzurePlatform(Platform):
             )
         else:
             assert self._rm_client
-            if self._azure_runbook.isolated_shared_resources:
-                self._delete_isolated_source_group(resource_group_name)
-                return
             az_rg_exists = self._rm_client.resource_groups.check_existence(
                 resource_group_name
             )
@@ -851,127 +792,6 @@ class AzurePlatform(Platform):
                 )
             else:
                 log.debug("not wait deleting")
-
-    def _delete_isolated_source_group(self, group_name: str) -> None:
-        assert self._rm_client
-        try:
-            if not self._check_isolated_group_ownership(group_name):
-                return
-            groups = self._rm_client.resource_groups
-            if not groups.check_existence(group_name):
-                return
-            if self._isolated_cleanup_cancelled():
-                return
-            wait_operation(
-                groups.begin_delete(
-                    group_name, lisa_isolated_delete=True, retry_total=0
-                ),
-                time_out=1800,
-                failure_identity=f"delete isolated source group {group_name}",
-            )
-            if groups.check_existence(group_name):
-                raise LisaException("Source group still exists after deletion")
-        except _IsolatedDeleteCancelled:
-            return
-        except Exception as error:
-            self._isolated_delete_failures[group_name] = str(error)
-            raise LisaException(
-                f"Isolated source resource group deletion failed: {group_name}"
-            ) from error
-
-    def _check_isolated_group_ownership(self, group_name: str) -> bool:
-        assert self._rm_client
-        try:
-            group = self._rm_client.resource_groups.get(group_name)
-        except ResourceNotFoundError:
-            return False
-        if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
-            raise LisaException("Refusing to use or delete an unowned isolated group")
-        return True
-
-    def _guard_isolated_delete(self, request: Any) -> None:
-        if (
-            request.http_request.method == "DELETE"
-            and self._isolated_cleanup_cancelled()
-        ):
-            raise _IsolatedDeleteCancelled(
-                "Retaining isolated group after cancellation"
-            )
-
-    def _isolated_cleanup_cancelled(self) -> bool:
-        try:
-            check_cancelled()
-        except LisaException:
-            self.runbook.keep_environment = constants.ENVIRONMENT_KEEP_ALWAYS
-            return True
-        return False
-
-    def _cleanup(self) -> None:
-        group_name = getattr(self, "_isolated_shared_resource_group", "")
-        if not group_name:
-            return
-        if self._isolated_delete_failures:
-            raise LisaException(
-                "Isolated teardown incomplete; bootstrap retained for groups: "
-                + ", ".join(sorted(self._isolated_delete_failures))
-            )
-        if self.runbook.keep_environment == constants.ENVIRONMENT_KEEP_ALWAYS:
-            self._log.warning(
-                f"Retaining isolated bootstrap group {group_name}: "
-                "keep_environment=always"
-            )
-            return
-        if self._isolated_preparation_failures:
-            self._log.warning(
-                f"Retaining isolated bootstrap group {group_name} after failed "
-                "deployment preparation: "
-                + ", ".join(sorted(self._isolated_preparation_failures))
-            )
-            return
-        assert self._rm_client
-        groups = self._rm_client.resource_groups
-        for source_group in sorted(self._isolated_environment_groups):
-            if groups.check_existence(source_group):
-                self._log.info(
-                    f"Retaining isolated bootstrap group {group_name}: "
-                    f"environment group {source_group} still exists"
-                )
-                return
-        try:
-            group = groups.get(group_name)
-        except ResourceNotFoundError:
-            return
-        if (group.tags or {}).get("lisa-isolated-run") != self._isolated_run_id:
-            raise LisaException("Refusing to delete an unowned bootstrap group")
-        if self._isolated_cleanup_cancelled():
-            return
-        try:
-            wait_operation(
-                groups.begin_delete(
-                    group_name, lisa_isolated_delete=True, retry_total=0
-                ),
-                time_out=1800,
-                failure_identity=(
-                    f"delete isolated bootstrap resource group {group_name}"
-                ),
-            )
-        except _IsolatedDeleteCancelled:
-            pass
-
-    def get_shared_resource_group_name(self) -> str:
-        return self._azure_runbook.shared_resource_group_name
-
-    def get_shared_storage_account_name(self, location: str, type_: str = "s") -> str:
-        return get_storage_account_name(
-            self.subscription_id,
-            location,
-            type_,
-            namespace=(
-                self.get_shared_resource_group_name()
-                if self._azure_runbook.isolated_shared_resources
-                else ""
-            ),
-        )
 
     def _delete_nodes_resources(self, environment: Environment, log: Logger) -> None:
         """Delete individual LISA-created resources (VM, NICs, Public IPs,
@@ -1464,13 +1284,6 @@ class AzurePlatform(Platform):
         )
         assert azure_runbook, "platform runbook cannot be empty"
         self._azure_runbook = azure_runbook
-        if azure_runbook.isolated_shared_resources and (
-            azure_runbook.resource_group_name or not azure_runbook.deploy
-        ):
-            raise LisaException(
-                "isolated_shared_resources requires deploy=true and generated "
-                "source resource groups"
-            )
 
         self.subscription_id = azure_runbook.subscription_id
         self.cloud = azure_runbook.cloud
@@ -1480,59 +1293,44 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
-        resource_client_options: Dict[str, Any] = {}
-        if azure_runbook.isolated_shared_resources:
-            resource_client_options["per_retry_policies"] = [
-                _IsolatedDeletePolicy(self._guard_isolated_delete)
-            ]
-        self._rm_client = get_resource_management_client(
-            self.credential, self.subscription_id, self.cloud, **resource_client_options
+        self._rm_client = self._get_resource_management_client()
+        self._create_resource_group(
+            azure_runbook.shared_resource_group_name,
+            azure_runbook.shared_resource_group_location,
+            self._log,
         )
-        self._isolated_shared_resource_group = ""
-        self._isolated_run_id = ""
-        self._isolated_environment_groups: Set[str] = set()
-        self._isolated_delete_failures: Dict[str, str] = {}
-        self._isolated_preparation_failures: Set[str] = set()
-        if azure_runbook.isolated_shared_resources:
-            isolation_id = uuid.uuid4().hex
-            azure_runbook.shared_resource_group_name = f"lisa-isolated-{isolation_id}"
-            self._isolated_shared_resource_group = (
-                azure_runbook.shared_resource_group_name
-            )
-            self._isolated_run_id = isolation_id
-            azure_runbook.resource_group_tags = {
-                **(azure_runbook.resource_group_tags or {}),
-                "lisa-isolated-run": isolation_id,
-            }
-        try:
-            check_or_create_resource_group(
-                self.credential,
-                self.subscription_id,
-                self.cloud,
-                azure_runbook.shared_resource_group_name,
-                azure_runbook.shared_resource_group_location,
-                self._log,
-                azure_runbook.resource_group_managed_by,
-                azure_runbook.resource_group_tags,
-            )
-            if azure_runbook.isolated_shared_resources:
-                if not self._check_isolated_group_ownership(
-                    azure_runbook.shared_resource_group_name
-                ):
-                    raise LisaException("Created isolated bootstrap group is absent")
-        except Exception:
-            if (
-                azure_runbook.isolated_shared_resources
-                and self.runbook.keep_environment
-                in (
-                    constants.ENVIRONMENT_KEEP_FAILED,
-                    constants.ENVIRONMENT_KEEP_ALWAYS,
-                )
-            ):
-                self._isolated_preparation_failures.add(
-                    azure_runbook.shared_resource_group_name
-                )
-            raise
+
+    def _get_resource_management_client(self) -> Any:
+        return get_resource_management_client(
+            self.credential, self.subscription_id, self.cloud
+        )
+
+    def _create_resource_group(self, name: str, location: str, log: Logger) -> None:
+        check_or_create_resource_group(
+            self.credential,
+            self.subscription_id,
+            self.cloud,
+            name,
+            location,
+            log,
+            self.resource_group_managed_by,
+            self._azure_runbook.resource_group_tags,
+        )
+
+    def get_shared_storage_account_name(self, location: str, type_: str = "s") -> str:
+        return get_storage_account_name(self.subscription_id, location, type_)
+
+    def get_vhd_details(self, vhd_path: str) -> Any:
+        return None
+
+    def can_reuse_vhd(self, details: Dict[str, Any], location: str) -> bool:
+        return bool(
+            location == details["location"]
+            and details["subscription"] == self.subscription_id
+        )
+
+    def get_vhd_blob_name(self, vhd_path: str) -> str:
+        return constants.NORMALIZE_PATTERN.sub("-", vhd_path)
 
     def _get_ip_addresses(self) -> List[str]:
         if self._cached_ip_address:

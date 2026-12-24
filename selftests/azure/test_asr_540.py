@@ -40,11 +40,15 @@ from lisa.microsoft.testsuites.azure.asr_540 import (
     _Scenario,
     _Settings,
 )
-from lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common import (
-    retrieve_storage_account_name_and_key,
-    retrieve_storage_blob_url,
+from lisa.microsoft.testsuites.azure.asr_540_platform import (
+    AsrAzurePlatform as AzurePlatform,
 )
-from lisa.runner import RootRunner
+from lisa.microsoft.testsuites.azure.asr_540_platform import (
+    AsrAzurePlatformSchema as AzurePlatformSchema,
+)
+from lisa.microsoft.testsuites.azure.asr_540_platform import _IsolatedDeletePolicy
+from lisa.microsoft.testsuites.azure.asr_540_result import AsrTestResult
+from lisa.microsoft.testsuites.azure.asr_540_runner import AsrRootRunner as RootRunner
 from lisa.sut_orchestrator.azure.common import (
     _generate_sas_token_for_vhd,
     get_deployable_storage_path,
@@ -53,11 +57,7 @@ from lisa.sut_orchestrator.azure.common import (
     get_vhd_details,
 )
 from lisa.sut_orchestrator.azure.credential import AzureCredentialSchema
-from lisa.sut_orchestrator.azure.platform_ import (
-    AzurePlatform,
-    AzurePlatformSchema,
-    _IsolatedDeletePolicy,
-)
+from lisa.sut_orchestrator.azure.platform_ import AzurePlatform as CoreAzurePlatform
 from lisa.sut_orchestrator.azure.transformers import _load_platform
 from lisa.testselector import select_testcases
 from lisa.testsuite import _call_with_timeout, get_cases_metadata
@@ -120,6 +120,7 @@ class Asr540SettingsTestCase(TestCase):
         for first in (True, False):
             with self.subTest(first=first):
                 platform = object.__new__(AzurePlatform)
+                platform._approved_runner = True
                 platform._log = Mock()
                 platform._credentials = {}
                 platform.subscription_id = "sub"
@@ -133,7 +134,7 @@ class Asr540SettingsTestCase(TestCase):
                     platform._azure_runbook = AzurePlatformSchema(
                         subscription_id="sub",
                         credential=AzureCredentialSchema(
-                            type="azcli",
+                            type="azcli" if allow_all else "asr_azcli",
                             tenant_id="11111111-2222-3333-4444-555555555555",
                             allow_all_tenants=allow_all,
                         ),
@@ -168,8 +169,9 @@ class Asr540SettingsTestCase(TestCase):
                         ),
                     )
                     platform = object.__new__(AzurePlatform)
+                    platform._approved_runner = True
                     platform._azure_runbook = AzurePlatformSchema.from_dict(
-                        resolved["platform"][0]["azure"]
+                        resolved["platform"][0]["asr_azure"]
                     )
                     platform._log = Mock()
                     platform._credentials = {}
@@ -191,6 +193,7 @@ class Asr540SettingsTestCase(TestCase):
                 "os.environ", {"AZURE_TENANT_ID": tenant}
             ):
                 platform = object.__new__(AzurePlatform)
+                platform._approved_runner = True
                 platform._azure_runbook = AzurePlatformSchema(
                     subscription_id="sub",
                     credential=AzureCredentialSchema(type="azcli"),
@@ -224,8 +227,9 @@ class Asr540SettingsTestCase(TestCase):
             data, load_variables(data, [f"asr_tenant_id:{tenant}"])
         )
         platform = object.__new__(AzurePlatform)
+        platform._approved_runner = True
         platform._azure_runbook = AzurePlatformSchema.from_dict(
-            resolved["platform"][0]["azure"]
+            resolved["platform"][0]["asr_azure"]
         )
         platform._log = Mock()
         platform._credentials = {}
@@ -335,7 +339,7 @@ class Asr540SettingsTestCase(TestCase):
             EnvironmentStatus.Deployed, metadata.requirement.environment_status
         )
         self.assertFalse(metadata.requirement.remote_connection_required)
-        self.assertFalse(data["platform"][0]["azure"]["create_public_address"])
+        self.assertFalse(data["platform"][0]["asr_azure"]["create_public_address"])
         overrides = _variables()
         overrides["asr_operation_timeout"] = 60
         case_variables = get_case_variables(
@@ -2699,7 +2703,8 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         ) as ownership, patch.object(
             type(client.resource_groups), "check_existence", return_value=True
         ), patch(
-            "lisa.sut_orchestrator.azure.platform_.check_cancelled", side_effect=check
+            "lisa.microsoft.testsuites.azure.asr_540_platform.check_cancelled",
+            side_effect=check,
         ):
 
             def delete() -> None:
@@ -2727,7 +2732,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
 
     @patch("lisa.sut_orchestrator.azure.common.find_storage_account")
     @patch("lisa.sut_orchestrator.azure.common.get_vhd_details_by_resource_graph")
-    @patch("lisa.sut_orchestrator.azure.common.get_storage_client")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.get_storage_client")
     def test_isolated_staged_vhd_resolves_without_graph_or_cached_inventory(
         self, storage: Mock, graph: Mock, cached: Mock
     ) -> None:
@@ -2735,6 +2740,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform.cloud = Mock()
         self.platform.credential = Mock()
         self.platform._azure_runbook = AzurePlatformSchema(
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
             subscription_id="sub",
             isolated_shared_resources=True,
             shared_resource_group_name="bootstrap",
@@ -2765,6 +2775,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform.cloud = Mock()
         self.platform.credential = Mock()
         self.platform._azure_runbook = AzurePlatformSchema(
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
             subscription_id="sub",
             isolated_shared_resources=True,
             shared_resource_group_name="bootstrap",
@@ -2786,7 +2801,14 @@ class Asr540IsolatedPlatformTestCase(TestCase):
     def test_source_vhd_container_lookup_never_creates_artifact_resources(
         self, sas: Mock, blob_service: Mock
     ) -> None:
-        self.platform._azure_runbook = AzurePlatformSchema(subscription_id="sub")
+        self.platform._azure_runbook = AzurePlatformSchema(
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+        )
         self.platform.cloud = Mock()
         self.platform.credential = Mock()
         container = blob_service.return_value.get_container_client.return_value
@@ -2803,40 +2825,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         container.create_container.assert_not_called()
         sas.assert_not_called()
 
-    @patch(
-        "lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common."
-        "get_storage_credential"
-    )
-    @patch(
-        "lisa.microsoft.testsuites.vm_extensions.runtime_extensions.common."
-        "get_or_create_storage_container"
-    )
-    def test_runtime_extensions_use_effective_account_and_group(
-        self, container: Mock, credential: Mock
-    ) -> None:
-        node = Mock()
-        node.capability.get_extended_runbook.return_value.location = "centralus"
-        environment = Mock(platform=self.platform)
-        self.platform.subscription_id = "sub"
-        self.platform.cloud = Mock()
-        self.platform.credential = Mock()
-        for isolated in (False, True):
-            self.platform._azure_runbook = AzurePlatformSchema(
-                subscription_id="sub",
-                isolated_shared_resources=isolated,
-                shared_resource_group_name="bootstrap" if isolated else "custom-shared",
-            )
-            account = self.platform.get_shared_storage_account_name("centralus")
-            retrieve_storage_blob_url(node, environment, container_name="scripts")
-            self.assertEqual(account, container.call_args.kwargs["account_name"])
-            retrieve_storage_account_name_and_key(node, environment)
-            self.assertEqual(account, credential.call_args.kwargs["account_name"])
-            self.assertEqual(
-                self.platform.get_shared_resource_group_name(),
-                credential.call_args.kwargs["resource_group_name"],
-            )
-
-    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.wait_operation")
     def test_isolated_deletions_have_bounded_named_waits(self, wait: Mock) -> None:
         def timeout(operation: Any, time_out: int, failure_identity: str) -> None:
             self.assertEqual(1800, time_out)
@@ -2853,7 +2842,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             self.platform._cleanup()
         self.assertEqual(2, wait.call_count)
 
-    @patch("lisa.sut_orchestrator.azure.platform_.check_cancelled")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.check_cancelled")
     def test_cancellation_after_bootstrap_ownership_check_retains_group(
         self, cancelled: Mock
     ) -> None:
@@ -2864,7 +2853,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.assertFalse(self.platform._isolated_delete_failures)
         self.assertEqual("always", self.platform.runbook.keep_environment)
 
-    @patch("lisa.sut_orchestrator.azure.platform_.check_cancelled")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.check_cancelled")
     def test_cancellation_during_group_checks_retains_without_delete_failure(
         self, cancelled: Mock
     ) -> None:
@@ -2875,13 +2864,22 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.assertFalse(self.platform._isolated_delete_failures)
         self.assertEqual("always", self.platform.runbook.keep_environment)
 
-    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540_platform."
+        "get_resource_management_client"
+    )
     @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
     def test_bootstrap_ownership_rechecked_after_creation(
         self, create: Mock, client: Mock
     ) -> None:
         self.platform.runbook.get_extended_runbook.return_value = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.platform._initialize_credential = Mock()
         self.platform.credential = Mock()
@@ -2898,7 +2896,13 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, context: Mock, create: Mock
     ) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.platform.credential = Mock()
         self.platform.subscription_id = "sub"
@@ -2924,15 +2928,22 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, details: Mock, sas: Mock, create: Mock, copy_vhd: Mock
     ) -> None:
         for isolated, already_staged in ((True, False), (True, True), (False, False)):
-            platform = Mock(subscription_id="sub")
+            platform_type = AzurePlatform if isolated else CoreAzurePlatform
+            platform = object.__new__(platform_type)
+            platform.subscription_id = "sub"
+            platform.cloud = Mock()
+            platform.credential = Mock()
             platform._azure_runbook = AzurePlatformSchema(
+                credential=AzureCredentialSchema(
+                    type="asr_azcli",
+                    tenant_id="11111111-2222-3333-4444-555555555555",
+                    allow_all_tenants=False,
+                ),
                 subscription_id="sub",
                 isolated_shared_resources=isolated,
                 shared_resource_group_name="bootstrap",
             )
-            account = get_storage_account_name(
-                "sub", "centralus", type_="t", namespace="bootstrap" if isolated else ""
-            )
+            account = platform.get_shared_storage_account_name("centralus", "t")
             details.return_value = {
                 "subscription": "sub",
                 "location": "centralus",
@@ -2958,6 +2969,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
 
     def setUp(self) -> None:
         self.platform = object.__new__(AzurePlatform)
+        self.platform._approved_runner = True
         self.platform._log = Mock()
         self.platform.runbook = Mock(keep_environment="failed")
         self.platform._rm_client = Mock()
@@ -2975,7 +2987,13 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, context: Mock
     ) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.platform.runbook = Mock(keep_environment="failed")
         self.platform._create_deployment_parameters = Mock(
@@ -3000,7 +3018,13 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, context: Mock, create: Mock
     ) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.platform.credential = Mock()
         self.platform.subscription_id = "sub"
@@ -3018,16 +3042,28 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.platform._cleanup()
         self.groups.begin_delete.assert_not_called()
 
-    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540_platform."
+        "get_resource_management_client"
+    )
     @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
     def test_ambiguous_bootstrap_creation_has_cleanup_client_and_is_retained(
         self, create: Mock, client: Mock
     ) -> None:
         self.platform.runbook.get_extended_runbook.return_value = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.platform._initialize_credential = Mock()
         self.platform.credential = Mock()
+        client.return_value.resource_groups.get.side_effect = ResourceNotFoundError(
+            "new group"
+        )
 
         def accepted_then_lost(*args: Any) -> None:
             self.assertIs(client.return_value, self.platform._rm_client)
@@ -3047,7 +3083,14 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         names = []
         self.groups.get.side_effect = ResourceNotFoundError("new group")
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True, dry_run=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
+            dry_run=True,
         )
         for isolation_id in ("a" * 32, "b" * 32):
             self.platform._isolated_run_id = isolation_id
@@ -3063,7 +3106,14 @@ class Asr540IsolatedPlatformTestCase(TestCase):
     def test_isolated_retry_tracks_distinct_groups_within_one_platform(self) -> None:
         self.groups.get.side_effect = ResourceNotFoundError("new group")
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True, dry_run=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
+            dry_run=True,
         )
         names = []
         for _ in range(2):
@@ -3077,7 +3127,13 @@ class Asr540IsolatedPlatformTestCase(TestCase):
 
     def test_source_ownership_checked_before_deployment_and_deletion(self) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         self.groups.get.return_value.tags = {"lisa-isolated-run": "other"}
         self.platform._create_deployment_parameters = Mock()
@@ -3093,12 +3149,19 @@ class Asr540IsolatedPlatformTestCase(TestCase):
                 self.platform._delete_environment(Mock(), Mock())
         self.groups.begin_delete.assert_not_called()
 
-    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.wait_operation")
     def test_isolation_waits_for_source_deletion_without_wait_delete(
         self, wait: Mock
     ) -> None:
         self.platform._azure_runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True, wait_delete=False
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
+            wait_delete=False,
         )
         self.groups.check_existence.side_effect = [True, False]
         with patch(
@@ -3143,7 +3206,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         environment = Mock(status=EnvironmentStatus.Deployed)
         environment.platform._azure_runbook.isolated_shared_resources = True
         with self.assertRaises(TimeoutError):
-            _call_with_timeout(Mock(), 1, {"environment": environment})
+            _call_with_timeout(
+                Mock(),
+                1,
+                {"environment": environment, "result": object.__new__(AsrTestResult)},
+            )
         self.assertEqual(EnvironmentStatus.Bad, environment.status)
 
     @patch("lisa.sut_orchestrator.azure.transformers.load_platform_from_builder")
@@ -3152,19 +3219,23 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, create: Mock, load: Mock
     ) -> None:
         load.return_value = self.platform
+        self.platform._is_initialized = False
         for transformer in ("azure_deploy", "azure_delete"):
             azure = AzurePlatformSchema(
-                subscription_id="sub", isolated_shared_resources=True
+                credential=AzureCredentialSchema(
+                    type="asr_azcli",
+                    tenant_id="11111111-2222-3333-4444-555555555555",
+                    allow_all_tenants=False,
+                ),
+                subscription_id="sub",
+                isolated_shared_resources=True,
             )
+            self.platform._approved_runner = False
             self.platform.runbook.get_extended_runbook.return_value = azure
-            self.platform.initialize = Mock()
-            with self.assertRaisesRegex(LisaException, "do not support isolated"):
+            with self.assertRaisesRegex(LisaException, "ASR lifecycle runner"):
                 _load_platform(Mock(), transformer)
-            self.platform.initialize.assert_not_called()
+            self.platform._is_initialized = False
         create.assert_not_called()
-        azure.isolated_shared_resources = False
-        self.assertIs(self.platform, _load_platform(Mock(), "azure_deploy"))
-        self.platform.initialize.assert_called_once()
 
     @patch("lisa.testsuite.func_timeout")
     @patch("lisa.testsuite.monotonic", return_value=123)
@@ -3179,6 +3250,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
     def test_deployment_rejects_mutated_isolation_settings(self) -> None:
         for deploy, group in ((False, ""), (True, "named")):
             self.platform._azure_runbook = AzurePlatformSchema(
+                credential=AzureCredentialSchema(
+                    type="asr_azcli",
+                    tenant_id="11111111-2222-3333-4444-555555555555",
+                    allow_all_tenants=False,
+                ),
                 subscription_id="sub",
                 isolated_shared_resources=True,
                 deploy=deploy,
@@ -3196,6 +3272,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             self.platform.runbook = Mock()
             self.platform.runbook.get_extended_runbook.return_value = (
                 AzurePlatformSchema(
+                    credential=AzureCredentialSchema(
+                        type="asr_azcli",
+                        tenant_id="11111111-2222-3333-4444-555555555555",
+                        allow_all_tenants=False,
+                    ),
                     subscription_id="sub",
                     isolated_shared_resources=True,
                     deploy=deploy,
@@ -3206,7 +3287,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
                 self.platform._initialize()
         create.assert_not_called()
 
-    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.wait_operation")
     def test_bootstrap_teardown_waits_for_all_environment_groups(
         self, wait: Mock
     ) -> None:
@@ -3228,11 +3309,11 @@ class Asr540IsolatedPlatformTestCase(TestCase):
 
     def test_bootstrap_retained_without_matching_ownership(self) -> None:
         self.groups.get.return_value.tags = {"lisa-isolated-run": "other"}
-        with self.assertRaisesRegex(LisaException, "unowned bootstrap"):
+        with self.assertRaisesRegex(LisaException, "unowned isolated"):
             self.platform._cleanup()
         self.groups.begin_delete.assert_not_called()
 
-    @patch("lisa.sut_orchestrator.azure.platform_.wait_operation")
+    @patch("lisa.microsoft.testsuites.azure.asr_540_platform.wait_operation")
     def test_bootstrap_cleanup_without_scenario_or_deployment(self, wait: Mock) -> None:
         self.platform._isolated_environment_groups.clear()
         self.platform._cleanup()
@@ -3255,23 +3336,37 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             "lisascentralus12345678",
             get_storage_account_name("sub12345678", "centralus"),
         )
-        first = get_storage_account_name("sub", "centralus", namespace="run-one")
-        self.assertEqual(
-            first, get_storage_account_name("sub", "centralus", namespace="run-one")
+        self.platform._azure_runbook = AzurePlatformSchema(
+            shared_resource_group_name="run-one"
         )
+        first = self.platform.get_shared_storage_account_name("centralus")
+        self.assertEqual(
+            first, self.platform.get_shared_storage_account_name("centralus")
+        )
+        self.platform._azure_runbook.shared_resource_group_name = "run-two"
         self.assertNotEqual(
-            first, get_storage_account_name("sub", "centralus", namespace="run-two")
+            first, self.platform.get_shared_storage_account_name("centralus")
         )
         self.assertLessEqual(len(first), 24)
 
-    @patch("lisa.sut_orchestrator.azure.platform_.get_resource_management_client")
+    @patch(
+        "lisa.microsoft.testsuites.azure.asr_540_platform."
+        "get_resource_management_client"
+    )
     @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
     def test_isolated_platform_creates_unique_bootstrap_group(
         self, create: Mock, client: Mock
     ) -> None:
         platform = object.__new__(AzurePlatform)
+        platform._approved_runner = True
         runbook = AzurePlatformSchema(
-            subscription_id="sub", isolated_shared_resources=True
+            credential=AzureCredentialSchema(
+                type="asr_azcli",
+                tenant_id="11111111-2222-3333-4444-555555555555",
+                allow_all_tenants=False,
+            ),
+            subscription_id="sub",
+            isolated_shared_resources=True,
         )
         platform.runbook = Mock()
         platform.runbook.get_extended_runbook.return_value = runbook

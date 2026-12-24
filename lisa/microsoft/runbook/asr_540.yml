@@ -61,16 +61,15 @@ concurrency: 1
 notifier:
   - type: html
 platform:
-  - type: azure
+  - type: asr_azure
     admin_private_key_file: $(admin_private_key_file)
     keep_environment: $(keep_environment)
-    azure:
+    asr_azure:
       subscription_id: $(subscription_id)
       credential:
-        type: azcli
+        type: asr_azcli
         tenant_id: $(asr_tenant_id)
         allow_all_tenants: false
-        require_tenant_id: true
       deploy: true
       wait_delete: true
       create_public_address: false
@@ -86,7 +85,8 @@ platform:
         location: $(location)
         vm_size: Standard_D2s_v5
 testcase:
-  - criteria:
+  - type: asr_540
+    criteria:
       name: verify_asr_540
       maturity: preview
     select_action: include

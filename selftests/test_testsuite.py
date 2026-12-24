@@ -1,17 +1,13 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, cast
 from unittest import TestCase
-from unittest.mock import Mock, patch
 
 from assertpy import assert_that
-from func_timeout import FunctionTimedOut
 
 from lisa import LisaException, PassedException, SkippedException, constants, schema
 from lisa.environment import EnvironmentStatus, load_environments
-from lisa.messages import TestResultMessage
-from lisa.notifiers.text_result import TextResult, TextResultSchema
 from lisa.operating_system import Posix, Windows
 from lisa.parameter_parser.runbook import RunbookBuilder
 from lisa.runner import parse_testcase_filters
@@ -262,117 +258,6 @@ class TestSuiteTestCase(TestCase):
         for result in self.case_results:
             self.assertEqual(TestStatus.PASSED, result.status)
             self.assertEqual("", result.message)
-
-    def test_only_isolated_after_case_timeouts_fail_a_passing_case(self) -> None:
-        suite = self.generate_suite_instance()
-        for isolated, error in (
-            (True, FunctionTimedOut()),
-            (False, FunctionTimedOut()),
-            (True, LisaException("ordinary hook failure")),
-            (True, TimeoutError("hook-reported timeout")),
-        ):
-            with self.subTest(isolated=isolated, error=error):
-                environment = Mock(status=EnvironmentStatus.Deployed)
-                environment.platform._azure_runbook.isolated_shared_resources = isolated
-                result = TestResult("test", self.case_results[0].runtime_data)
-                result.runtime_data.ignore_failure = True
-                result.set_status(TestStatus.PASSED, "")
-                with patch("lisa.testsuite.func_timeout", side_effect=error):
-                    suite._TestSuite__after_case(  # type: ignore[attr-defined]
-                        case_result=result,
-                        timeout=1,
-                        test_kwargs={"environment": environment, "result": result},
-                        log=Mock(),
-                    )
-                timed_out = isolated and isinstance(error, FunctionTimedOut)
-                self.assertEqual(
-                    TestStatus.FAILED if timed_out else TestStatus.PASSED,
-                    result.status,
-                )
-                self.assertEqual(
-                    EnvironmentStatus.Bad if timed_out else EnvironmentStatus.Deployed,
-                    environment.status,
-                )
-
-    def test_isolated_terminal_result_is_published_once_after_the_hook(self) -> None:
-        for isolated, hook_error in (
-            (True, None),
-            (True, FunctionTimedOut()),
-            (True, LisaException("ordinary hook failure")),
-            (False, FunctionTimedOut()),
-        ):
-            with self.subTest(isolated=isolated, hook_error=hook_error):
-                self._assert_terminal_notification(isolated, hook_error)
-
-    def _assert_terminal_notification(
-        self,
-        isolated: bool,
-        hook_error: Optional[BaseException],
-        *,
-        fail_body: bool = False,
-    ) -> TestResult:
-        cleanup_cases_metadata()
-        suite = self.generate_suite_instance()
-        suite.set_fail_phase(fail_case_count=1 if fail_body else 0)
-        self.default_env.platform = Mock()
-        self.default_env.platform._azure_runbook.isolated_shared_resources = isolated
-        self.default_env.status = EnvironmentStatus.Deployed
-        result = self.case_results[0]
-        result.runtime_data.ignore_failure = not fail_body
-        output = TextResult(TextResultSchema(type="text_result"))
-        output._received_messages = []
-        hook_called = []
-
-        def receive(message: Any) -> None:
-            if isinstance(message, TestResultMessage):
-                output._received_message(message)
-
-        def invoke(
-            timeout: int, func: Callable[..., Any], kwargs: Dict[str, Any]
-        ) -> None:
-            if func.__name__ == "after_case":
-                hook_called.append(True)
-                self.assertEqual(0 if isolated else 1, len(output._received_messages))
-                if hook_error is not None:
-                    raise hook_error
-            func(**kwargs)
-
-        with patch("lisa.testsuite.func_timeout", side_effect=invoke), patch(
-            "lisa.testsuite.notifier.notify", side_effect=receive
-        ):
-            suite.start(
-                environment=self.default_env,
-                case_results=[result],
-                case_variables={},
-            )
-        self.assertEqual([True], hook_called)
-        expected = (
-            TestStatus.FAILED
-            if isolated and isinstance(hook_error, FunctionTimedOut)
-            else TestStatus.PASSED
-        )
-        self.assertEqual(expected, result.status)
-        self.assertEqual(
-            [expected], [item.status for item in output._received_messages]
-        )
-        self.assertEqual(result.stacktrace, output._received_messages[0].stacktrace)
-        if expected == TestStatus.FAILED:
-            self.assertEqual(EnvironmentStatus.Bad, self.default_env.status)
-        return result
-
-    def test_isolated_hook_timeout_preserves_original_failure_traceback(self) -> None:
-        result = self._assert_terminal_notification(
-            True, FunctionTimedOut(), fail_body=True
-        )
-        stacktrace = result.stacktrace or ""
-        self.assertIn("in mock_ut1", stacktrace)
-        self.assertIn("LisaException: mock_ut1 failed", stacktrace)
-        self.assertIn("_IsolatedTimeoutError: time out", stacktrace)
-        self.assertLess(
-            stacktrace.index("in mock_ut1"), stacktrace.index("__after_case")
-        )
-        self.assertIn("failed. LisaException: mock_ut1 failed", result.message)
-        self.assertIn("after_case failed.", result.message)
 
     def test_skip_case_failed(self) -> None:
         test_suite = self.generate_suite_instance()
