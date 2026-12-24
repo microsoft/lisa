@@ -172,7 +172,7 @@ class AsrExtensionWiringTestCase(TestCase):
             from lisa.util.subclasses import Factory
 
             builder = RunbookBuilder.from_path(
-                Path(r"lisa\microsoft\runbook\asr_540.yml"),
+                Path("lisa", "microsoft", "runbook", "asr_540.yml"),
                 ["asr_540_enabled:true"],
             )
             runbook = builder.resolve()
