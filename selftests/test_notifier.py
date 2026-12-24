@@ -2,15 +2,18 @@
 # Licensed under the MIT license.
 
 import xml.etree.ElementTree as ET  # noqa: N817
+from argparse import Namespace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import List, Type
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from assertpy import assert_that
 
-from lisa import notifier, schema
+from lisa import commands, notifier, schema
 from lisa.messages import (
     MessageBase,
     SubTestMessage,
@@ -20,6 +23,86 @@ from lisa.messages import (
 )
 from lisa.notifier import Notifier
 from lisa.notifiers.junit import JUnit, JUnitSchema
+from lisa.util import LisaException
+from lisa.util.parallel import Task, TaskManager
+
+
+class NotifierFailureTestCase(TestCase):
+    def setUp(self) -> None:
+        scope = patch.object(notifier, "_aggregate_errors", True)
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def test_flush_drains_all_errors_and_finishes_remaining_messages(self) -> None:
+        manager = TaskManager[None](max_workers=1)
+        finished: List[str] = []
+
+        def fail(message: str) -> None:
+            raise LisaException(message)
+
+        with manager, patch.object(notifier, "_message_manager", manager):
+            for index, message in enumerate(("first failure", "second failure")):
+                manager.submit_task(Task(index, partial(fail, message), None))
+            manager.submit_task(Task(2, lambda: finished.append("last message"), None))
+            with self.assertRaises(LisaException) as raised:
+                notifier.flush_notifications()
+            self.assertIn("first failure", str(raised.exception))
+            self.assertIn("second failure", str(raised.exception))
+            self.assertEqual(["last message"], finished)
+            notifier.flush_notifications()
+
+    def test_flush_reports_all_failed_subscribers_before_finalization(self) -> None:
+        manager = TaskManager[None](max_workers=1)
+        first = Mock()
+        first._received_message.side_effect = LisaException("first subscriber")
+        second = Mock()
+        second._received_message.side_effect = LisaException("second subscriber")
+        last = Mock()
+        with manager, patch.object(notifier, "_message_manager", manager), patch.object(
+            notifier, "_messages", {TestRunMessage: [first, second, last]}
+        ):
+            notifier.notify(TestRunMessage())
+            with self.assertRaises(LisaException) as raised:
+                notifier.flush_notifications()
+            self.assertIn("first subscriber", str(raised.exception))
+            self.assertIn("second subscriber", str(raised.exception))
+            last._received_message.assert_called_once()
+            notifier.flush_notifications()
+
+    def test_notifiers_finalize_even_when_flush_fails(self) -> None:
+        output = Mock()
+        with patch.object(notifier, "_notifiers", [output]), patch.object(
+            notifier, "flush_notifications", side_effect=LisaException("flush failed")
+        ):
+            with self.assertRaisesRegex(LisaException, "flush failed"):
+                notifier.finalize()
+        output.finalize.assert_called_once_with()
+
+    def test_cli_finalization_preserves_run_errors_and_always_runs_hooks(self) -> None:
+        for original in (None, LisaException("run failed"), KeyboardInterrupt()):
+            with self.subTest(original=original):
+                failure = LisaException("notification failed")
+                with patch.object(
+                    commands.RunbookBuilder, "from_path"
+                ) as builder, patch.object(commands, "RootRunner"), patch.object(
+                    commands.asyncio, "run", side_effect=original
+                ), patch.object(
+                    commands.notifier, "notify"
+                ), patch.object(
+                    commands.notifier, "finalize", side_effect=failure
+                ), patch.object(
+                    commands, "run_finalize"
+                ) as finalize, patch.object(
+                    commands, "enable_console_timestamp"
+                ), patch.object(
+                    commands, "_get_init_logger"
+                ):
+                    builder.return_value.partial_resolve.return_value = None
+                    expected = original if original is not None else failure
+                    with self.assertRaises(type(expected)) as raised:
+                        commands.run(Namespace(runbook="runbook.yml", variables=[]))
+                    self.assertIs(expected, raised.exception)
+                    finalize.assert_called_once_with()
 
 
 class MockNotifierA(Notifier):

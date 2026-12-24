@@ -3,8 +3,9 @@
 
 import asyncio
 import functools
+import sys
 from argparse import Namespace
-from typing import Iterable, Optional, cast
+from typing import Iterable, Optional, Type, cast
 
 from lisa import messages, notifier, schema
 from lisa.parameter_parser.runbook import RunbookBuilder
@@ -23,11 +24,15 @@ _get_init_logger = functools.partial(get_logger, "init")
 def run(args: Namespace) -> int:
     enable_console_timestamp()
     builder = RunbookBuilder.from_path(args.runbook, args.variables)
+    runner_type = plugin_manager.hook.get_root_runner(builder=builder) or RootRunner
 
     notifier_data = builder.partial_resolve(constants.NOTIFIER)
     if notifier_data:
         notifier_runbook = schema.load_by_type_many(schema.Notifier, notifier_data)
-        notifier.initialize(runbooks=notifier_runbook)
+        notifier.initialize(
+            runbooks=notifier_runbook,
+            aggregate_errors=getattr(runner_type, "aggregate_notifier_errors", False),
+        )
     run_message = messages.TestRunMessage(
         runbook_name=builder.partial_resolve(constants.NAME),
         test_project=builder.partial_resolve(constants.TEST_PROJECT),
@@ -41,19 +46,28 @@ def run(args: Namespace) -> int:
     run_timer = create_timer()
     run_error_message = ""
     try:
-        runner = RootRunner(runbook_builder=builder)
+        runner = runner_type(runbook_builder=builder)
         asyncio.run(runner.start())
         run_status = messages.TestRunStatus.SUCCESS
     except Exception as e:
         run_error_message = str(e)
-        raise e
+        raise
     finally:
-        run_message.status = run_status
-        run_message.elapsed = run_timer.elapsed()
-        run_message.message = run_error_message
-        notifier.notify(run_message)
-        notifier.finalize()
-        run_finalize()
+        run_failed = sys.exc_info()[0] is not None
+        try:
+            run_message.status = run_status
+            run_message.elapsed = run_timer.elapsed()
+            run_message.message = run_error_message
+            notifier.notify(run_message)
+            notifier.finalize()
+        except Exception:
+            if not run_failed:
+                raise
+            _get_init_logger("notifier").exception(
+                "Notifier finalization failed; preserving the original run error"
+            )
+        finally:
+            run_finalize()
 
     return runner.exit_code
 
@@ -115,6 +129,11 @@ def list_start(args: Namespace) -> int:
 
 
 class CommandHookSpec:
+    @hookspec(firstresult=True)  # type: ignore[misc]
+    def get_root_runner(self, builder: RunbookBuilder) -> Optional[Type[RootRunner]]:
+        """Optionally provide a root runner for an extension's runbook."""
+        ...
+
     @hookspec
     def on_run_finalize(self) -> None:
         """

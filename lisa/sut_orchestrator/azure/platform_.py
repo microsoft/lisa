@@ -748,17 +748,7 @@ class AzurePlatform(Platform):
         assert self._azure_runbook
 
         environment_context = get_environment_context(environment=environment)
-        if self._azure_runbook.resource_group_name:
-            resource_group_name = self._azure_runbook.resource_group_name
-        else:
-            normalized_name = constants.NORMALIZE_PATTERN.sub("-", constants.RUN_NAME)
-            # Take last chars to make sure the length is to exceed max 90 chars
-            # allowed in resource group name.
-            resource_group_name = truncate_keep_prefix(
-                f"{normalized_name}-e{environment.id}", 80
-            )
-            environment_context.resource_group_is_specified = True
-
+        resource_group_name = self._get_environment_resource_group_name(environment)
         environment_context.resource_group_name = resource_group_name
 
         if self._azure_runbook.dry_run:
@@ -783,16 +773,7 @@ class AzurePlatform(Platform):
                     log.info(
                         f"creating or updating resource group: [{resource_group_name}]"
                     )
-                    check_or_create_resource_group(
-                        self.credential,
-                        subscription_id=self.subscription_id,
-                        cloud=self.cloud,
-                        resource_group_name=resource_group_name,
-                        location=location,
-                        log=log,
-                        managed_by=self.resource_group_managed_by,
-                        resource_group_tags=self._azure_runbook.resource_group_tags,
-                    )
+                    self._create_resource_group(resource_group_name, location, log)
                 else:
                     log.info(f"reusing resource group: [{resource_group_name}]")
 
@@ -805,6 +786,21 @@ class AzurePlatform(Platform):
                 self.initialize_environment(environment, log)
             except Exception as e:
                 raise e
+
+    def _get_environment_resource_group_name(self, environment: Environment) -> str:
+        environment_context = get_environment_context(environment=environment)
+        if self._azure_runbook.resource_group_name:
+            resource_group_name = self._azure_runbook.resource_group_name
+        else:
+            normalized_name = constants.NORMALIZE_PATTERN.sub("-", constants.RUN_NAME)
+            # Take last chars to make sure the length is to exceed max 90 chars
+            # allowed in resource group name.
+            resource_group_name = truncate_keep_prefix(
+                f"{normalized_name}-e{environment.id}", 80
+            )
+            environment_context.resource_group_is_specified = True
+
+        return resource_group_name
 
     def _delete_environment(self, environment: Environment, log: Logger) -> None:
         environment_context = get_environment_context(environment=environment)
@@ -1371,20 +1367,44 @@ class AzurePlatform(Platform):
 
         self._initialize_credential()
 
+        self._rm_client = self._get_resource_management_client()
+        self._create_resource_group(
+            azure_runbook.shared_resource_group_name,
+            azure_runbook.shared_resource_group_location,
+            self._log,
+        )
+
+    def _get_resource_management_client(self) -> Any:
+        return get_resource_management_client(
+            self.credential, self.subscription_id, self.cloud
+        )
+
+    def _create_resource_group(self, name: str, location: str, log: Logger) -> None:
         check_or_create_resource_group(
             self.credential,
             self.subscription_id,
             self.cloud,
-            azure_runbook.shared_resource_group_name,
-            azure_runbook.shared_resource_group_location,
-            self._log,
-            azure_runbook.resource_group_managed_by,
-            azure_runbook.resource_group_tags,
+            name,
+            location,
+            log,
+            self.resource_group_managed_by,
+            self._azure_runbook.resource_group_tags,
         )
 
-        self._rm_client = get_resource_management_client(
-            self.credential, self.subscription_id, self.cloud
+    def get_shared_storage_account_name(self, location: str, type_: str = "s") -> str:
+        return get_storage_account_name(self.subscription_id, location, type_)
+
+    def get_vhd_details(self, vhd_path: str) -> Any:
+        return None
+
+    def can_reuse_vhd(self, details: Dict[str, Any], location: str) -> bool:
+        return bool(
+            location == details["location"]
+            and details["subscription"] == self.subscription_id
         )
+
+    def get_vhd_blob_name(self, vhd_path: str) -> str:
+        return constants.NORMALIZE_PATTERN.sub("-", vhd_path)
 
     def _get_ip_addresses(self) -> List[str]:
         if self._cached_ip_address:
@@ -1741,8 +1761,8 @@ class AzurePlatform(Platform):
             arm_parameters.admin_password = self.runbook.admin_password
 
         arm_parameters.nodes = nodes_parameters
-        arm_parameters.vhd_storage_name = get_storage_account_name(
-            self.subscription_id, arm_parameters.location, "t"
+        arm_parameters.vhd_storage_name = self.get_shared_storage_account_name(
+            arm_parameters.location, "t"
         )
 
         # In Azure, each VM should have only one nic in one subnet. So calculate
@@ -2155,7 +2175,7 @@ class AzurePlatform(Platform):
         _attempt: int = 1,
     ) -> None:
         resource_group_name = deployment_parameters[AZURE_RG_NAME_KEY]
-        storage_account_name = get_storage_account_name(self.subscription_id, location)
+        storage_account_name = self.get_shared_storage_account_name(location)
         check_or_create_storage_account(
             self.credential,
             self.subscription_id,

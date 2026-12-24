@@ -25,7 +25,7 @@ from lisa.environment import (
     load_environments,
 )
 from lisa.messages import TestStatus
-from lisa.platform_ import PlatformMessage, load_platform
+from lisa.platform_ import Platform, PlatformMessage, load_platform
 from lisa.runner import BaseRunner
 from lisa.testselector import select_testcases
 from lisa.testsuite import TestCaseRequirement, TestResult, TestSuite
@@ -119,6 +119,8 @@ def _resolve_target_capabilities(variables: Any) -> Optional[List[str]]:
 
 
 class LisaRunner(BaseRunner):
+    test_result_type = TestResult
+
     @classmethod
     def type_name(cls) -> str:
         return constants.TESTCASE_TYPE_LISA
@@ -150,11 +152,11 @@ class LisaRunner(BaseRunner):
 
         # create test results
         self.test_results = [
-            TestResult(f"{self.id}_{index}", runtime_data=case)
+            self.test_result_type(f"{self.id}_{index}", runtime_data=case)
             for index, case in enumerate(selected_test_cases)
         ]
         # load predefined environments
-        self.platform = load_platform(self._runbook.platform)
+        self.platform = self._load_platform()
         self.platform.initialize()
         platform_message = PlatformMessage(name=self.platform.type_name())
         notifier.notify(platform_message)
@@ -181,6 +183,9 @@ class LisaRunner(BaseRunner):
             f"Candidate environment count: {len(self.environments)}. "
             f"Guest enabled: {self._guest_enabled}."
         )
+
+    def _load_platform(self) -> Platform:
+        return load_platform(self._runbook.platform)
 
     @property
     def is_done(self) -> bool:

@@ -61,9 +61,14 @@ _messages: Dict[type, List[Notifier]] = {}
 _system_notifiers = [constants.NOTIFIER_CONSOLE, constants.NOTIFIER_FILE]
 # process test results message in an order, so the max_workers is 1
 _message_manager: TaskManager[None] = TaskManager(max_workers=1)
+_aggregate_errors = False
 
 
-def initialize(runbooks: List[schema.Notifier]) -> None:
+def initialize(
+    runbooks: List[schema.Notifier], *, aggregate_errors: bool = False
+) -> None:
+    global _aggregate_errors
+    _aggregate_errors = aggregate_errors
     factory = subclasses.Factory[Notifier](Notifier)
     log = _get_init_logger()
 
@@ -143,7 +148,8 @@ def _notify(message: MessageBase) -> None:
                         message=copy.deepcopy(message),
                     )
                     for x in notifiers
-                ]
+                ],
+                aggregate_errors=_aggregate_errors,
             )
         if message_type == MessageBase:
             # skip base class type: object
@@ -152,14 +158,15 @@ def _notify(message: MessageBase) -> None:
 
 def flush_notifications() -> None:
     assert _message_manager, "The message manager is not initialized"
-    _message_manager.wait_for_all_workers()
+    _message_manager.wait_for_all_workers(aggregate_errors=_aggregate_errors)
 
 
 def finalize() -> None:
-    flush_notifications()
-
-    for notifier in _notifiers:
-        try:
-            notifier.finalize()
-        except Exception as e:
-            notifier._log.exception(e)
+    try:
+        flush_notifications()
+    finally:
+        for notifier in _notifiers:
+            try:
+                notifier.finalize()
+            except Exception as e:
+                notifier._log.exception(e)

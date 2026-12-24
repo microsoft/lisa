@@ -6,11 +6,12 @@ from __future__ import annotations
 import copy
 import logging
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from time import sleep
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from time import monotonic, sleep
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Type, Union
 
 from func_timeout import FunctionTimedOut, func_timeout
 from retry import retry
@@ -51,6 +52,9 @@ def _call_with_timeout(
     timeout: int,
     test_kwargs: Dict[str, Any],
 ) -> None:
+    result = test_kwargs.get("result")
+    if result is not None:
+        result.deadline = monotonic() + timeout if timeout > 0 else None
     try:
         # if timeout is greater than 0, then wrap the timeout method. but if
         # it's zero or negative, not wrap the timeout. The reason is the timeout
@@ -67,6 +71,8 @@ def _call_with_timeout(
     except FunctionTimedOut:
         # FunctionTimedOut is a special exception. If it's not captured
         # explicitly, it will make the whole program exit.
+        if result is not None:
+            result.handle_timeout(timeout, test_kwargs.get("environment"))
         raise TimeoutError(f"time out in {timeout} seconds.")
 
 
@@ -84,6 +90,7 @@ class TestResult:
     log_file: str = ""
     stacktrace: Optional[str] = None
     retried_times: int = 0
+    deadline: Optional[float] = None
 
     def __post_init__(self, *args: Any, **kwargs: Any) -> None:
         self.log = get_logger(f"case[{self.name}]", self.id_)
@@ -185,6 +192,15 @@ class TestResult:
             send_result = True
         if send_result:
             self._send_result_message(self.stacktrace)
+
+    def case_scope(self) -> ContextManager[None]:
+        return nullcontext()
+
+    def handle_timeout(self, timeout: int, environment: Optional[Environment]) -> None:
+        pass
+
+    def handle_after_case_error(self, error: Exception) -> None:
+        pass
 
     def check_environment(
         self,
@@ -825,31 +841,32 @@ class TestSuite:
                 else case_result.runtime_data.metadata.timeout
             )
 
-            if is_continue:
-                is_continue = self.__before_case(
+            with case_result.case_scope():
+                if is_continue:
+                    is_continue = self.__before_case(
+                        case_result=case_result,
+                        timeout=case_timeout,
+                        test_kwargs=case_kwargs,
+                        log=case_log,
+                    )
+                else:
+                    case_result.stacktrace = suite_error_stacktrace
+                    case_result.set_status(TestStatus.SKIPPED, suite_error_message)
+
+                if is_continue:
+                    self.__run_case(
+                        case_result=case_result,
+                        timeout=case_timeout,
+                        test_kwargs=case_kwargs,
+                        log=case_log,
+                    )
+
+                self.__after_case(
                     case_result=case_result,
                     timeout=case_timeout,
                     test_kwargs=case_kwargs,
                     log=case_log,
                 )
-            else:
-                case_result.stacktrace = suite_error_stacktrace
-                case_result.set_status(TestStatus.SKIPPED, suite_error_message)
-
-            if is_continue:
-                self.__run_case(
-                    case_result=case_result,
-                    timeout=case_timeout,
-                    test_kwargs=case_kwargs,
-                    log=case_log,
-                )
-
-            self.__after_case(
-                case_result=case_result,
-                timeout=case_timeout,
-                test_kwargs=case_kwargs,
-                log=case_log,
-            )
 
             if case_result.status == TestStatus.FAILED:
                 try:
@@ -929,7 +946,7 @@ class TestSuite:
                 test_kwargs=test_kwargs,
             )
         except Exception as e:
-            # after case doesn't impact test case result.
+            case_result.handle_after_case_error(e)
             log.error("after_case failed", exc_info=e)
         log.debug(f"after_case end in {timer}")
 

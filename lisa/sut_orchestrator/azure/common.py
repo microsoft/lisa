@@ -1777,13 +1777,14 @@ def get_storage_client(
 
 
 def get_resource_management_client(
-    credential: Any, subscription_id: str, cloud: Cloud
+    credential: Any, subscription_id: str, cloud: Cloud, **kwargs: Any
 ) -> ResourceManagementClient:
     return ResourceManagementClient(
         credential=credential,
         subscription_id=subscription_id,
         base_url=cloud.endpoints.resource_manager,
         credential_scopes=[cloud.endpoints.resource_manager + "/.default"],
+        **kwargs,
     )
 
 
@@ -2835,6 +2836,10 @@ def get_vhd_details_by_resource_graph(
 
 
 def get_vhd_details(platform: "AzurePlatform", vhd_path: str) -> Any:
+    scoped_details = platform.get_vhd_details(vhd_path)
+    if scoped_details:
+        return scoped_details
+
     # Prefer Resource Graph lookup for faster and more reliable resolution.
     rg_result = get_vhd_details_by_resource_graph(platform, vhd_path)
     if rg_result:
@@ -2957,6 +2962,7 @@ def _generate_sas_token_for_vhd(
         cloud=platform.cloud,
         account_name=sc_name,
         container_name=container_name,
+        allow_create=False,
         platform=platform,
     )
     source_blob = source_container_client.get_blob_client(blob_name)
@@ -2988,10 +2994,7 @@ def get_deployable_storage_path(
     if not matches:
         vhd_details = get_vhd_details(platform, vhd_path)
         vhd_location = vhd_details["location"]
-        if (
-            location == vhd_location
-            and vhd_details["subscription"] == platform.subscription_id
-        ):
+        if platform.can_reuse_vhd(vhd_details, location):
             return vhd_path
         else:
             vhd_path = _generate_sas_token_for_vhd(platform, vhd_details)
@@ -3009,9 +3012,7 @@ def get_deployable_storage_path(
 
     original_vhd_path = vhd_path
 
-    storage_name = get_storage_account_name(
-        subscription_id=platform.subscription_id, location=location, type_="t"
-    )
+    storage_name = platform.get_shared_storage_account_name(location, "t")
 
     check_or_create_storage_account(
         platform.credential,
@@ -3023,7 +3024,7 @@ def get_deployable_storage_path(
         log,
     )
 
-    normalized_vhd_name = constants.NORMALIZE_PATTERN.sub("-", vhd_path)
+    normalized_vhd_name = platform.get_vhd_blob_name(vhd_path)
     year = matches["year"] if matches["year"] else "9999"
     month = matches["month"] if matches["month"] else "01"
     day = matches["day"] if matches["day"] else "01"

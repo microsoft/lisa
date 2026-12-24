@@ -1,0 +1,253 @@
+Azure Site Recovery 540 pilot
+=============================
+
+``Asr540.verify_asr_540`` provisions its infrastructure and runs one complete
+Azure-to-Azure replication lifecycle on a newly deployed Linux VM.
+It is an opt-in preview test, not an enabled AzCertify gate. The initial pilot
+supports managed SCSI disks in one subscription and uses public Azure APIs,
+without internal GQL binaries or CloudTest.
+
+Runtime architecture
+--------------------
+
+Only the subscription, authorized controller identity, candidate image, and
+source/recovery regions are inputs. Do not prepare or supply a shared vault,
+cache accounts, mappings, resource groups, or networks.
+
+* LISA deploys the disposable source VM, managed disks, NIC, NSG, and source
+  VNet/subnet in a generated source resource group.
+* The dedicated ``asr_540`` runner and ``asr_azure`` platform give this run a unique
+  bootstrap resource group and namespaced storage accounts. This avoids
+  reusing LISA's normal subscription/region-shared storage, including when
+  candidate VHD artifacts need staging. Normal Azure platform behavior remains
+  unchanged. Resource ownership, cancellation, timeout retention and terminal
+  result handling are implemented by ASR-specific extensions, not enabled for
+  ordinary LISA testcases. The ASR platform requires its lifecycle runner and
+  cannot be initialized by the ordinary runner or Azure transformers.
+* The testcase creates a tagged recovery resource group, Recovery Services
+  vault, A2A policy, regional fabrics and protection containers, and protection
+  container/network mappings in both directions.
+* It creates a cache account in each region and distinct recovery and isolated
+  test-failover VNets/subnets. It provisions Standard NAT gateways and egress
+  public IPs for all three guest networks. The source NAT is attached only to
+  the newly deployed source VM's own subnet.
+* Agent auto-update is disabled in the mappings. No Automation Account,
+  pre-existing VM, jump VM, private-IP controller route, peering, or shared
+  recovery network is used.
+
+LISA runs on the controller, not inside the guest. Guest commands use Azure
+**Run Command** through the Azure VM Agent after deployment, failover and
+failback; controller-side Node wrappers carry ARM identity without opening SSH
+connections. Provisioning an admin SSH key does not make SSH a test dependency.
+Fresh wrappers refer to VMs returned by ASR, not additional deployments.
+Failback must return the original source VM ARM resource ID.
+
+Flow and integrity checks
+-------------------------
+
+The sequence is guest eligibility and runtime provisioning, preflight, optional kernel preparation,
+scratch-data preparation,
+enable replication, source reboot, test failover/cleanup, failover/commit,
+reprotect to primary, recovery-side data write, failback/commit, reprotect to
+recovery, and graceful disable/infrastructure cleanup.
+
+The test formats only a new blank 4-GiB scratch managed disk. It mounts by UUID,
+writes randomized data, and checks SHA-256 after reboot and recovery. A second
+payload written in the recovery region proves reverse replication after
+failback. Recovery points must be newer than the writes. The prepared source
+kernel must remain unchanged throughout replication and recovery. By default
+this is the image's stock kernel; an explicit kernel request changes it before
+replication. The testcase does not patch agent packages.
+These checks do not provide continuous churn, agent-upgrade,
+or internal DI-service parity.
+
+Inputs and permissions
+-----------------------
+
+Use an isolated test subscription or appropriately scoped identity with quota
+in both regions. Required resource providers must be registered. The identity
+must be authorized to create/delete resource groups, VMs, managed disks, NICs,
+VNets/subnets, NSGs, NAT gateways, public IPs, storage accounts, Recovery Services
+vaults and ASR configuration; invoke VM Run Command and restart; and execute
+ASR replication, failover, commit, switch-protection and disable operations.
+The controller's local credentials and input image are prerequisites, not
+reusable test infrastructure.
+
+The supplied preview runbook explicitly selects ``AzureCliCredential`` rather
+than an ambient default credential chain. Use an already authorized Azure CLI
+profile and pass its approved tenant UUID with ``asr_tenant_id``; wildcard
+cross-tenant authentication is disabled. The ASR-only ``asr_azcli`` credential
+requires an explicit tenant UUID before credential initialization; neither
+``AZURE_TENANT_ID`` nor the active CLI tenant can supply a missing value.
+Ordinary credential runbooks retain their existing defaults.
+It does not log in or change the CLI's
+active subscription. Service-principal or other credential providers require a
+separately reviewed runbook, not implicit fallback from this one.
+
+Use an immutable image whose OS release and selected kernel are supported by the
+Mobility Service version actually installed by ASR. ``latest`` can contain a
+kernel newer than that agent supports. The image must retain a working Azure
+VM Agent, enabled extensions and Azure service outbound connectivity. The test
+creates network egress but cannot repair an image with a broken guest agent.
+
+Start with ``lisa/microsoft/runbook/asr_540.yml``. Supply the subscription,
+provisioning private-key path, source ``location``, candidate
+``marketplace_image`` or ``vhd``, and ``asr_recovery_location``. Clear
+``marketplace_image`` for a VHD. Do not commit credentials or SAS URLs.
+
+.. code-block:: text
+
+   lisa -r lisa/microsoft/runbook/asr_540.yml -v subscription_id:<subscription> -v asr_tenant_id:<tenant-uuid> -v asr_540_enabled:true
+
+``asr_540_enabled=true`` is required. The runbook's testcase filter is disabled
+by default, before a runner or Azure platform is initialized; the testcase also
+checks opt-in when selected from other runbooks. ``asr_recovery_location`` defaults to
+``westus2`` and must differ from the actual source region.
+``asr_operation_timeout`` defaults to 7,200 seconds and accepts 60-7,200 seconds.
+The testcase budget is 24 hours; hosted job budgets and permissions need
+separate validation. Keep ``is_case_visible: true`` on ``asr_*`` variables.
+Old static ``asr_*`` resource-ID/subnet inputs are rejected rather than ignored.
+
+Distro, OS release and kernel selection
+--------------------------------------
+
+``marketplace_image`` selects the publisher, offer, SKU and image version
+(space-separated). The SKU/image determines the OS release; there is no
+separate OS-upgrade parameter. Alternatively provide a prepared ``vhd`` and
+clear ``marketplace_image``. Pin image versions instead of using ``latest``
+when comparing runs.
+
+After ownership checks and source-only NAT setup, but before creating recovery
+infrastructure, the guest gate checks OS identity, architecture and required tools.
+Run Command requires source HTTPS egress to return its results. Unsupported guests
+are skipped without leaving a recovery group or vault behind.
+The guest gate accepts x86_64 Ubuntu, Debian, RHEL, SLES (including SLES for SAP),
+Oracle Linux, AlmaLinux and Rocky Linux. This is preview harness coverage,
+not a declaration that every release/kernel is supported by ASR. The previously
+completed live pilot used Ubuntu 22.04; other distro paths require live
+validation. Images need Bash, core utilities, util-linux and ``mkfs.ext4``.
+Scratch-disk discovery requires the newly attached disk's Azure SCSI
+``/dev/disk/azure/scsi1/lun<LUN>`` symlink and excludes all disks present before
+attachment. Missing links, failed mount/signature probes or an unreadable/empty
+filesystem UUID stop preparation without persisting an invalid mount.
+
+On Oracle Linux, preflight configures the hardware clock (RTC) to use UTC and
+verifies ``LocalRTC=no`` and, when present, ``/etc/adjtime``. This does not change
+the guest timezone. When chrony is available, preflight starts ``chronyd`` if
+needed, requests ``chronyc makestep`` and waits up to ten minutes for clock
+synchronization. Unverified synchronization is reported as a warning, not a
+successful clock check; replication health must still pass normally. The test
+does not install time services or adjust a retained protected VM's clock.
+
+``asr_required_kernel`` is optional and case-visible:
+
+* Empty or ``default`` preserves the image's stock kernel and performs no
+  package-manager operation or additional reboot.
+* An exact release installs that kernel, for example ``6.8.0-1070-azure``,
+  ``6.1.0-30-cloud-amd64``, ``5.14.0-570.12.1.el9_6.x86_64``,
+  ``6.4.0-150600.23.47-azure`` or ``5.15.0-305.176.4.el9uek.x86_64``.
+  These illustrate syntax, not guaranteed package availability/support.
+* ``latest_6.8`` resolves the newest available kernel in that series from the
+  guest's configured repositories. Ubuntu and SLES default to the ``azure``
+  flavor; Debian defaults to ``cloud-amd64``. Explicit alternatives include
+  ``latest_6.8-generic``, ``latest_6.1-amd64`` and ``latest_6.4-default``.
+  RPM distros use ``kernel``; Oracle requests containing ``uek`` use
+  ``kernel-uek``, including ``latest_5.15-uek``.
+
+For example, add ``asr_required_kernel:6.8.0-1070-azure`` or
+``asr_required_kernel:latest_6.8`` to the runbook command's ``-v`` arguments.
+Flavor suffixes are optional on exact Ubuntu, Debian and SLES requests, using
+the same defaults as series requests. RPM architecture defaults to ``x86_64``.
+
+Preparation uses Azure Run Command, installs only the selected kernel package
+and its dependencies, persists boot selection, and restarts the disposable
+source VM only when a different release must boot. It verifies a changed boot
+ID and the exact running release before replication can start. It never updates
+a protected VM's kernel, changes the OS release, installs an arbitrary script,
+changes repository configuration or disables package signature checks.
+An approved exact or series request can select a release older than the image
+kernel; such a downgrade is intentional for an agent-supported-kernel validation.
+Stock mode never changes the image kernel.
+Packages must be available from the image's configured trusted repositories;
+archived packages, additional UEK repositories and subscription registration
+must be prepared in the image rather than silently enabled by the test.
+No root password or SSH connection is needed.
+
+Kernel preparation failures preserve the source and owned infrastructure.
+Package diagnostics are in ``/var/log/lisa-asr-kernel.log`` on the source VM.
+``asr_540.json`` records the distro, OS version, image kernel, request and
+successfully prepared test kernel. Using this option validates a deliberately
+modified image, not the untouched certification candidate.
+
+For a distro matrix, run a separate invocation of the same runbook for each
+pinned image/kernel pair. Each invocation must have its own LISA runtime/log
+directory and isolated owned resources. The runbook's ``concurrency: 1``
+does not launch a matrix automatically.
+
+Execution and isolation
+-----------------------
+
+Use ``keep_environment: failed`` and ``isolated_shared_resources: true``.
+Do not specify an existing source VM, resource group, or VNet. The testcase
+checks source ownership and refuses to reuse existing runtime resources.
+Isolation adds its unique ID to generated source-group names and verifies tags
+before deploying into or deleting them, even if controllers reuse a LISA run ID.
+Isolation rejects existing/named source-group configurations before allocating
+bootstrap resources and waits for source deletion before platform teardown.
+``enable_vm_nat`` alone does not provision NAT; the testcase explicitly does so.
+
+Guest commands run serially with a 15-minute budget. They require a unique
+script exit marker, not merely a successful Azure operation. Only rejected
+busy/agent-unavailable submissions are retried; accepted operations and
+ambiguous mutation transport failures are not blindly replayed. A method-aware
+SDK policy disables all submission POST retries, including HTTP 500/503/504,
+while retaining retries for read-only long-running-operation polls.
+
+ARM requests retry DNS-resolution failures for at most five minutes because
+the request has not been submitted. Other ambiguous mutation failures are not
+replayed. Initial vault reads also retry ``SubscriptionIdNotRegisteredWithSrs``
+for at most five minutes while ASR backend registration becomes ready;
+unrelated HTTP 400 errors remain fatal.
+Submission, polling and retries share an absolute operation deadline; late
+successful responses do not extend the budget. ``Retry-After`` supports both
+delta seconds and HTTP dates. A service delay is never shortened to fit a retry;
+an exhausted budget stops retrying.
+
+Results and cleanup
+-------------------
+
+``asr_540.json`` in the source node's log directory records phases, timestamps,
+errors, original VM ID, protected-item IDs, vault/bootstrap group IDs and
+runtime-created resource IDs, including on provisioning failures.
+
+Structured ``ASR HTTP:`` LISA log records include client request IDs before
+submission. Responses record HTTP status, elapsed milliseconds and returned
+service request/correlation/routing IDs when present. Custom ARM retries
+retain their logical client ID; a Compute SDK policy also covers Run Command
+and long-running-operation polls. Correlation records exclude authorization
+headers, request bodies, scripts, and URL query strings. These are diagnostic
+logs, not exported monitoring metrics, and do not backfill older executions.
+
+On **success**, cleanup uses normal test-failover cleanup and graceful ASR
+protected-item ``/remove``, never force purge. It removes owned network/container
+mappings, containers, fabrics and policy in reverse dependency order, then
+deletes the vault and tagged recovery group.
+LISA deletes its source group, including source NAT and cache resources.
+The Azure platform deletes its ownership-verified isolated bootstrap group
+only at platform teardown, after every tracked environment group is absent.
+It retains bootstrap storage if any environment is retained, still deleting,
+or cannot be checked. This also covers skipped/disabled testcases that never
+construct an ASR scenario; a testcase must not delete platform-shared storage.
+Shared or unowned resource groups must never be deleted.
+
+On **failure or cancellation**, resources are preserved for investigation,
+including partially provisioned infrastructure. This intentionally differs
+from the earlier static-prerequisite pilot's automatic cleanup-on-failure.
+Keep the source environment and use the recorded IDs/request IDs to investigate
+and perform explicitly authorized graceful cleanup. Cleanup failures retain
+remaining resources rather than force-purging replication. Preserved resources
+remain billable until cleaned up.
+Lifecycle errors explicitly mark the environment bad even when a caller selects
+``ignore_failure``; guest-eligibility skips remain skips. Cancellation is checked
+before successful-run cleanup begins. Once graceful cleanup has started, its
+bounded non-cancellable mode prevents partial teardown.
