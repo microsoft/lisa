@@ -7,8 +7,17 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import PurePosixPath
+from typing import Optional
 
 from assertpy.assertpy import assert_that
+from azure.core.exceptions import (
+    AzureError,
+    HttpResponseError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
+from azure.mgmt.compute import ComputeManagementClient
 
 from lisa import (
     Environment,
@@ -36,6 +45,8 @@ from lisa.tools.chown import Chown
 from lisa.tools.find import Find
 from lisa.tools.python import Pip, Python
 from lisa.tools.whoami import Whoami
+from lisa.util import LisaTimeoutException, create_timer
+from lisa.util.parallel import check_cancelled
 
 
 @TestSuiteMetadata(
@@ -54,7 +65,7 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
         Create application consistent restore point on the restore point
         collection.
         Validate response of the restore point for validity.
-        Attempt it a few items to rule out cases when VM is under changes.
+        Retry VM-change conflicts only after confirming rejection or failure.
         """,
         priority=1,
         requirement=simple_requirement(
@@ -68,48 +79,48 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
     ) -> None:
         self._verify_vmsnapshot_extension(log, node, environment)
 
-    def get_restore_point(
+    def _wait_for_restore_point(
         self,
         log: Logger,
-        environment: Environment,
+        client: ComputeManagementClient,
         resource_group_name: str,
         restore_point_collection: str,
         restore_point: str,
-    ) -> None:
-        assert environment.platform
-        platform: AzurePlatform = environment.platform  # type: ignore
-        assert isinstance(platform, AzurePlatform)
-        client = get_compute_client(platform)
-        attempts = 0
-        max_attempts = 450
-        while attempts < max_attempts:
-            response = client.restore_points.get(
-                resource_group_name=resource_group_name,
-                restore_point_collection_name=restore_point_collection,
-                restore_point_name=restore_point,
-                expand=None,
-            )
-            if response.provisioning_state == "Succeeded":
-                log.info(f"restore point {restore_point} created")
-                consistency_mode = response.consistency_mode
-                log.info(f"consistency mode is {consistency_mode}")
-                if (
-                    "FileSystemConsistent" in consistency_mode
-                    or "ApplicationConsistent" in consistency_mode
-                ):
-                    return
-                else:
-                    raise ValueError(
-                        "Restore point consistency mode is not "
-                        "FileSystemConsistent or ApplicationConsistent"
-                    )
+        *,
+        submission_rejected: bool,
+    ) -> str:
+        timer = create_timer()
+        state = "Unknown"
+        while timer.elapsed(stop=False) < 900:
+            check_cancelled()
+            try:
+                response = client.restore_points.get(
+                    resource_group_name=resource_group_name,
+                    restore_point_collection_name=restore_point_collection,
+                    restore_point_name=restore_point,
+                    expand=None,
+                )
+            except ResourceNotFoundError:
+                state = "NotFound"
+                if submission_rejected:
+                    return state
             else:
-                log.info(f"rp status is {response.provisioning_state}")
-                attempts += 1
-                time.sleep(2)
-        raise ValueError(
-            "Restore point provisioning status not Succeeded "
-            "after multiple attempts."
+                submission_rejected = False
+                state = response.provisioning_state or "Unknown"
+                if state == "Succeeded":
+                    mode = response.consistency_mode
+                    log.info(f"restore point {restore_point} created with mode {mode}")
+                    assert_that(mode, "Restore point consistency mode").is_in(
+                        "FileSystemConsistent", "ApplicationConsistent"
+                    )
+                    return state
+                if state in ("Failed", "Canceled"):
+                    return state
+            log.info(f"restore point {restore_point} status: {state}")
+            time.sleep(2)
+        raise LisaTimeoutException(
+            f"Restore point {restore_point} did not reach a terminal state "
+            f"within 900 seconds (last state: {state})."
         )
 
     @TestCaseMetadata(
@@ -243,39 +254,99 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
         log.info("restore point collection created")
         rpc_status = response.provisioning_state
         assert_that(rpc_status, "RPC creation failed").is_equal_to("Succeeded")
-        count = 0
-        for _ in range(10):
-            try:
-                # create a restore point for the VM
-                restore_point = "rp_" + datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-                response = client.restore_points.begin_create(
-                    resource_group_name=resource_group_name,
-                    restore_point_collection_name=restore_point_collection,
-                    restore_point_name=restore_point,
-                    parameters={},
+        max_attempts = 10
+        retry_delay = 30
+        for attempt in range(1, max_attempts + 1):
+            check_cancelled()
+            restore_point = "rp_" + datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+            conflict = self._create_restore_point(
+                log,
+                client,
+                resource_group_name,
+                restore_point_collection,
+                restore_point,
+            )
+            if conflict is None:
+                return
+            if attempt == max_attempts:
+                raise AssertionError(
+                    f"Restore point creation failed after {max_attempts} attempts "
+                    f"due to conflicting VM changes. Last error: {conflict}"
+                ) from conflict
+            log.info(
+                f"restore point {restore_point} was rejected or failed due to a VM "
+                f"change conflict, attempt {attempt}/{max_attempts}, "
+                f"retrying in {retry_delay}s: {conflict}"
+            )
+            time.sleep(retry_delay)
+
+    def _create_restore_point(
+        self,
+        log: Logger,
+        client: ComputeManagementClient,
+        resource_group_name: str,
+        restore_point_collection: str,
+        restore_point: str,
+    ) -> Optional[HttpResponseError]:
+        poller = None
+        operation_error: Optional[Exception] = None
+        conflict: Optional[HttpResponseError] = None
+        submission_rejected = False
+        try:
+            # Do not let the SDK replay a PUT whose outcome is unknown.
+            poller = client.restore_points.begin_create(
+                resource_group_name=resource_group_name,
+                restore_point_collection_name=restore_point_collection,
+                restore_point_name=restore_point,
+                parameters={},
+                retry_total=0,
+            )
+            wait_operation(poller, time_out=600)
+        except HttpResponseError as error:
+            status_code = error.status_code
+            if "Changes were made to the Virtual Machine" in str(error):
+                conflict = error
+                submission_rejected = (
+                    poller is None
+                    and status_code == 409
+                    and error.response is not None
+                    and error.response.request.method == "PUT"
                 )
-                wait_operation(response, time_out=600)
-                # check the status of rp and validate the result.
-                self.get_restore_point(
-                    log,
-                    environment,
-                    resource_group_name,
-                    restore_point_collection,
-                    restore_point,
-                )
-                break
-            except Exception as e:
-                # Changes were made to the Virtual Machine, while the operation
-                # 'Create Restore Point' was in progress.
-                # Code: Conflict message is sometimes seen while rp creation
-                if "Changes were made to the Virtual Machine" in str(e):
-                    # so we will be retrying it after some time
-                    pass
-                else:
-                    raise e
-            time.sleep(1)
-            count += 1
-        assert_that(count, "Restore point creation failed.").is_less_than(10)
+            elif status_code is not None and status_code != 408 and status_code < 500:
+                raise
+            operation_error = error
+        except (
+            LisaTimeoutException,
+            ServiceRequestError,
+            ServiceResponseError,
+        ) as error:
+            operation_error = error
+
+        if operation_error is not None:
+            log.info(f"Checking restore point {restore_point} after: {operation_error}")
+        try:
+            state = self._wait_for_restore_point(
+                log,
+                client,
+                resource_group_name,
+                restore_point_collection,
+                restore_point,
+                submission_rejected=submission_rejected,
+            )
+        except (AzureError, LisaTimeoutException, AssertionError) as error:
+            if operation_error is not None:
+                raise error from operation_error
+            raise
+
+        if state == "Succeeded":
+            return None
+        if conflict is not None and (
+            state == "Failed" or (submission_rejected and state == "NotFound")
+        ):
+            return conflict
+        raise AssertionError(
+            f"Restore point {restore_point} finished with status {state}."
+        ) from operation_error
 
     def _find_extension_dir(self, node: Node) -> str:
         startpath = node.get_pure_path("/var/lib/waagent/")

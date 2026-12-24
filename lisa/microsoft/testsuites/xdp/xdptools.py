@@ -153,22 +153,14 @@ class XdpTool(Tool):
             self.node.os.install_packages(package_list)
 
         elif isinstance(self.node.os, Fedora):
-            if self.node.os.information.version >= "9.0.0":
-                self.node.os.install_packages(
-                    "http://mirror.stream.centos.org/9-stream/AppStream/"
-                    f"{arch}/os/Packages/libpcap-devel-1.10.0-4.el9.{arch}.rpm"
-                )
-            else:
+            if self.node.os.information.version < "9.0.0":
                 if isinstance(self.node.os, CentOs) or isinstance(
                     self.node.os, AlmaLinux
                 ):
                     self.node.os.install_packages("iproute-tc")
                 else:
                     self.node.os.install_packages("tc")
-                self.node.os.install_packages(
-                    "https://vault.centos.org/centos/8/PowerTools/"
-                    f"{arch}/os/Packages/libpcap-devel-1.9.1-5.el8.{arch}.rpm"
-                )
+            self._install_fedora_libpcap_devel(self.node.os, arch)
             self.node.os.install_packages(
                 "llvm-toolset elfutils-devel m4 wireshark perf make gcc nc tcpdump"
                 # pcaplib
@@ -185,6 +177,24 @@ class XdpTool(Tool):
         self._code_path = code_root_path
         # use xdpdump to detect if the tool is installed or not.
         self._command = self._code_path / "xdp-dump" / "xdpdump"
+
+        if (
+            isinstance(self.node.os, Fedora)
+            and self.node.os.information.version < "9.0.0"
+        ):
+            # iputils on RHEL 8 parses "ping -W" as an integer, so the tests'
+            # "-W 0.1" becomes 0 and ping waits forever if no reply comes,
+            # which hangs every check that expects a dropped packet.
+            self.node.execute(
+                "grep -rlZ --include='*.sh' -e '-W 0\\.' . | "
+                "xargs -0 -r sed -i 's/-W 0\\.[0-9]*/-W 1/g'",
+                cwd=code_root_path,
+                shell=True,
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    "failed to patch the ping wait time in xdp-tools tests."
+                ),
+            )
 
         configure_cmd = "./configure"
         if arch == "aarch64":
@@ -224,11 +234,92 @@ class XdpTool(Tool):
 
         return self._check_exists()
 
+    def _install_fedora_libpcap_devel(self, os: Fedora, arch: str) -> None:
+        # libpcap-devel lives in CRB / PowerTools, which most RHEL-family
+        # images don't enable. If the configured repos don't provide it,
+        # download the CentOS build of the installed libpcap version, because
+        # libpcap-devel requires exactly the same libpcap version-release.
+        if os.is_package_in_repo("libpcap-devel"):
+            os.install_packages("libpcap-devel")
+        else:
+            os.install_packages("libpcap")
+            result = self.node.execute(
+                f"rpm -q --qf '%{{VERSION}}-%{{RELEASE}}\\n' libpcap.{arch}",
+                shell=True,
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    f"failed to query the installed libpcap.{arch} version."
+                ),
+            )
+            version_release = result.stdout.splitlines()[0].strip()
+            rpm_name = f"libpcap-devel-{version_release}.{arch}.rpm"
+            major = os.information.version.major
+            if major >= 9:
+                package_dirs = [
+                    f"https://mirror.stream.centos.org/{major}-stream/{repo}/"
+                    f"{arch}/os/Packages/"
+                    for repo in ["CRB", "AppStream"]
+                ]
+            else:
+                package_dirs = [
+                    f"https://vault.centos.org/centos/{release}/PowerTools/"
+                    f"{arch}/os/Packages/"
+                    for release in ["8", "8-stream"]
+                ]
+            for package_dir in package_dirs:
+                rpm_url = f"{package_dir}{rpm_name}"
+                probe = self.node.execute(
+                    f"curl -fsIL -o /dev/null {rpm_url}", shell=True, timeout=60
+                )
+                if probe.exit_code == 0:
+                    os.install_packages(rpm_url)
+                    break
+                self._log.debug(
+                    f"{rpm_url} is not available, exit code: {probe.exit_code}, "
+                    f"stderr: {probe.stderr}"
+                )
+            else:
+                raise UnsupportedDistroException(
+                    os,
+                    f"libpcap-devel is not in the enabled repositories and "
+                    f"{rpm_name}, which matches the installed libpcap, was not "
+                    f"found in {package_dirs}.",
+                )
+
+        # xdp-tools' configure needs the libpcap headers; fail here with a
+        # clear message instead of a compile error in its probe.
+        self.node.execute(
+            "test -f /usr/include/pcap/dlt.h",
+            shell=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                "libpcap headers (/usr/include/pcap/dlt.h) are missing after "
+                "installing libpcap-devel."
+            ),
+        )
+
     def _install_fedora_test_dependencies(self, os: Fedora) -> None:
         # Extra tools required by the xdp-tools test runner. They are
         # probed individually because the package names are not available
         # on every Fedora derivative, and a missing one must not abort
-        # the whole installation.
-        for package in ["ethtool", "nftables", "socat", "ndisc6", "iputils"]:
+        # the whole installation. The test runner refuses to run any tool
+        # test if ndisc6 is missing, and configure needs bpftool to build
+        # xdp-filter, xdp-loader and xdp-dump completely.
+        if not os.is_package_in_repo("ndisc6"):
+            # ndisc6 is only shipped in EPEL on RHEL-family distros.
+            try:
+                os.install_epel()
+            except LisaException as e:
+                self._log.info(f"failed to enable EPEL for ndisc6: {e}")
+        for package in [
+            "ethtool",
+            "nftables",
+            "socat",
+            "ndisc6",
+            "iputils",
+            "bpftool",
+        ]:
             if os.is_package_in_repo(package):
                 os.install_packages(package)
+            else:
+                self._log.info(f"{package} is not available, skip installing it.")

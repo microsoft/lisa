@@ -425,7 +425,6 @@ class Ltp(Tool):
         elif isinstance(self.node.os, Suse):
             self.node.os.install_packages(
                 [
-                    "ntp",
                     "git-core",
                     "db48-utils",
                     "libaio-devel",
@@ -438,6 +437,11 @@ class Ltp(Tool):
                     "glibc-devel",
                 ]
             )
+            # ntp is replaced by chrony in newer SLES releases, such as 15 SP5.
+            if self.node.os.is_package_in_repo("ntp"):
+                self.node.os.install_packages(["ntp"])
+            else:
+                self._log.debug("ntp is not available in the repositories, skip it")
         elif isinstance(self.node.os, CBLMariner):
             packages = [
                 "kernel-headers",

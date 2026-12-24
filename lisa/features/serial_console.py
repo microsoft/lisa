@@ -67,6 +67,12 @@ class SerialConsole(Feature):
             r".*EFI stub:.*FIRMWARE BUG: kernel image not aligned on 64k boundary.*",
             re.IGNORECASE,
         ),
+        # Informational message on RHEL/CentOS 7 kernels when the hard lockup
+        # detector is disabled (for example, no PMU in the VM). Not a lockup.
+        re.compile(
+            r"^(.*NMI watchdog: Shutting down hard lockup detector on all cpus.*)$",
+            re.MULTILINE | re.IGNORECASE,
+        ),
     ]
 
     # Patterns for extracting error codes from panic messages

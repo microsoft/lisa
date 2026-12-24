@@ -65,10 +65,13 @@ class Ip(Tool):
         inet6 fe80::215:5dff:fd33:ff17/64 scope link
         valid_lft forever preferred_lft forever
     """
+    # The link line may be followed by any number of indented lines, such as a
+    # wrapped infiniband broadcast address or several "altname" lines, before
+    # the first IPv4 address.
     __ip_addr_show_regex = re.compile(
         (
             r"\d+: (?P<name>\w+): \<.+\> .+\n\s+link\/(?:ether|infiniband|loopback)"
-            r" (?P<mac>[0-9a-z:]+)( .+\n(?:(?:.+\n\s+|.*)altname \w+))?"
+            r" (?P<mac>[0-9a-z:]+)(?: .*\n(?:[ \t]+(?!inet )\S.*\n)*)?"
             r"(.*(?:\s+inet (?P<ip_addr>[\d.]+)\/(?P<subnet_mask>\d+).*\n))?"
         )
     )
@@ -174,16 +177,18 @@ class Ip(Tool):
             "subnet_mask": matched.group("subnet_mask"),
         }
 
-    def is_device_up(self, nic_name: str) -> bool:
-        device_info = self.node.execute(
+    def is_device_up(self, nic_name: str, timeout: int = 600) -> bool:
+        result = self.node.execute(
             f"ip -br link show {nic_name}",
             shell=True,
             sudo=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 f"ip show could not get info for device {nic_name}"
             ),
-        ).stdout
+        )
+        device_info = result.stdout
         matched = self.__ip_br_show_regex.match(device_info)
         assert matched is not None, f"Could not parse result: {device_info}"
         return matched.group("status") == "UP"
@@ -623,16 +628,18 @@ class Ip(Tool):
             self._log.debug(f"found routes: {log_routes}")
         return len(found_routes) > 0
 
-    def get_detail(self, interface: str, attribute: str) -> str:
-        details = self.run(
+    def get_detail(self, interface: str, attribute: str, timeout: int = 600) -> str:
+        result = self.run(
             f"-d link show {interface}",
             shell=True,
             force_run=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 "Could not fetch interface details with 'ip -d link show'"
             ),
-        ).stdout
+        )
+        details = result.stdout
 
         groups = find_group_in_lines(
             details, self.__ip_detail_show_regex, single_line=False
