@@ -1029,7 +1029,7 @@ class TlbStress(Tool):
             if start_time:
                 # Use journalctl with time window to eliminate historical noise
                 result = self.node.execute(
-                    f"journalctl -k --no-pager --since '@{start_time}'",
+                    f"journalctl -k --no-pager --output=cat --since '@{start_time}'",
                     shell=True,
                     sudo=True,
                     timeout=30,
