@@ -870,10 +870,7 @@ class Ntttcp(Tool):
             else:
                 packages.append("zlib-devel")
             self.node.os.install_packages(packages)
-        elif (
-            isinstance(self.node.os, Ubuntu)
-            and self.node.os.information.version >= "25.10.0"
-        ):
+        elif isinstance(self.node.os, Ubuntu):
             self.node.os.install_packages(["build-essential"])
 
         tool_path = self.get_tool_path()
