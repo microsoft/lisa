@@ -1037,7 +1037,14 @@ class TlbStress(Tool):
                 if result.exit_code == 0:
                     pattern = re.compile(
                         r"oom|rcu|softlockup|watchdog|hung|stall|panic|"
-                        r"bug:|oops|call trace",
+                        r"bug:|oops|call trace|"
+                        r"Hibernate inconsistent memory map detected|"
+                        r"check_flush_dependency|"
+                        r"kernel tried to execute NX-protected page|"
+                        r"unable to execute userspace code|"
+                        r"PF: (?:supervisor|user) "
+                        r"(?:instruction fetch|read access|write access) "
+                        r"in (?:user|kernel) mode",
                         re.IGNORECASE,
                     )
                     error_lines = [
