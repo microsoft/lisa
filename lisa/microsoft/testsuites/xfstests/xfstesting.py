@@ -341,7 +341,7 @@ def _prepare_data_disk(
         mount.umount(disk, mount_point)
 
     parted.make_label(disk_name)
-    parted.make_partition(disk_name, "primary", "1", "50%")
+    parted.make_partition(disk_name, "primary", "1MiB", "50%")
     node.execute("sync")
     parted.make_partition(disk_name, "secondary", "50%", "100%")
     node.execute("sync")
