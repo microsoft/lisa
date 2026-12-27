@@ -90,7 +90,13 @@ class AsrAzurePlatform(AzurePlatform):
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         if not self._approved_runner:
             raise LisaException("ASR platform requires the ASR lifecycle runner")
+        if self.runbook.keep_environment != constants.ENVIRONMENT_KEEP_FAILED:
+            raise LisaException(
+                "ASR requires keep_environment=failed before allocation"
+            )
         azure = self.runbook.get_extended_runbook(AsrAzurePlatformSchema)
+        if azure.virtual_network_resource_group:
+            raise LisaException("ASR cannot attach to an existing virtual network")
         if (
             not azure.isolated_shared_resources
             or azure.resource_group_name

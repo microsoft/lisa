@@ -57,6 +57,9 @@ def _cancel_on_sigint(defer: bool = False) -> Iterator[None]:
         yield
         return
     previous = signal.getsignal(signal.SIGINT)
+    if defer and getattr(previous, "_lisa_sigint_deferred", False):
+        yield
+        return
     interrupted = False
     # Nested teardown scopes must not reset the operator's interrupt count.
     interrupt_count: List[int] = getattr(previous, "_lisa_sigint_count", [0])
@@ -77,6 +80,7 @@ def _cancel_on_sigint(defer: bool = False) -> Iterator[None]:
         yield
         return
     interrupt.__dict__["_lisa_sigint_count"] = interrupt_count
+    interrupt.__dict__["_lisa_sigint_deferred"] = defer
     signal.signal(signal.SIGINT, interrupt)
     try:
         yield
@@ -296,6 +300,8 @@ class AsrLisaRunner(LisaRunner):
         return ASR_RUNNER
 
     def _load_platform(self) -> Platform:
+        if str(self._case_variables.get("asr_540_enabled", "")).lower() != "true":
+            raise LisaException("ASR requires case-visible asr_540_enabled=true")
         if (
             len(self._runbook.platform) != 1
             or self._runbook.platform[0].type != ASR_AZURE
@@ -365,6 +371,9 @@ class AsrLisaRunner(LisaRunner):
 class AsrRunHook:
     @hookimpl
     def get_root_runner(self, builder: RunbookBuilder) -> Optional[Type[RootRunner]]:
+        raw_filters = builder.raw_data.get(constants.TESTCASE, []) or []
+        if not any(item.get("type") == ASR_RUNNER for item in raw_filters):
+            return None
         filters = builder.partial_resolve(constants.TESTCASE) or []
         active = [item for item in filters if item.get("enabled", True)]
         if any(item.get("type") == ASR_RUNNER for item in active):

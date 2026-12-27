@@ -13,15 +13,16 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import requests
-import yaml
 from azure.core.credentials import AccessToken
 from azure.core.exceptions import (
     HttpResponseError,
     ResourceNotFoundError,
     ServiceResponseError,
 )
+from azure.core.pipeline import PipelineContext, PipelineRequest
 from azure.core.pipeline.policies import RetryPolicy, SansIOHTTPPolicy
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
+from azure.core.rest import HttpRequest
 from azure.mgmt.compute import ComputeManagementClient
 from func_timeout import FunctionTimedOut
 from msrestazure.azure_cloud import AZURE_PUBLIC_CLOUD
@@ -63,6 +64,7 @@ from lisa.testselector import select_testcases
 from lisa.testsuite import _call_with_timeout, get_cases_metadata
 from lisa.util import LisaException, SkippedException
 from lisa.variable import get_case_variables, load_variables, replace_variables
+from selftests.azure.asr_540_test_data import runbook_data as _runbook_data
 
 _VAULT = (
     "/subscriptions/sub/resourceGroups/vault-rg/providers/"
@@ -152,10 +154,7 @@ class Asr540SettingsTestCase(TestCase):
     def test_pilot_rejects_missing_or_invalid_explicit_tenant(
         self, cli: Mock, ambient: Mock, subscriptions: Mock
     ) -> None:
-        runbook = (
-            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
-        )
-        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        data = _runbook_data()
         with patch.dict(
             "os.environ", {"AZURE_TENANT_ID": "11111111-2222-3333-4444-555555555555"}
         ):
@@ -218,10 +217,7 @@ class Asr540SettingsTestCase(TestCase):
     def test_runbook_uses_only_cli_credential_with_selected_tenant(
         self, cli: Mock, ambient: Mock, subscriptions: Mock
     ) -> None:
-        runbook = (
-            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
-        )
-        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        data = _runbook_data()
         tenant = "11111111-2222-3333-4444-555555555555"
         resolved = replace_variables(
             data, load_variables(data, [f"asr_tenant_id:{tenant}"])
@@ -306,10 +302,7 @@ class Asr540SettingsTestCase(TestCase):
                 )
 
     def test_pilot_runbook_selects_the_preview_case(self) -> None:
-        runbook = (
-            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
-        )
-        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        data = _runbook_data()
         metadata = get_cases_metadata()["Asr540.verify_asr_540"]
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
@@ -383,8 +376,7 @@ class Asr540SettingsTestCase(TestCase):
             _Settings.from_variables(variables)
 
     def test_retired_cli_overrides_remain_case_visible_and_rejected(self) -> None:
-        runbook = Path(__file__).parents[2] / "lisa/microsoft/runbook/asr_540.yml"
-        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        data = _runbook_data()
         for name in (
             "primary_container_id",
             "recovery_container_id",
@@ -412,10 +404,7 @@ class Asr540SettingsTestCase(TestCase):
             _Settings.from_variables(variables)
 
     def test_kernel_request_reaches_case_variables(self) -> None:
-        runbook = (
-            Path(__file__).parents[2] / "lisa" / "microsoft" / "runbook" / "asr_540.yml"
-        )
-        data = yaml.safe_load(runbook.read_text(encoding="utf-8"))
+        data = _runbook_data()
         variables = get_case_variables(
             load_variables(
                 data, ["asr_540_enabled:true", "asr_required_kernel:latest_6.8"]
@@ -1205,6 +1194,38 @@ class Asr540RunCommandTestCase(TestCase):
         self.assertTrue(all(event["client_request_id"] for event in responses))
         self.assertNotIn("secret", json.dumps(events))
 
+    def test_poll_dispatch_rechecks_deadline_and_cancellation_after_auth(self) -> None:
+        for cancelled, clock in ((True, 9), (False, 11), (False, 9)):
+            with self.subTest(cancelled=cancelled, clock=clock):
+                request = PipelineRequest(
+                    HttpRequest(
+                        "GET",
+                        "https://management.azure.com/operations/test",
+                        headers={"x-ms-client-request-id": "test"},
+                    ),
+                    PipelineContext(None, connection_timeout=60, read_timeout=60),
+                )
+                request.context["asr_deadline"] = 10
+                with patch(
+                    "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
+                    side_effect=LisaException("cancelled") if cancelled else None,
+                ), patch(
+                    "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+                    return_value=clock,
+                ):
+                    policy = _RequestLoggingPolicy(Mock())
+                    if cancelled or clock > 10:
+                        with self.assertRaisesRegex(
+                            LisaException, "cancelled|Timed out"
+                        ):
+                            policy.on_request(request)
+                    else:
+                        policy.on_request(request)
+                        self.assertEqual(1, request.context.options["read_timeout"])
+                        self.assertEqual(
+                            1, request.context.options["connection_timeout"]
+                        )
+
     @patch("lisa.microsoft.testsuites.azure.asr_540.ComputeManagementClient")
     def test_run_command_installs_request_logging_policy(self, client: Mock) -> None:
         platform = Mock()
@@ -1543,6 +1564,26 @@ class Asr540RunCommandTestCase(TestCase):
 
 
 class Asr540ScenarioTestCase(TestCase):
+    def test_report_error_does_not_replace_original_phase_failure(self) -> None:
+        self.scenario.events = []
+        self.scenario.source_id = "source"
+        self.scenario.vault_id = "vault"
+        self.scenario.bootstrap_rg = "bootstrap"
+        self.scenario.infrastructure = []
+        self.scenario.distro = "ubuntu"
+        self.scenario.os_version = "20.04"
+        self.scenario.image_kernel = "stock"
+        self.scenario.kernel = "stock"
+        self.scenario.source = Mock(local_log_path=Path("unused"))
+        original = LisaException("original ASR failure")
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            with self.assertRaises(LisaException) as raised:
+                self.scenario._phase("failed-phase", Mock(side_effect=original))
+            self.assertIs(original, raised.exception)
+            self.scenario.log.exception.assert_called_once()
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.scenario._phase("successful-phase", Mock())
+
     def setUp(self) -> None:
         self.scenario = object.__new__(_Scenario)
         self.scenario.arm = Mock()
@@ -2982,6 +3023,22 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self.groups.check_existence.return_value = False
         self.groups.get.return_value.tags = {"lisa-isolated-run": "run"}
 
+    @patch("lisa.sut_orchestrator.azure.platform_.check_or_create_resource_group")
+    def test_retention_and_existing_network_rejected_before_initialization(
+        self, create: Mock
+    ) -> None:
+        for keep, network in (("no", ""), ("always", ""), ("failed", "shared")):
+            with self.subTest(keep=keep, network=network):
+                self.platform.runbook.keep_environment = keep
+                self.platform.runbook.get_extended_runbook.return_value = (
+                    AzurePlatformSchema(virtual_network_resource_group=network)
+                )
+                with self.assertRaisesRegex(
+                    LisaException, "keep_environment=failed|existing virtual network"
+                ):
+                    self.platform._initialize()
+        create.assert_not_called()
+
     @patch("lisa.sut_orchestrator.azure.platform_.get_environment_context")
     def test_environment_is_tracked_before_deployment_can_fail(
         self, context: Mock
@@ -3269,7 +3326,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
         self, create: Mock
     ) -> None:
         for deploy, group_name in ((False, ""), (True, "existing")):
-            self.platform.runbook = Mock()
+            self.platform.runbook = Mock(keep_environment="failed")
             self.platform.runbook.get_extended_runbook.return_value = (
                 AzurePlatformSchema(
                     credential=AzureCredentialSchema(
@@ -3368,7 +3425,7 @@ class Asr540IsolatedPlatformTestCase(TestCase):
             subscription_id="sub",
             isolated_shared_resources=True,
         )
-        platform.runbook = Mock()
+        platform.runbook = Mock(keep_environment="failed")
         platform.runbook.get_extended_runbook.return_value = runbook
         platform.credential = Mock()
         platform._log = Mock()

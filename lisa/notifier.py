@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Type, cast
 
 from lisa import schema
 from lisa.messages import MessageBase
-from lisa.util import InitializableMixin, constants, subclasses
+from lisa.util import InitializableMixin, LisaException, constants, subclasses
 from lisa.util.logger import get_logger
 from lisa.util.parallel import Task, TaskManager, run_in_parallel
 
@@ -135,25 +135,37 @@ def notify(message: MessageBase) -> None:
 
 def _notify(message: MessageBase) -> None:
     message_types = type(message).__mro__
+    errors = []
     for message_type in message_types:
         notifiers = _messages.get(message_type, [])
         for notifier in notifiers:
             notifier._modify_message(message)
 
         if notifiers:
-            run_in_parallel(
-                [
-                    partial(
-                        x._received_message,
-                        message=copy.deepcopy(message),
-                    )
-                    for x in notifiers
-                ],
-                aggregate_errors=_aggregate_errors,
-            )
+            try:
+                run_in_parallel(
+                    [
+                        partial(
+                            x._received_message,
+                            message=copy.deepcopy(message),
+                        )
+                        for x in notifiers
+                    ],
+                    aggregate_errors=_aggregate_errors,
+                )
+            except Exception as error:
+                if not _aggregate_errors:
+                    raise
+                errors.append(error)
         if message_type == MessageBase:
             # skip base class type: object
             break
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise LisaException(
+            "Notifier subscribers failed: " + "; ".join(str(error) for error in errors)
+        ) from errors[0]
 
 
 def flush_notifications() -> None:

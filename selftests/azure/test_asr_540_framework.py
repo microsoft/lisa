@@ -17,6 +17,7 @@ from lisa.messages import TestResultMessage, TestStatus
 from lisa.microsoft.testsuites.azure.asr_540_result import AsrTestResult
 from lisa.microsoft.testsuites.azure.asr_540_runner import AsrLisaRunner
 from lisa.microsoft.testsuites.azure.asr_540_runner import AsrRootRunner as RootRunner
+from lisa.microsoft.testsuites.azure.asr_540_runner import AsrRunHook
 from lisa.notifiers.text_result import TextResult, TextResultSchema
 from lisa.testsuite import TestResult
 from lisa.util import LisaException
@@ -159,10 +160,33 @@ class AsrTestSuiteTestCase(TestCase):
 
 
 class AsrExtensionWiringTestCase(TestCase):
+    def test_ordinary_filters_are_not_resolved_before_transformers(self) -> None:
+        builder = Mock()
+        builder.raw_data = {
+            "testcase": [{"type": "lisa", "criteria": {"name": "$(produced_later)"}}]
+        }
+        builder.partial_resolve.side_effect = LisaException("variable is unavailable")
+        self.assertIsNone(AsrRunHook().get_root_runner(builder))
+        builder.partial_resolve.assert_not_called()
+        builder.resolve.assert_not_called()
+
+    def test_platform_requires_explicit_case_visible_opt_in(self) -> None:
+        for value in (None, False, "false", ""):
+            runner = generate_runner()
+            runner._case_variables = {} if value is None else {"asr_540_enabled": value}
+            with patch(
+                "lisa.microsoft.testsuites.azure.asr_540_runner.AsrAzurePlatform"
+            ) as platform, self.assertRaisesRegex(LisaException, "case-visible"):
+                runner._load_platform()
+            platform.assert_not_called()
+
     def test_real_runbook_factories_are_scoped_to_asr(self) -> None:
         script = textwrap.dedent(
             r"""
             from pathlib import Path
+            from tempfile import TemporaryDirectory
+            import yaml
+            from selftests.azure.asr_540_test_data import runbook_data
             from lisa import commands, schema
             from lisa.parameter_parser.runbook import RunbookBuilder
             from lisa.platform_ import Platform
@@ -171,10 +195,10 @@ class AsrExtensionWiringTestCase(TestCase):
             from lisa.util import plugin_manager
             from lisa.util.subclasses import Factory
 
-            builder = RunbookBuilder.from_path(
-                Path("lisa", "microsoft", "runbook", "asr_540.yml"),
-                ["asr_540_enabled:true"],
-            )
+            directory = TemporaryDirectory()
+            path = Path(directory.name) / "asr.yml"
+            path.write_text(yaml.safe_dump(runbook_data()), encoding="utf-8")
+            builder = RunbookBuilder.from_path(path, ["asr_540_enabled:true"])
             runbook = builder.resolve()
             runbook.testcase = parse_testcase_filters(runbook.testcase_raw)
             root = plugin_manager.hook.get_root_runner(builder=builder)
@@ -186,7 +210,7 @@ class AsrExtensionWiringTestCase(TestCase):
             assert type(ordinary) is AzurePlatform
             runner = Factory(BaseRunner).create_by_type_name(
                 "asr_540", runbook_builder=builder, runbook=runbook,
-                index=0, case_variables={},
+                index=0, case_variables={"asr_540_enabled": True},
             )
             assert runner.test_result_type.__name__ == "AsrTestResult"
             assert type(runner._load_platform()).__name__ == "AsrAzurePlatform"
@@ -207,6 +231,53 @@ class AsrExtensionWiringTestCase(TestCase):
 
 
 class RootRunnerCleanupTestCase(TestCase):
+    def test_first_signal_in_nested_runner_close_defers_to_root_cleanup(self) -> None:
+        script = textwrap.dedent(
+            """
+            import signal
+            from unittest.mock import MagicMock, patch
+            from lisa.microsoft.testsuites.azure.asr_540_runner import (
+                AsrRootRunner, AsrLisaRunner, _cancel_on_sigint,
+            )
+            root = AsrRootRunner(MagicMock())
+            root._log = MagicMock()
+            first = object.__new__(AsrLisaRunner)
+            events = []
+            def close():
+                signal.raise_signal(signal.SIGINT)
+                events.append("first-after-signal")
+            first._close_asr = close
+            second = MagicMock(id="second")
+            second.close.side_effect = lambda: events.append("second")
+            root._runners = [first, second]
+            with patch(
+                "lisa.microsoft.testsuites.azure.asr_540_runner.flush_notifications"
+            ), patch(
+                "lisa.microsoft.testsuites.azure.asr_540_runner.transformer.run",
+                side_effect=lambda *args: events.append("transformer"),
+            ):
+                try:
+                    with _cancel_on_sigint():
+                        root._cleanup()
+                except KeyboardInterrupt:
+                    pass
+                else:
+                    raise AssertionError("Deferred signal was not propagated")
+            assert events == ["first-after-signal", "second", "transformer"], events
+            assert root._runners == []
+            print("Nested runner close verified")
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("Nested runner close verified", result.stdout + result.stderr)
+
     @patch("lisa.microsoft.testsuites.azure.asr_540_runner.transformer.run")
     @patch("lisa.microsoft.testsuites.azure.asr_540_runner.flush_notifications")
     def test_notifier_failure_preserves_close_errors_and_runs_transformers(

@@ -28,6 +28,34 @@ from lisa.util.parallel import Task, TaskManager
 
 
 class NotifierFailureTestCase(TestCase):
+    def test_aggregate_errors_service_base_message_subscribers(self) -> None:
+        specific = Mock()
+        specific._received_message.side_effect = LisaException("specific failure")
+        base = Mock()
+        base._received_message.side_effect = LisaException("base failure")
+        last = Mock()
+        with patch.object(
+            notifier,
+            "_messages",
+            {TestResultMessage: [specific], MessageBase: [base, last]},
+        ), self.assertRaises(LisaException) as raised:
+            notifier._notify(TestResultMessage())
+        self.assertIn("specific failure", str(raised.exception))
+        self.assertIn("base failure", str(raised.exception))
+        last._received_message.assert_called_once()
+
+    def test_normal_notifier_errors_keep_fail_fast_behavior(self) -> None:
+        specific = Mock()
+        specific._received_message.side_effect = LisaException("specific failure")
+        base = Mock()
+        with patch.object(notifier, "_aggregate_errors", False), patch.object(
+            notifier,
+            "_messages",
+            {TestResultMessage: [specific], MessageBase: [base]},
+        ), self.assertRaisesRegex(LisaException, "specific failure"):
+            notifier._notify(TestResultMessage())
+        base._received_message.assert_not_called()
+
     def setUp(self) -> None:
         scope = patch.object(notifier, "_aggregate_errors", True)
         scope.start()

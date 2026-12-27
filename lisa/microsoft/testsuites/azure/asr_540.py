@@ -479,13 +479,13 @@ class _RequestLoggingPolicy(SansIOHTTPPolicy):  # type: ignore[misc]
     def on_request(self, request: Any) -> None:
         request.context["asr_http_started"] = time.monotonic()
         http = request.http_request
-        if http.method == "POST":
+        if http.method in ("GET", "POST"):
             check_cancelled()
             deadline = request.context.get("asr_deadline")
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise LisaException("Timed out submitting Azure Run Command")
+                    raise LisaException("Timed out dispatching Azure Run Command")
                 options = request.context.options
                 for timeout in ("connection_timeout", "read_timeout"):
                     options[timeout] = min(options.get(timeout, 60), 60, remaining)
@@ -887,9 +887,16 @@ class _Scenario:
                 "tested_kernel": self.kernel,
                 "phases": self.events,
             }
-            (self.source.local_log_path / "asr_540.json").write_text(
-                json.dumps(report, indent=2), encoding="utf-8"
-            )
+            try:
+                (self.source.local_log_path / "asr_540.json").write_text(
+                    json.dumps(report, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                if event.get("status") == "passed":
+                    raise
+                self.log.exception(
+                    "ASR report write failed; preserving the original phase failure"
+                )
 
     def _vm(self, vm_id: str) -> Dict[str, Any]:
         return self.arm.get(vm_id, _COMPUTE_VERSION)
