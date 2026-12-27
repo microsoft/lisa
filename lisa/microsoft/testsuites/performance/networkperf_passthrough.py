@@ -934,15 +934,15 @@ class NetworkPerformance(TestSuite):
         device = route["dev"]
         if device == interface_name:
             raise LisaException(f"Cannot use management NIC {device} for passthrough")
-        if str(route.get("table")) == "10333":
+        # Dedicated table for preserving the management SSH route.
+        ssh_route_table = "10333"
+        if str(route.get("table")) == ssh_route_table:
             return
-        gateway = (
-            f" via {ip_address(route['gateway'])}" if "gateway" in route else ""
-        )
+        gateway = f" via {ip_address(route['gateway'])}" if "gateway" in route else ""
         node.execute(
             f"ip -4 route add {peer}/32{gateway} dev {shlex.quote(device)}"
-            " table 10333 && "
-            f"ip -4 rule add from {local}/32 to {peer}/32 lookup 10333",
+            f" table {ssh_route_table} && "
+            f"ip -4 rule add from {local}/32 to {peer}/32 lookup {ssh_route_table}",
             shell=True,
             sudo=True,
             expected_exit_code=0,
