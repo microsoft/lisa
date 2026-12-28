@@ -374,12 +374,14 @@ class TestResult:
 
             self.information["environment"] = self.environment.name
         vm_size = self.information.get("vmsize")
+        vm_size_normalized = False
         if (
             result_message.status == TestResult.status.SKIPPED
             and isinstance(vm_size, str)
             and len(vm_size.split(",")) > 1
         ):
             self.information["vmsize"] = "NotAssigned"
+            vm_size_normalized = True
         result_message.information.update(self.information)
         result_message.message = self.message[0:2048] if self.message else ""
         result_message.name = self.runtime_data.metadata.name
@@ -388,6 +390,24 @@ class TestResult:
         result_message.suite_full_name = self.runtime_data.metadata.suite.full_name
         result_message.stacktrace = stacktrace
 
+        reported_vm_size = result_message.information.get("vmsize")
+        image = result_message.information.get("image")
+        image_summary = image[:160] if isinstance(image, str) else type(image).__name__
+        if result_message.status == TestResult.status.SKIPPED or (
+            isinstance(vm_size, str) and len(vm_size) > 100
+        ):
+            self.log.debug(
+                "sending result notification: "
+                f"id={result_message.id_}, name={result_message.name}, "
+                f"status={result_message.status.name}, image={image_summary!r}, "
+                f"input_vmsize_type={type(vm_size).__name__}, "
+                f"input_vmsize_length="
+                f"{len(vm_size) if isinstance(vm_size, str) else -1}, "
+                f"vmsize_normalized={vm_size_normalized}, "
+                f"reported_vmsize_type={type(reported_vm_size).__name__}, "
+                f"reported_vmsize_length="
+                f"{len(reported_vm_size) if isinstance(reported_vm_size, str) else -1}"
+            )
         notifier.notify(result_message)
 
     @retry(exceptions=FileExistsError, tries=30, delay=0.1)  # type: ignore
