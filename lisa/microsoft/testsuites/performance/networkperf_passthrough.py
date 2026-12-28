@@ -940,6 +940,11 @@ class NetworkPerformance(TestSuite):
                 "fi'"
             )
 
+        # The runner checks the parent environment when the node is a guest.
+        dirty_node: Optional[Node] = node
+        while dirty_node is not None:
+            dirty_node.mark_dirty()
+            dirty_node = dirty_node.parent
         node.tools[Ip].preserve_ssh_route(interface_name)
         self._install_dhclient_scripts(node, config_script)
 
