@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
+import shlex
 from typing import Dict, List, Optional, Type, cast
 
 from assertpy import assert_that
@@ -14,6 +16,10 @@ from lisa.tools import Cat
 from lisa.tools.start_configuration import StartConfiguration
 from lisa.tools.whoami import Whoami
 from lisa.util import LisaException, find_group_in_lines, find_patterns_in_lines
+
+# A dedicated table outside Linux's built-in tables keeps the SSH host route
+# separate from the DHCP-managed routes in the main table.
+_SSH_ROUTE_TABLE = "10333"
 
 
 class IpInfo:
@@ -509,6 +515,54 @@ class Ip(Tool):
             )
         assert_that(dev_match.groups()).is_length(1)
         return dev_match.group(1), dev_match.group()
+
+    def preserve_ssh_route(self, passthrough_interface: str) -> None:
+        """Pin IPv4 SSH replies before configuring the passthrough interface."""
+        connection = self.node.execute(
+            'printf "%s" "${SSH_CONNECTION:?missing management SSH connection}"',
+            shell=True,
+            expected_exit_code=0,
+        ).stdout.split()
+        peer, local = (
+            ipaddress.ip_address(connection[0]),
+            ipaddress.ip_address(connection[2]),
+        )
+        if peer.version != 4:
+            return
+
+        result = self.run(
+            f"-j -4 route get {peer} from {local}",
+            force_run=True,
+            expected_exit_code=0,
+        )
+        (route,) = json.loads(result.stdout)
+        device = route["dev"]
+        if device == passthrough_interface:
+            raise LisaException(f"Cannot use management NIC {device} for passthrough")
+        if str(route.get("table")) == _SSH_ROUTE_TABLE:
+            return
+
+        gateway = (
+            f" via {ipaddress.ip_address(route['gateway'])}"
+            if "gateway" in route
+            else ""
+        )
+        self.run(
+            f"-4 route add {peer}/32{gateway} dev {shlex.quote(device)}"
+            f" table {_SSH_ROUTE_TABLE}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Cannot add management SSH host route",
+        )
+        # Match both addresses so traffic from the passthrough IP is unaffected.
+        self.run(
+            f"-4 rule add from {local}/32 to {peer}/32 lookup {_SSH_ROUTE_TABLE}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Cannot add management SSH routing rule",
+        )
 
     def add_route_to(self, dest: str, via: str, dev: str) -> None:
         # Add a route to a specific destination (prefix or ip addr)
