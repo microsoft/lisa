@@ -271,8 +271,9 @@ class _Arm:
             cancellable=self._cleanup_deadline is None,
         )
 
-    def _check_cancelled(self) -> None:
-        if self._cleanup_deadline is None:
+    def _check_cancelled(self, method: str = "GET") -> None:
+        # Finish polling accepted cleanup operations, but never start new mutations.
+        if self._cleanup_deadline is None or method not in ("GET", "HEAD"):
             check_cancelled()
 
     def request(
@@ -296,7 +297,7 @@ class _Arm:
         client_request_id = str(uuid.uuid4())
         attempt = 0
         while True:
-            self._check_cancelled()
+            self._check_cancelled(method)
             if time.monotonic() >= deadline:
                 raise LisaException("Timed out waiting for ARM request")
             token = self.platform.credential.get_token(f"{self.endpoint}/.default")
@@ -307,7 +308,7 @@ class _Arm:
             started = time.monotonic()
             self._log_http("request", method, url, client_request_id, attempt=attempt)
             try:
-                self._check_cancelled()
+                self._check_cancelled(method)
                 response = self.session.request(
                     method,
                     url,

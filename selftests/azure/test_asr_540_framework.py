@@ -21,6 +21,7 @@ from lisa.microsoft.testsuites.azure.asr_540_runner import AsrRunHook
 from lisa.notifiers.text_result import TextResult, TextResultSchema
 from lisa.testsuite import TestResult
 from lisa.util import LisaException
+from lisa.variable import VariableEntry
 from selftests import test_testsuite as suite_test_helpers
 from selftests.runners.test_lisa_runner import (
     generate_runner as _generate_ordinary_runner,
@@ -29,7 +30,9 @@ from selftests.runners.test_lisa_runner import (
 
 def generate_runner() -> AsrLisaRunner:
     runner = _generate_ordinary_runner()
-    return AsrLisaRunner(runner._runbook_builder, runner._runbook, 0, {})
+    return AsrLisaRunner(
+        runner._runbook_builder, runner._runbook, 0, {}, approved_root=True
+    )
 
 
 class AsrTestSuiteTestCase(TestCase):
@@ -165,10 +168,119 @@ class AsrExtensionWiringTestCase(TestCase):
         builder.raw_data = {
             "testcase": [{"type": "lisa", "criteria": {"name": "$(produced_later)"}}]
         }
+        builder.variables = {}
         builder.partial_resolve.side_effect = LisaException("variable is unavailable")
         self.assertIsNone(AsrRunHook().get_root_runner(builder))
         builder.partial_resolve.assert_not_called()
         builder.resolve.assert_not_called()
+
+    def test_variable_resolved_types_select_and_validate_the_asr_root(self) -> None:
+        builder = Mock()
+        builder.raw_data = {"testcase": [{"type": "$(runner_type)"}]}
+        builder.variables = {"runner_type": VariableEntry("runner_type", "asr_540")}
+        builder.partial_resolve.return_value = [{"type": "asr_540"}]
+        builder.resolve.return_value.transformer = []
+        self.assertIs(RootRunner, AsrRunHook().get_root_runner(builder))
+        builder.partial_resolve.return_value.append({"type": "lisa"})
+        with self.assertRaisesRegex(LisaException, "mix runner"):
+            AsrRunHook().get_root_runner(builder)
+        builder.partial_resolve.return_value = [{"type": "asr_540"}]
+        builder.resolve.return_value.transformer = [Mock()]
+        with self.assertRaisesRegex(LisaException, "transformers"):
+            AsrRunHook().get_root_runner(builder)
+
+    def test_unresolved_ordinary_runner_types_can_wait_for_transformers(self) -> None:
+        builder = Mock()
+        builder.raw_data = {"testcase": [{"type": "$(produced_later)"}]}
+        builder.variables = {}
+        self.assertIsNone(AsrRunHook().get_root_runner(builder))
+        builder.partial_resolve.assert_not_called()
+        builder.resolve.assert_not_called()
+
+    def test_ordinary_root_cannot_allocate_an_expanded_asr_runner(self) -> None:
+        ordinary = _generate_ordinary_runner()
+        runner = AsrLisaRunner(
+            ordinary._runbook_builder,
+            ordinary._runbook,
+            0,
+            {"asr_540_enabled": True},
+        )
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540_runner.AsrAzurePlatform"
+        ) as platform, self.assertRaisesRegex(LisaException, "lifecycle root"):
+            runner._load_platform()
+        platform.assert_not_called()
+
+    def test_expanded_asr_runbooks_recheck_mixing_and_transformers(self) -> None:
+        root = object.__new__(RootRunner)
+        builder = Mock()
+        for filters, transformers in (
+            ([{"type": "lisa"}], []),
+            ([{"type": "asr_540"}, {"type": "lisa"}], []),
+            ([{"type": "asr_540"}], [Mock()]),
+        ):
+            with self.subTest(filters=filters, transformers=transformers):
+                builder.resolve.return_value.testcase_raw = filters
+                builder.resolve.return_value.transformer = transformers
+                with patch(
+                    "lisa.microsoft.testsuites.azure.asr_540_runner.Factory"
+                ) as factory, self.assertRaisesRegex(
+                    LisaException, "mix runner|transformers"
+                ):
+                    next(root._generate_runners(builder, {}))
+                factory.assert_not_called()
+
+    def test_combinator_cannot_run_a_new_transformer_before_validation(self) -> None:
+        root = object.__new__(RootRunner)
+        root._log = Mock()
+        builder = Mock()
+        builder.raw_data = {"combinator": {}}
+        builder.variables = {}
+        builder.resolve.return_value.transformer = []
+        builder.derive.return_value.resolve.return_value.transformer = [Mock()]
+        root._runbook_builder = builder
+        combinator = Mock()
+        combinator.fetch.side_effect = [{}, None]
+        with patch(
+            "lisa.runner.Factory.create_by_runbook", return_value=combinator
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540_runner.transformer.run"
+        ) as transform, self.assertRaisesRegex(
+            LisaException, "transformers"
+        ):
+            list(root._fetch_runners())
+        transform.assert_not_called()
+
+    def test_combinator_expansion_grants_root_approval_only_to_asr(self) -> None:
+        root = object.__new__(RootRunner)
+        root._log = Mock()
+        root._runners = []
+        root._runner_count = 0
+        builder = Mock()
+        builder.raw_data = {"combinator": {}}
+        builder.variables = {}
+        builder.resolve.return_value.transformer = []
+        builder.derive.return_value.resolve.return_value = Mock(
+            transformer=[], testcase_raw=[{"type": "asr_540"}]
+        )
+        root._runbook_builder = builder
+        variables = {
+            "asr_540_enabled": VariableEntry(
+                "asr_540_enabled", True, is_case_visible=True
+            )
+        }
+        combinator = Mock()
+        combinator.fetch.side_effect = [variables, None]
+        with patch(
+            "lisa.runner.Factory.create_by_runbook", return_value=combinator
+        ), patch("lisa.runner.Factory.create_by_type_name") as create:
+            self.assertEqual([create.return_value], list(root._fetch_runners()))
+        builder.derive.assert_called_once_with(variables=variables)
+        self.assertTrue(create.call_args.kwargs["approved_root"])
+        self.assertEqual(
+            {"asr_540_enabled": True}, create.call_args.kwargs["case_variables"]
+        )
+        create.return_value.initialize.assert_called_once()
 
     def test_platform_requires_explicit_case_visible_opt_in(self) -> None:
         for value in (None, False, "false", ""):
@@ -197,7 +309,12 @@ class AsrExtensionWiringTestCase(TestCase):
 
             directory = TemporaryDirectory()
             path = Path(directory.name) / "asr.yml"
-            path.write_text(yaml.safe_dump(runbook_data()), encoding="utf-8")
+            data = runbook_data()
+            data["variable"].append(
+                {"name": "runner_type", "value": "asr_540"}
+            )
+            data["testcase"][0]["type"] = "$(runner_type)"
+            path.write_text(yaml.safe_dump(data), encoding="utf-8")
             builder = RunbookBuilder.from_path(path, ["asr_540_enabled:true"])
             runbook = builder.resolve()
             runbook.testcase = parse_testcase_filters(runbook.testcase_raw)
@@ -211,6 +328,7 @@ class AsrExtensionWiringTestCase(TestCase):
             runner = Factory(BaseRunner).create_by_type_name(
                 "asr_540", runbook_builder=builder, runbook=runbook,
                 index=0, case_variables={"asr_540_enabled": True},
+                approved_root=True,
             )
             assert runner.test_result_type.__name__ == "AsrTestResult"
             assert type(runner._load_platform()).__name__ == "AsrAzurePlatform"
@@ -563,7 +681,8 @@ class RootRunnerCleanupTestCase(TestCase):
         root._runner_count = 0
         root._log = MagicMock()
         root._runbook_builder = MagicMock()
-        root._runbook_builder.resolve.return_value.testcase_raw = [{"type": "lisa"}]
+        root._runbook_builder.resolve.return_value.testcase_raw = [{"type": "asr_540"}]
+        root._runbook_builder.resolve.return_value.transformer = []
         runner = generate_runner()
         platform = MagicMock()
         platform.type_name.return_value = "azure"

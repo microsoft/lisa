@@ -12,6 +12,7 @@ from dataclasses_json import dataclass_json
 
 from lisa import messages, notifier, schema, transformer
 from lisa.action import Action
+from lisa.combinator import Combinator
 from lisa.environment import Environment
 from lisa.messages import TestResultMessageBase, TestStatus
 from lisa.microsoft.testsuites.azure.asr_540_platform import ASR_AZURE, AsrAzurePlatform
@@ -158,17 +159,42 @@ class AsrRootRunner(RootRunner):
             else:
                 self.exit_code = 0
 
+    def _fetch_runners(self) -> Iterator[BaseRunner]:
+        builder = self._runbook_builder
+        runbook = builder.resolve(builder.variables)
+        if runbook.transformer:
+            raise LisaException("ASR lifecycle runs do not support transformers")
+        if runbook.combinator:
+            combinator = Factory[Combinator](Combinator).create_by_runbook(
+                runbook.combinator
+            )
+            del builder.raw_data[constants.COMBINATOR]
+            combinator.initialize()
+            while True:
+                variables = combinator.fetch(builder.variables)
+                if variables is None:
+                    break
+                expanded = builder.derive(variables=variables)
+                # Validate expansions before any unsupported transformer can run.
+                yield from self._generate_runners(expanded, variables)
+        else:
+            yield from self._generate_runners(builder, builder.variables)
+
     def _generate_runners(
         self, runbook_builder: RunbookBuilder, variables: Dict[str, VariableEntry]
     ) -> Iterator[BaseRunner]:
         # group filters by runner type
         runbook = runbook_builder.resolve(variables=variables)
+        if runbook.transformer:
+            raise LisaException("ASR lifecycle runs do not support transformers")
         case_variables = get_case_variables(variables)
         runner_filters: Dict[str, List[schema.BaseTestCaseFilter]] = {}
         for raw_filter in runbook.testcase_raw:
             # by default run all filtered cases unless 'enable' is specified as false
             filter_ = schema.load_by_type(schema.BaseTestCaseFilter, raw_filter)
             if filter_.enabled:
+                if filter_.type != ASR_RUNNER:
+                    raise LisaException("ASR lifecycle runs cannot mix runner types")
                 raw_filters: List[schema.BaseTestCaseFilter] = runner_filters.get(
                     filter_.type, []
                 )
@@ -193,6 +219,7 @@ class AsrRootRunner(RootRunner):
                 runbook=runbook,
                 index=self._runner_count,
                 case_variables=case_variables,
+                approved_root=True,
             )
             self._runners.append(runner)
             self._runner_count += 1
@@ -295,11 +322,25 @@ class AsrRootRunner(RootRunner):
 class AsrLisaRunner(LisaRunner):
     test_result_type = AsrTestResult
 
+    def __init__(
+        self,
+        runbook_builder: RunbookBuilder,
+        runbook: schema.Runbook,
+        index: int,
+        case_variables: Dict[str, Any],
+        *,
+        approved_root: bool = False,
+    ) -> None:
+        super().__init__(runbook_builder, runbook, index, case_variables)
+        self._approved_root = approved_root
+
     @classmethod
     def type_name(cls) -> str:
         return ASR_RUNNER
 
     def _load_platform(self) -> Platform:
+        if not self._approved_root:
+            raise LisaException("ASR runner requires the ASR lifecycle root")
         if str(self._case_variables.get("asr_540_enabled", "")).lower() != "true":
             raise LisaException("ASR requires case-visible asr_540_enabled=true")
         if (
@@ -372,7 +413,19 @@ class AsrRunHook:
     @hookimpl
     def get_root_runner(self, builder: RunbookBuilder) -> Optional[Type[RootRunner]]:
         raw_filters = builder.raw_data.get(constants.TESTCASE, []) or []
-        if not any(item.get("type") == ASR_RUNNER for item in raw_filters):
+        runner_types = []
+        for item in raw_filters:
+            try:
+                runner_types.append(
+                    replace_variables(
+                        item.get("type", constants.TESTCASE_TYPE_LISA),
+                        builder.variables,
+                    )
+                )
+            except LisaException:
+                # Ordinary transformers may supply these variables later.
+                continue
+        if ASR_RUNNER not in runner_types:
             return None
         filters = builder.partial_resolve(constants.TESTCASE) or []
         active = [item for item in filters if item.get("enabled", True)]

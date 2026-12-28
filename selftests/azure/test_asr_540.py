@@ -313,11 +313,14 @@ class Asr540SettingsTestCase(TestCase):
                 root._runners = []
                 root._runner_count = 0
                 builder = Mock()
-                builder.resolve.return_value = Mock(testcase_raw=resolved["testcase"])
+                builder.resolve.return_value = Mock(
+                    testcase_raw=resolved["testcase"], transformer=[]
+                )
                 with patch("lisa.runner.Factory.create_by_type_name") as create:
                     runners = list(root._generate_runners(builder, variables))
                 self.assertEqual(int(enabled), len(runners))
                 if enabled:
+                    self.assertTrue(create.call_args.kwargs["approved_root"])
                     selected = select_testcases(
                         filters=builder.resolve.return_value.testcase,
                         init_cases=[metadata],
@@ -449,18 +452,16 @@ class Asr540ArmTestCase(TestCase):
     def test_cancellation_during_token_acquisition_never_submits(
         self, cancelled: Mock
     ) -> None:
-        cancelled.side_effect = [None, LisaException("cancelled")]
-        with self.assertRaisesRegex(LisaException, "cancelled"):
-            self.arm.request("POST", "/test")
-        self.arm.platform.credential.get_token.assert_called_once()
-        self.arm.session.request.assert_not_called()
-        cancelled.reset_mock(side_effect=True)
-        cancelled.side_effect = LisaException("cancelled")
-        self.arm.session.request.return_value = _response(200, {})
-        with self.arm.cleanup_mode():
-            self.arm.request("POST", "/test")
-        cancelled.assert_not_called()
-        self.arm.session.request.assert_called_once()
+        for cleanup in (False, True):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(cleanup=cleanup, method=method):
+                    cancelled.side_effect = [None, LisaException("cancelled")]
+                    self.arm.platform.credential.get_token.reset_mock()
+                    with self.arm.cleanup_mode() if cleanup else nullcontext():
+                        with self.assertRaisesRegex(LisaException, "cancelled"):
+                            self.arm.request(method, "/test")
+                    self.arm.platform.credential.get_token.assert_called_once()
+                    self.arm.session.request.assert_not_called()
 
     def setUp(self) -> None:
         sleeper = patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
@@ -989,7 +990,6 @@ class Asr540ArmTestCase(TestCase):
 
     @patch(
         "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
-        side_effect=LisaException("Tasks are cancelled"),
     )
     def test_cleanup_polling_has_a_shared_deadline(self, cancelled: Mock) -> None:
         self.arm.timeout = 1
@@ -1016,7 +1016,8 @@ class Asr540ArmTestCase(TestCase):
                     self.arm.get("/another-resource")
         self.assertEqual(1, self.arm.session.request.call_count)
         self.assertEqual(1, clock[0])
-        cancelled.assert_not_called()
+        self.assertEqual(2, cancelled.call_count)
+        cancelled.side_effect = LisaException("Tasks are cancelled")
         with self.assertRaisesRegex(LisaException, "cancelled"):
             self.arm.get("/test")
 
@@ -2436,10 +2437,9 @@ class Asr540ScenarioTestCase(TestCase):
 
     @patch(
         "lisa.microsoft.testsuites.azure.asr_540.check_cancelled",
-        side_effect=[None, LisaException("Tasks are cancelled")],
     )
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
-    def test_cancellation_still_cleans_test_failover_protection_and_group(
+    def test_cancellation_finishes_accepted_cleanup_but_retains_other_resources(
         self, sleep: Mock, cancelled: Mock
     ) -> None:
         platform = Mock()
@@ -2450,29 +2450,38 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.protection_started = True
         self.scenario.recovery_rg_created = True
         self.scenario.recovery_rg = "/owned-rg"
+        interrupted = [False]
+
+        def check() -> None:
+            if interrupted[0]:
+                raise LisaException("Tasks are cancelled")
+
+        cancelled.side_effect = check
         accepted = _response(202, {}, {"Location": "https://management.azure.com/op"})
         running = _response(200, {"status": "InProgress"})
         succeeded = _response(200, {"status": "Succeeded"})
-        self.scenario.arm.session.request.side_effect = [
-            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
-            _response(
-                200, {"properties": {"allowedOperations": ["TestFailoverCleanup"]}}
-            ),
-            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
-            accepted,
-            running,
-            succeeded,
-            accepted,
-            running,
-            succeeded,
-            _response(404, {}),
-            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
-            _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
-            accepted,
-            running,
-            succeeded,
-        ]
-        self.scenario._cleanup()
+        responses = iter(
+            [
+                _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
+                _response(
+                    200, {"properties": {"allowedOperations": ["TestFailoverCleanup"]}}
+                ),
+                _response(200, {"tags": {"lisa-asr-540-run": "run"}}),
+                accepted,
+                running,
+                succeeded,
+            ]
+        )
+
+        def send(method: str, *args: Any, **kwargs: Any) -> Mock:
+            response = next(responses)
+            if method == "POST":
+                interrupted[0] = True
+            return response
+
+        self.scenario.arm.session.request.side_effect = send
+        with self.assertRaisesRegex(LisaException, "resources retained.*cancelled"):
+            self.scenario._cleanup()
         mutations = [
             (call.args[0], call.args[1].split("?")[0])
             for call in self.scenario.arm.session.request.call_args_list
@@ -2482,13 +2491,11 @@ class Asr540ScenarioTestCase(TestCase):
         self.assertEqual(
             [
                 ("POST", endpoint + self.scenario.item_id + "/testFailoverCleanup"),
-                ("POST", endpoint + self.scenario.item_id + "/remove"),
-                ("DELETE", endpoint + "/owned-rg"),
             ],
             mutations,
         )
-        self.assertEqual(6, sleep.call_count)
-        cancelled.assert_called_once()
+        self.assertEqual(6, self.scenario.arm.session.request.call_count)
+        self.assertEqual(2, sleep.call_count)
         with self.assertRaisesRegex(LisaException, "cancelled"):
             self.scenario.arm.get("/test")
 
@@ -2685,6 +2692,23 @@ class Asr540ScenarioTestCase(TestCase):
 
 
 class Asr540IsolatedPlatformTestCase(TestCase):
+    def test_disk_size_error_does_not_modify_or_redeploy_an_isolated_group(
+        self,
+    ) -> None:
+        self.platform._bump_osdisk_size_in_parameters = Mock(return_value=True)
+        self.platform._deploy = Mock()
+        error = (
+            "The specified disk size 30 GB is smaller than the size of the "
+            "corresponding disk in the VM image: 64 GB."
+        )
+        self.assertFalse(
+            self.platform._maybe_retry_with_bumped_osdisk_size(
+                error, "eastus", {}, Mock(), Mock(), 1
+            )
+        )
+        self.platform._bump_osdisk_size_in_parameters.assert_not_called()
+        self.platform._deploy.assert_not_called()
+
     def test_isolated_sdk_deletes_retain_on_authentication_cancellation(self) -> None:
         for group in ("source", "bootstrap"):
             self._assert_isolated_sdk_delete(group, "authentication")

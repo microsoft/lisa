@@ -175,6 +175,18 @@ class AsrAzurePlatform(AzurePlatform):
         ):
             self._isolated_preparation_failures.add(name)
 
+    def _maybe_retry_with_bumped_osdisk_size(
+        self,
+        error_message: str,
+        location: str,
+        deployment_parameters: Dict[str, Any],
+        log: Logger,
+        environment: Environment,
+        attempt: int,
+    ) -> bool:
+        # Surface the required size instead of redeploying into the same group.
+        return False
+
     def _delete_environment(self, environment: Environment, log: Logger) -> None:
         name = azure_platform.get_environment_context(environment).resource_group_name
         if name and not self._azure_runbook.dry_run:
