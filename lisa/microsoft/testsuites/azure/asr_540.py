@@ -413,6 +413,24 @@ class _Arm:
             resource = page.get("nextLink", "")
         return values
 
+    def _wait_deleted(self, resource: str, version: str, deadline: float) -> None:
+        for attempt in range(4):
+            response = self.request(
+                "GET",
+                resource,
+                version=version,
+                allow_missing=True,
+                deadline=deadline,
+            )
+            if response.status_code == 404:
+                return
+            if attempt < 3:
+                self._sleep(max(15, _retry_after(response.headers)), deadline)
+        raise LisaException(
+            "ARM DELETE polling endpoint disappeared but resource still exists "
+            f"after 3 retries: {resource.split('?')[0]}"
+        )
+
     def operation(
         self,
         method: str,
@@ -438,7 +456,17 @@ class _Arm:
             def complete() -> bool:
                 nonlocal response
                 self._sleep(_retry_after(response.headers), deadline)
-                response = self.request("GET", polling_url, version=version)
+                response = self.request(
+                    "GET",
+                    polling_url,
+                    version=version,
+                    allow_missing=method == "DELETE",
+                    deadline=deadline,
+                )
+                if response.status_code == 404:
+                    # Deleting a vault can remove its own operation-status endpoint.
+                    self._wait_deleted(resource, version, deadline)
+                    return True
                 if response.status_code == 204:
                     return not async_operation_url and not resource_poll
                 if not response.content:

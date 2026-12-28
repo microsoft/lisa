@@ -550,6 +550,167 @@ class Asr540ArmTestCase(TestCase):
         with self.assertRaisesRegex(LisaException, "TestFailure"):
             self.arm.operation("POST", "/test")
 
+    def test_missing_delete_poll_requires_confirmed_resource_absence(self) -> None:
+        for header in ("Azure-AsyncOperation", "Location"):
+            with self.subTest(header=header):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = [
+                    _response(202, {}, {header: "https://management.azure.com/op"}),
+                    _response(404, {}),
+                    _response(404, {}),
+                ]
+                self.arm.operation("DELETE", _VAULT, version="vault-version")
+                calls = self.arm.session.request.call_args_list
+                self.assertEqual(["DELETE", "GET", "GET"], [c.args[0] for c in calls])
+                self.assertEqual(
+                    f"https://management.azure.com{_VAULT}?api-version=vault-version",
+                    calls[-1].args[1],
+                )
+
+    def test_delete_verification_retries_reads_with_delays_not_the_delete(self) -> None:
+        clock = [0.0]
+        self.arm.timeout = 300
+        responses = iter(
+            [
+                _response(202, {}, {"Location": "https://management.azure.com/op"}),
+                _response(404, {}),
+                _response(200, {}, {"Retry-After": "0"}),
+                _response(
+                    200,
+                    {"properties": {"provisioningState": "Deleting"}},
+                    {"Retry-After": "30"},
+                ),
+                _response(404, {}),
+            ]
+        )
+        sent_at = []
+
+        def send(*args: Any, **kwargs: Any) -> Mock:
+            sent_at.append(clock[0])
+            return next(responses)
+
+        self.arm.session.request.side_effect = send
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            self.arm.operation("DELETE", _VAULT)
+        self.assertEqual([0, 15, 15, 30, 60], sent_at)
+        self.assertEqual(
+            ["DELETE", "GET", "GET", "GET", "GET"],
+            [c.args[0] for c in self.arm.session.request.call_args_list],
+        )
+
+    def test_delete_verification_fails_after_three_delayed_retries(self) -> None:
+        self.arm.timeout = 300
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            _response(404, {}),
+            *[_response(200, {}) for _ in range(4)],
+        ]
+        with patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep") as sleep:
+            with self.assertRaisesRegex(LisaException, "still exists after 3 retries"):
+                self.arm.operation("DELETE", _VAULT)
+        self.assertEqual(6, self.arm.session.request.call_count)
+        self.assertEqual([15, 15, 15, 15], [c.args[0] for c in sleep.call_args_list])
+
+    def test_delete_verification_respects_the_shared_cleanup_deadline(self) -> None:
+        clock = [0.0]
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            _response(404, {}),
+            _response(200, {}),
+        ]
+        with patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.monotonic",
+            side_effect=lambda: clock[0],
+        ), patch(
+            "lisa.microsoft.testsuites.azure.asr_540.time.sleep",
+            side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ):
+            with self.arm.cleanup_mode():
+                clock[0] = 40
+                with self.assertRaisesRegex(LisaException, "remaining budget"):
+                    self.arm.operation("DELETE", _VAULT)
+        self.assertEqual(55, clock[0])
+        self.assertEqual(3, self.arm.session.request.call_count)
+        self.assertEqual(5, self.arm.session.request.call_args.kwargs["timeout"])
+
+    def test_missing_status_does_not_mask_non_delete_or_rejected_delete(self) -> None:
+        for method in ("POST", "PUT", "PATCH"):
+            with self.subTest(method=method):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = [
+                    _response(202, {}, {"Location": "https://management.azure.com/op"}),
+                    _response(404, {}),
+                ]
+                with self.assertRaisesRegex(LisaException, r"ARM GET.*404"):
+                    self.arm.operation(method, _VAULT)
+                self.assertEqual(2, self.arm.session.request.call_count)
+        self.arm.session.request.reset_mock()
+        self.arm.session.request.side_effect = [_response(404, {})]
+        with self.assertRaisesRegex(LisaException, r"ARM DELETE.*404"):
+            self.arm.operation("DELETE", _VAULT)
+        self.arm.session.request.assert_called_once()
+
+    def test_delete_verification_does_not_mask_permissions_or_failed_operations(
+        self,
+    ) -> None:
+        for code in (401, 403):
+            with self.subTest(code=code):
+                self.arm.session.request.reset_mock()
+                self.arm.session.request.side_effect = [
+                    _response(202, {}, {"Location": "https://management.azure.com/op"}),
+                    _response(404, {}),
+                    _response(code, {}),
+                ]
+                with self.assertRaisesRegex(LisaException, f"ARM GET.*{code}"):
+                    self.arm.operation("DELETE", _VAULT)
+                self.assertEqual(3, self.arm.session.request.call_count)
+        self.arm.session.request.reset_mock()
+        self.arm.session.request.side_effect = [
+            _response(202, {}, {"Location": "https://management.azure.com/op"}),
+            _response(200, {"status": "Failed", "error": {"code": "DeleteFailed"}}),
+        ]
+        with self.assertRaisesRegex(LisaException, "DeleteFailed"):
+            self.arm.operation("DELETE", _VAULT)
+        self.assertEqual(2, self.arm.session.request.call_count)
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.check_cancelled")
+    def test_accepted_cleanup_delete_can_be_verified_after_cancellation(
+        self, cancelled: Mock
+    ) -> None:
+        interrupted = [False]
+        responses = iter(
+            [
+                _response(202, {}, {"Location": "https://management.azure.com/op"}),
+                _response(404, {}),
+                _response(404, {}),
+            ]
+        )
+
+        def check() -> None:
+            if interrupted[0]:
+                raise LisaException("cancelled")
+
+        def send(method: str, *args: Any, **kwargs: Any) -> Mock:
+            if method == "DELETE":
+                interrupted[0] = True
+            return next(responses)
+
+        cancelled.side_effect = check
+        self.arm.session.request.side_effect = send
+        with self.arm.cleanup_mode():
+            self.arm.operation("DELETE", _VAULT)
+        self.assertEqual(2, cancelled.call_count)
+        self.assertEqual(
+            ["DELETE", "GET", "GET"],
+            [c.args[0] for c in self.arm.session.request.call_args_list],
+        )
+
     def test_body_provisioning_polls_resource_with_original_api_version(self) -> None:
         self.arm.session.request.side_effect = [
             _response(201, {"properties": {"provisioningState": "Updating"}}),
