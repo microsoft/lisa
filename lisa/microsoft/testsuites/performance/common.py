@@ -28,12 +28,13 @@ from lisa.messages import (
     NetworkTCPPerformanceMessage,
     NetworkUDPPerformanceMessage,
 )
-from lisa.operating_system import BSD, Ubuntu
+from lisa.operating_system import BSD, Posix, Ubuntu
 from lisa.schema import NetworkDataPath
 from lisa.testsuite import TestResult
 from lisa.tools import (
     FIOMODES,
     Echo,
+    Ethtool,
     Fdisk,
     Fio,
     FIOResult,
@@ -56,11 +57,14 @@ from lisa.tools.ntttcp import (
     NTTTCP_TCP_CONCURRENCY_BSD,
     NTTTCP_UDP_CONCURRENCY,
 )
-from lisa.util import LisaException
+from lisa.util import LisaException, UnsupportedOperationException, to_bool
 from lisa.util.process import ExecutableResult, Process
 
 # NTTTCP may need extra time after the requested run duration to emit totals.
 DEFAULT_NTTTCP_CLIENT_TIMEOUT_TOLERANCE_SECONDS = 60
+
+# NIC name, combined channel count and adaptive moderation state before tuning.
+ManaNicSettings = Tuple[str, int, Dict[str, bool]]
 
 
 def perf_nvme(
@@ -354,6 +358,92 @@ def perf_tcp_pps(
     notifier.notify(pps_message)
 
 
+def _tune_mana_nic_for_ntttcp(
+    node: RemoteNode,
+    nic_name: str,
+    original_settings: List[Tuple[RemoteNode, ManaNicSettings]],
+) -> None:
+    # Newer MANA drivers default to at most 16 queues and enable adaptive
+    # interrupt moderation (DIM). On large VMs these defaults limit SR-IOV
+    # throughput at high connection counts, so use the max supported queues
+    # and turn DIM off. Settings that are already tuned are left unchanged.
+    if not isinstance(node.os, Posix) or isinstance(node.os, BSD):
+        return
+
+    ethtool = node.tools[Ethtool]
+    # Check the NIC driver directly. lspci may show the MANA device by name
+    # instead of its device ID, so is_mana_device_present() can miss it.
+    driver = ethtool.get_device_driver(nic_name).strip()
+    if driver != "mana":
+        node.log.debug(f"Skip MANA tuning on {nic_name}: driver is {driver}.")
+        return
+
+    try:
+        channels = ethtool.get_device_channels_info(nic_name, force_run=True)
+        coalesce = ethtool.get_device_coalesce_settings(nic_name, force_run=True)
+    except UnsupportedOperationException as e:
+        node.log.info(f"Skip MANA tuning on {nic_name}: {e}")
+        return
+
+    original: ManaNicSettings = (
+        nic_name,
+        channels.current_channels,
+        dict(coalesce.adaptive),
+    )
+    # Register rollback before any command can partially change the NIC.
+    original_settings.append((node, original))
+    if channels.current_channels < channels.max_channels:
+        ethtool.change_device_channels_info(nic_name, channels.max_channels)
+    for direction, enabled in coalesce.adaptive.items():
+        if enabled:
+            ethtool.set_device_coalesce_setting(
+                nic_name, f"adaptive-{direction}", False
+            ).assert_exit_code(
+                message=f"Couldn't turn off adaptive-{direction} on {nic_name}."
+            )
+
+    tuned_channels = ethtool.get_device_channels_info(nic_name, force_run=True)
+    tuned_adaptive = ethtool.get_device_coalesce_settings(
+        nic_name, force_run=True
+    ).adaptive
+    node.log.info(
+        f"MANA tuning on {nic_name}: combined channels "
+        f"{channels.current_channels} -> {tuned_channels.current_channels} "
+        f"(max {channels.max_channels}), adaptive moderation "
+        f"{coalesce.adaptive} -> {tuned_adaptive}"
+    )
+
+
+def _restore_mana_nic_settings(node: RemoteNode, settings: ManaNicSettings) -> None:
+    nic_name, channel_count, adaptive = settings
+    ethtool = node.tools[Ethtool]
+    try:
+        current = ethtool.get_device_channels_info(nic_name, force_run=True)
+        if current.current_channels != channel_count:
+            ethtool.change_device_channels_info(nic_name, channel_count)
+        for direction, enabled in adaptive.items():
+            ethtool.set_device_coalesce_setting(
+                nic_name, f"adaptive-{direction}", enabled
+            ).assert_exit_code(
+                message=f"Couldn't restore adaptive-{direction} on {nic_name}."
+            )
+        restored_channels = ethtool.get_device_channels_info(nic_name, force_run=True)
+        restored_adaptive = ethtool.get_device_coalesce_settings(
+            nic_name, force_run=True
+        ).adaptive
+        if restored_channels.current_channels != channel_count or any(
+            restored_adaptive.get(direction) != enabled
+            for direction, enabled in adaptive.items()
+        ):
+            raise LisaException(f"MANA settings readback mismatch on {nic_name}.")
+        node.log.info(f"Restored MANA settings on {nic_name}.")
+    except Exception as e:
+        node.mark_dirty()
+        raise LisaException(
+            f"Failed to restore MANA settings on {nic_name}: {e}"
+        ) from e
+
+
 def perf_ntttcp(  # noqa: C901
     test_result: TestResult,
     server: Optional[RemoteNode] = None,
@@ -372,6 +462,7 @@ def perf_ntttcp(  # noqa: C901
     client_ntttcp_timeout_tolerance_seconds: int = (
         DEFAULT_NTTTCP_CLIENT_TIMEOUT_TOLERANCE_SECONDS
     ),
+    tune_mana_nic: bool = False,
 ) -> List[Union[NetworkTCPPerformanceMessage, NetworkUDPPerformanceMessage]]:
     # Either server and client are set explicitly or we use the first two nodes
     # from the environment. We never combine the two options. We need to specify
@@ -411,6 +502,7 @@ def perf_ntttcp(  # noqa: C901
     client_ntttcp = None
     server_ntttcp = None
     pending_exception: Optional[Exception] = None
+    mana_original_settings: List[Tuple[RemoteNode, ManaNicSettings]] = []
 
     try:
         client_ntttcp, server_ntttcp = run_in_parallel(
@@ -479,6 +571,19 @@ def perf_ntttcp(  # noqa: C901
                 # set mtu for AN nics, MTU needs to be set on both AN and non-AN nics
                 client_ip.set_mtu(client_nic_name, mtu)
                 server_ip.set_mtu(server_nic_name, mtu)
+            mana_tuning_enabled = to_bool(
+                variables.get("perf_ntttcp_mana_tuning", True)
+                if variables is not None
+                else True
+            )
+            if tune_mana_nic and mana_tuning_enabled:
+                for tune_node, tune_nic_name in [
+                    (client, client_nic_name),
+                    (server, server_nic_name),
+                ]:
+                    _tune_mana_nic_for_ntttcp(
+                        tune_node, tune_nic_name, mana_original_settings
+                    )
         else:
             server_nic_name = (
                 server_nic_name if server_nic_name else server.nics.default_nic
@@ -745,6 +850,22 @@ def perf_ntttcp(  # noqa: C901
             if not recovered:
                 unreachable_nodes.append(node.name)
 
+        mana_restore_errors: List[str] = []
+        for tuned_node, settings in mana_original_settings:
+            if tuned_node.is_connected:
+                try:
+                    _restore_mana_nic_settings(tuned_node, settings)
+                except LisaException as restore_error:
+                    tuned_node.log.error(str(restore_error))
+                    mana_restore_errors.append(str(restore_error))
+            else:
+                tuned_node.mark_dirty()
+                error = (
+                    "Cannot restore MANA settings on disconnected VM "
+                    f"{tuned_node.name}."
+                )
+                tuned_node.log.error(error)
+                mana_restore_errors.append(error)
         if client_ntttcp and server_ntttcp:
             for ntttcp in [client_ntttcp, server_ntttcp]:
                 if ntttcp.node.is_connected:
@@ -754,14 +875,17 @@ def perf_ntttcp(  # noqa: C901
                 if lagscope.node.is_connected:
                     lagscope.kill()
                     lagscope.restore_busy_poll()
+        cleanup_errors = mana_restore_errors
         if unreachable_nodes:
-            error_msg = (
+            cleanup_errors.append(
                 " ".join(
                     f"VM {node_name} can't be connected,"
                     for node_name in unreachable_nodes
                 )
                 + " probably due to VM stuck on reboot stage."
             )
+        if cleanup_errors:
+            error_msg = " ".join(cleanup_errors)
             if pending_exception is None:
                 raise LisaException(error_msg)
             client.log.error(
