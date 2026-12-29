@@ -15,7 +15,7 @@ from lisa import (
     simple_requirement,
 )
 from lisa.base_tools.service import Service
-from lisa.operating_system import BSD, SLES, CentOs, Oracle, Redhat, Ubuntu
+from lisa.operating_system import BSD, SLES, CentOs, Debian, Oracle, Redhat, Ubuntu
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import (
     get_compute_client,
@@ -161,6 +161,15 @@ def _verify_supported_images_and_vm_agent(node: Node, log: Logger) -> None:
 
     # Verify if VM agent service is running, lpe is a dependent of VM agent
     _verify_vm_agent_running(node, log)
+
+
+def _quiesce_package_manager(node: Node, log: Logger) -> None:
+    # On first boot, apt-daily/unattended-upgrades may install the same security
+    # updates as the extension and leave dpkg half-configured, which fails the
+    # patch operation with PACKAGE_MANAGER_FAILURE.
+    if isinstance(node.os, Debian):
+        log.debug("stopping background apt jobs before patch operations")
+        node.os.quiesce_package_manager()
 
 
 def _get_os_full_version(node: Node) -> Any:
@@ -351,6 +360,7 @@ class LinuxPatchExtensionBVT(TestSuite):
 
         # Check if the OS is supported and the VM agent is running
         _verify_supported_images_and_vm_agent(node, log)
+        _quiesce_package_manager(node, log)
 
         # Verify the assessment patches
         _assert_assessment_patch(
@@ -383,6 +393,7 @@ class LinuxPatchExtensionBVT(TestSuite):
 
         # Check if the OS is supported and the VM agent is running
         _verify_supported_images_and_vm_agent(node, log)
+        _quiesce_package_manager(node, log)
 
         # Verify the assessment patches
         _assert_assessment_patch(
