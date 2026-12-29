@@ -55,6 +55,7 @@ from lisa.util.parallel import check_cancelled
 
 _ASR_VERSION = "2025-02-01"
 _COMPUTE_VERSION = "2023-09-01"
+_DISK_VERSION = "2023-10-02"
 _NETWORK_VERSION = "2023-09-01"
 _STORAGE_VERSION = "2023-05-01"
 _RESOURCE_VERSION = "2021-04-01"
@@ -1432,7 +1433,7 @@ class _Scenario:
                     "diskSizeGB": 4,
                 },
             },
-            _COMPUTE_VERSION,
+            _DISK_VERSION,
         )
         data_disks = copy.deepcopy(
             vm["properties"]["storageProfile"].get("dataDisks", [])

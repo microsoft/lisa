@@ -1784,14 +1784,31 @@ class Asr540ScenarioTestCase(TestCase):
         )
         scenario._command = Mock(return_value="sda\nsdb")
         scenario._write_data = Mock()
-        scenario.arm.get.return_value = {}
+        platform = Mock()
+        platform.cloud = AZURE_PUBLIC_CLOUD
+        scenario.arm = _Arm(platform, 300)
+        scenario.arm.session = Mock()
+
+        def send(method: str, url: str, **kwargs: Any) -> Mock:
+            if "/disks/" in url and url.endswith("?api-version=2023-10-02"):
+                return _response(404 if method == "GET" else 201, {})
+            if method == "PATCH" and url.endswith(
+                "/virtualMachines/vm?api-version=2023-09-01"
+            ):
+                return _response(200, {})
+            return _response(400, {"error": {"code": "NoRegisteredProviderFound"}})
+
+        scenario.arm.session.request.side_effect = send
         scenario._prepare_disk()
-        create, attach = scenario.arm.operation.call_args_list
+        probe, create, attach = scenario.arm.session.request.call_args_list
         disk_id = scenario.source_rg + "/providers/Microsoft.Compute/disks/test-scratch"
-        self.assertEqual(("PUT", disk_id), create.args[:2])
-        self.assertEqual(4, create.args[2]["properties"]["diskSizeGB"])
-        self.assertEqual(("PATCH", scenario.source_id), attach.args[:2])
-        disks = attach.args[2]["properties"]["storageProfile"]["dataDisks"]
+        self.assertEqual(
+            ["GET", "PUT", "PATCH"], [c.args[0] for c in (probe, create, attach)]
+        )
+        self.assertIn(disk_id, create.args[1])
+        self.assertEqual(4, create.kwargs["json"]["properties"]["diskSizeGB"])
+        self.assertIn(scenario.source_id, attach.args[1])
+        disks = attach.kwargs["json"]["properties"]["storageProfile"]["dataDisks"]
         self.assertEqual(existing, disks[:-1])
         self.assertEqual(1, disks[-1]["lun"])
         self.assertEqual({"id": disk_id}, disks[-1]["managedDisk"])
