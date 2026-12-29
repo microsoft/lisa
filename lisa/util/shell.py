@@ -172,6 +172,27 @@ class WindowsShellType(object):
         return " ".join(commands)
 
 
+def _load_private_key(private_key_file: Optional[str]) -> Optional[paramiko.PKey]:
+    # paramiko's key_filename tries each key class in turn. When the server
+    # rejects or times out the RSA login, it then loads the RSA file as a DSS
+    # key, which raises "ValueError: q must be exactly 160, 224, or 256 bits
+    # long" and hides the actual authentication error. Load the key with its
+    # real type instead.
+    if not private_key_file:
+        return None
+    try:
+        return paramiko.PKey.from_path(private_key_file)
+    except (
+        SSHException,
+        ValueError,
+        TypeError,
+        OSError,
+        paramiko.pkey.UnknownKeyType,
+    ):
+        # fall back to let paramiko load the key file
+        return None
+
+
 # retry strategy is the same as spurplus.connect_with_retries.
 def try_connect(
     connection_info: schema.ConnectionInfo,
@@ -179,6 +200,8 @@ def try_connect(
     sock: Optional[Any] = None,
     sock_factory: Optional[Callable[[], Any]] = None,
 ) -> Any:
+    private_key = _load_private_key(connection_info.private_key_file)
+    last_error: Optional[Exception] = None
     # wait for ssh port to be ready
     timeout_start = time.time()
     while time.time() < timeout_start + ssh_timeout:
@@ -198,7 +221,10 @@ def try_connect(
                 port=connection_info.port,
                 username=connection_info.username,
                 password=connection_info.password,
-                key_filename=connection_info.private_key_file,
+                pkey=private_key,
+                key_filename=(
+                    None if private_key else connection_info.private_key_file
+                ),
                 banner_timeout=10,
                 sock=current_sock,
             )
@@ -232,16 +258,20 @@ def try_connect(
             return stdout
         except SSHException as e:
             paramiko_client.close()
-            # socket is open, but SSH service not responded
-            if (
-                str(e) == "Error reading SSH protocol banner"
-                or str(e) == "SSH session not active"
-            ):
-                sleep(1)
-                continue
-        except (NoValidConnectionsError, ConnectionResetError, TimeoutError, EOFError):
+            # socket is open, but SSH service not responded, or the login was
+            # rejected while the VM is still starting.
+            last_error = e
+            sleep(1)
+            continue
+        except (
+            NoValidConnectionsError,
+            ConnectionResetError,
+            TimeoutError,
+            EOFError,
+        ) as e:
             paramiko_client.close()
             # ssh service is not ready
+            last_error = e
             sleep(1)
             continue
         except Exception:
@@ -249,7 +279,10 @@ def try_connect(
             raise
 
     # raise exception if ssh service is not ready
-    raise LisaException(f"ssh connection cannot be established: {connection_info}")
+    message = f"ssh connection cannot be established: {connection_info}."
+    if last_error:
+        message += f" Last error: {last_error.__class__.__name__}: {last_error}"
+    raise LisaException(message)
 
 
 # paramiko stuck on get command output of 'fortinet' VM, and spur hide timeout of
