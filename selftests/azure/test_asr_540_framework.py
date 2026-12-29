@@ -292,6 +292,29 @@ class AsrExtensionWiringTestCase(TestCase):
                 runner._load_platform()
             platform.assert_not_called()
 
+    def test_platform_rejects_empty_or_unrelated_case_selections(self) -> None:
+        expected = "Asr540.verify_asr_540"
+        for names in ([], ["Other.test"], [expected, "Other.test"], [expected]):
+            with self.subTest(names=names):
+                runner = generate_runner()
+                runner._case_variables = {"asr_540_enabled": True}
+                runner._runbook.platform[0].type = "asr_azure"
+                runner.test_results = [
+                    Mock(runtime_data=Mock(full_name=name)) for name in names
+                ]
+                with patch(
+                    "lisa.microsoft.testsuites.azure.asr_540_runner.AsrAzurePlatform"
+                ) as platform:
+                    if names == [expected]:
+                        runner._load_platform()
+                        platform.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(
+                            LisaException, "nonempty selection"
+                        ):
+                            runner._load_platform()
+                        platform.assert_not_called()
+
     def test_real_runbook_factories_are_scoped_to_asr(self) -> None:
         script = textwrap.dedent(
             r"""
@@ -303,6 +326,7 @@ class AsrExtensionWiringTestCase(TestCase):
             from lisa.parameter_parser.runbook import RunbookBuilder
             from lisa.platform_ import Platform
             from lisa.runner import BaseRunner, parse_testcase_filters
+            from lisa.testselector import select_testcases
             from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
             from lisa.util import plugin_manager
             from lisa.util.subclasses import Factory
@@ -331,6 +355,12 @@ class AsrExtensionWiringTestCase(TestCase):
                 approved_root=True,
             )
             assert runner.test_result_type.__name__ == "AsrTestResult"
+            runner.test_results = [
+                runner.test_result_type(str(index), case)
+                for index, case in enumerate(
+                    select_testcases(filters=runbook.testcase)
+                )
+            ]
             assert type(runner._load_platform()).__name__ == "AsrAzurePlatform"
             builder.raw_data["testcase"] = [{"type": "lisa"}]
             assert plugin_manager.hook.get_root_runner(builder=builder) is None

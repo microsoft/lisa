@@ -48,7 +48,6 @@ from lisa.sut_orchestrator.azure.common import (
     get_node_context,
     wait_operation,
 )
-from lisa.sut_orchestrator.azure.features import Disk
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.testsuite import TestResult
 from lisa.util import LisaException, SkippedException
@@ -1421,8 +1420,37 @@ class _Scenario:
             for disk in vm["properties"]["storageProfile"].get("dataDisks", [])
         }
         lun = next(value for value in range(64) if value not in used)
-        self.source.features[Disk].add_data_disk(
-            count=1, disk_type=schema.DiskType.StandardSSDLRS, size_in_gb=4, lun=lun
+        disk_name = self.name + "-scratch"
+        disk_id = self.source_rg + "/providers/Microsoft.Compute/disks/" + disk_name
+        self._create(
+            disk_id,
+            {
+                "location": vm["location"],
+                "sku": {"name": "StandardSSD_LRS"},
+                "properties": {
+                    "creationData": {"createOption": "Empty"},
+                    "diskSizeGB": 4,
+                },
+            },
+            _COMPUTE_VERSION,
+        )
+        data_disks = copy.deepcopy(
+            vm["properties"]["storageProfile"].get("dataDisks", [])
+        )
+        data_disks.append(
+            {
+                "name": disk_name,
+                "lun": lun,
+                "createOption": "Attach",
+                "managedDisk": {"id": disk_id},
+                "caching": "None",
+            }
+        )
+        self.arm.operation(
+            "PATCH",
+            self.source_id,
+            {"properties": {"storageProfile": {"dataDisks": data_disks}}},
+            version=_COMPUTE_VERSION,
         )
 
         self._command(

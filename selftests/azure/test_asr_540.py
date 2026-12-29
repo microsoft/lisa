@@ -1764,6 +1764,99 @@ class Asr540ScenarioTestCase(TestCase):
         self.scenario.name = "test"
         self.scenario.recovery_rg = "/recovery-rg"
 
+    def test_scratch_disk_uses_guarded_operations_and_preserves_existing_disks(
+        self,
+    ) -> None:
+        scenario = self.scenario
+        scenario.source = Mock()
+        scenario.source_rg = "/subscriptions/sub/resourceGroups/source"
+        scenario.source_id = (
+            scenario.source_rg + "/providers/Microsoft.Compute/virtualMachines/vm"
+        )
+        scenario.infrastructure = []
+        scenario.mount = "/scratch"
+        existing = [{"name": "existing", "lun": 0, "managedDisk": {"id": "/existing"}}]
+        scenario._vm = Mock(
+            return_value={
+                "location": "centralus",
+                "properties": {"storageProfile": {"dataDisks": existing}},
+            }
+        )
+        scenario._command = Mock(return_value="sda\nsdb")
+        scenario._write_data = Mock()
+        scenario.arm.get.return_value = {}
+        scenario._prepare_disk()
+        create, attach = scenario.arm.operation.call_args_list
+        disk_id = scenario.source_rg + "/providers/Microsoft.Compute/disks/test-scratch"
+        self.assertEqual(("PUT", disk_id), create.args[:2])
+        self.assertEqual(4, create.args[2]["properties"]["diskSizeGB"])
+        self.assertEqual(("PATCH", scenario.source_id), attach.args[:2])
+        disks = attach.args[2]["properties"]["storageProfile"]["dataDisks"]
+        self.assertEqual(existing, disks[:-1])
+        self.assertEqual(1, disks[-1]["lun"])
+        self.assertEqual({"id": disk_id}, disks[-1]["managedDisk"])
+        self.assertEqual(1, len(existing))
+        scenario._write_data.assert_called_once_with(scenario.source, "source")
+
+    @patch("lisa.microsoft.testsuites.azure.asr_540.time.sleep")
+    @patch("lisa.microsoft.testsuites.azure.asr_540.check_cancelled")
+    def test_cancelled_disk_creation_never_dispatches_vm_attachment(
+        self, cancelled: Mock, sleep: Mock
+    ) -> None:
+        for stage in ("before-create", "during-create", "after-create"):
+            with self.subTest(stage=stage):
+                self._assert_cancelled_disk_creation(stage, cancelled)
+
+    def _assert_cancelled_disk_creation(self, stage: str, cancelled: Mock) -> None:
+        scenario = self.scenario
+        scenario.source = Mock()
+        scenario.source_rg = "/subscriptions/sub/resourceGroups/source"
+        scenario.source_id = (
+            scenario.source_rg + "/providers/Microsoft.Compute/virtualMachines/vm"
+        )
+        scenario.infrastructure = []
+        scenario.mount = "/scratch"
+        scenario._vm = Mock(
+            return_value={
+                "location": "centralus",
+                "properties": {"storageProfile": {"dataDisks": []}},
+            }
+        )
+        scenario._command = Mock(return_value="sda")
+        scenario._write_data = Mock()
+        platform = Mock()
+        platform.cloud = AZURE_PUBLIC_CLOUD
+        scenario.arm = _Arm(platform, 300)
+        scenario.arm.session = Mock()
+        interrupted = stage == "before-create"
+
+        def check() -> None:
+            if interrupted:
+                raise LisaException("cancelled")
+
+        def send(method: str, url: str, **kwargs: Any) -> Mock:
+            nonlocal interrupted
+            if method == "PUT":
+                interrupted = stage == "during-create"
+                return _response(
+                    202,
+                    {},
+                    {"Azure-AsyncOperation": "https://management.azure.com/op"},
+                )
+            if url.startswith("https://management.azure.com/op?"):
+                interrupted = stage == "after-create"
+                return _response(200, {"status": "Succeeded"})
+            return _response(404, {})
+
+        cancelled.side_effect = check
+        scenario.arm.session.request.side_effect = send
+        with self.assertRaisesRegex(LisaException, "cancelled"):
+            scenario._prepare_disk()
+        methods = [c.args[0] for c in scenario.arm.session.request.call_args_list]
+        self.assertEqual(0 if stage == "before-create" else 1, methods.count("PUT"))
+        self.assertNotIn("PATCH", methods)
+        scenario._write_data.assert_not_called()
+
     @patch("lisa.microsoft.testsuites.azure.asr_540.time.monotonic", return_value=100)
     def test_cleanup_reserves_full_budget_before_any_teardown(
         self, clock: Mock

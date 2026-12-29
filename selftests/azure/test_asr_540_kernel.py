@@ -15,7 +15,6 @@ from unittest.mock import Mock
 
 from lisa.microsoft.testsuites.azure.asr_540 import _ORACLE_RTC_SCRIPT, _Scenario
 from lisa.microsoft.testsuites.azure.asr_540_kernel import kernel_install_script
-from lisa.sut_orchestrator.azure.features import Disk
 
 _GIT_BASH = (
     Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin/bash.exe"
@@ -321,15 +320,21 @@ grubby() {
     def _scratch_disk_script(self) -> str:
         scenario = object.__new__(_Scenario)
         scenario.source = Mock()
-        scenario.source.features = {Disk: Mock()}
+        scenario.arm = Mock()
+        scenario._create = Mock()
         scenario._command = Mock(side_effect=["sda\nsdb", ""])
         scenario._vm = Mock(
-            return_value={"properties": {"storageProfile": {"dataDisks": []}}}
+            return_value={
+                "location": "centralus",
+                "properties": {"storageProfile": {"dataDisks": []}},
+            }
         )
         scenario._write_data = Mock()
         scenario.source_id = "/source"
+        scenario.source_rg = "/source-rg"
         scenario.mount = "/scratch"
         scenario.run_id = "run"
+        scenario.name = "test"
         scenario._prepare_disk()
         return str(scenario._command.call_args.args[1])
 

@@ -348,6 +348,13 @@ class AsrLisaRunner(LisaRunner):
             or self._runbook.platform[0].type != ASR_AZURE
         ):
             raise LisaException("ASR requires exactly one asr_azure platform")
+        if not self.test_results or any(
+            result.runtime_data.full_name != "Asr540.verify_asr_540"
+            for result in self.test_results
+        ):
+            raise LisaException(
+                "ASR requires a nonempty selection of only Asr540.verify_asr_540"
+            )
         return AsrAzurePlatform(self._runbook.platform[0], approved_runner=True)
 
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
