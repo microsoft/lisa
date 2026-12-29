@@ -48,8 +48,11 @@ class LibvirtTck(Tool):
         "glibc-devel",
         "kernel-headers",
         "libguestfs-tools",
+        "libio-interface-perl",
         "liblwp-protocol-https-perl",
+        "libmoose-perl",
         "libsys-virt-perl",
+        "libtest-leaktrace-perl",
         "libtest-xml-perl",
         "libvirt",
         "libvirt-client",
@@ -124,6 +127,9 @@ class LibvirtTck(Tool):
         git = self.node.tools[Git]
         git.clone(self.repo, self.get_tool_path(use_global=True), fail_on_exists=False)
 
+        if isinstance(posix_os, Ubuntu):
+            posix_os.install_packages(["build-essential"])
+
         # install dependency packages
         for package in list(self.deps):
             if posix_os.is_package_in_repo(package):
@@ -187,8 +193,9 @@ class LibvirtTck(Tool):
             ]
         )
         self.node.execute(
-            f"cpanm install {modules_to_install}",
+            f"cpanm {modules_to_install}",
             sudo=True,
+            expected_exit_code=0,
             timeout=self.TIME_OUT,
         )
         self.node.execute(
