@@ -6,7 +6,7 @@ from typing import List, Type
 
 from lisa.base_tools.wget import Wget
 from lisa.executable import Tool
-from lisa.operating_system import Posix
+from lisa.operating_system import Posix, Ubuntu
 from lisa.tools.gcc import Gcc
 from lisa.tools.make import Make
 from lisa.tools.tar import Tar
@@ -71,6 +71,8 @@ class Sshpass(Tool):
 
     def _install(self) -> bool:
         assert isinstance(self.node.os, Posix)
+        if isinstance(self.node.os, Ubuntu):
+            self.node.os.install_packages(["build-essential"])
 
         # download sshpass 1.06 source code
         download_file_path = self.node.tools[Wget].get(  # noqa: E501
@@ -89,6 +91,7 @@ class Sshpass(Tool):
             "./configure --prefix=/usr/",
             cwd=source_code_folder_path,
             shell=True,
+            expected_exit_code=0,
         )
         self.node.tools[Make].make_install(cwd=source_code_folder_path)
         return self._check_exists()

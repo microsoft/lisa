@@ -17,7 +17,7 @@ from lisa.messages import (
     create_perf_message,
     send_unified_perf_message,
 )
-from lisa.operating_system import CBLMariner, Posix
+from lisa.operating_system import CBLMariner, Posix, Ubuntu
 from lisa.tools import Cat
 from lisa.util import (
     LisaException,
@@ -668,6 +668,8 @@ class Iperf3(Tool):
             else:
                 packages.append("build-essential")
             self.node.os.install_packages(packages)
+        elif isinstance(self.node.os, Ubuntu):
+            self.node.os.install_packages(["build-essential"])
 
     def _install_from_src(self) -> None:
         self._install_dep_packages()
