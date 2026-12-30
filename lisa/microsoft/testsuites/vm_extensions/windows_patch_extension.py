@@ -48,9 +48,10 @@ class WindowsPatchExtensionBVT(TestSuite):
 
     @TestCaseMetadata(
         description="""
-        Checks for updates through the Azure assess-patches API, which makes
-        Azure install Microsoft.CPlat.Core.WindowsPatchExtension. Verifies the
-        assessment succeeds and the extension is provisioned on the VM.
+        Skips when the Windows Azure Guest Agent is not running. Checks for
+        updates through the Azure assess-patches API, which makes Azure install
+        Microsoft.CPlat.Core.WindowsPatchExtension. Verifies the assessment
+        succeeds and the extension is provisioned on the VM.
         """,
         priority=1,
         timeout=900,
@@ -63,7 +64,8 @@ class WindowsPatchExtensionBVT(TestSuite):
 
     @TestCaseMetadata(
         description="""
-        Checks for updates, then installs Critical and Security updates through
+        Skips when the Windows Azure Guest Agent is not running. Checks for
+        updates, then installs Critical and Security updates through
         the Azure install-patches API, allowing Azure to restart the VM when an
         update requires it. Verifies the installation succeeds with no failed
         updates.
@@ -102,6 +104,7 @@ class WindowsPatchExtensionBVT(TestSuite):
         ).is_equal_to(0)
 
     def _assess(self, node: Node, environment: Environment, log: Logger) -> None:
+        _verify_guest_agent_running(node)
         compute_client, resource_group_name, vm_name = _get_vm(node, environment)
         result = _run_patch_operation(
             lambda: compute_client.virtual_machines.begin_assess_patches(
@@ -127,6 +130,20 @@ class WindowsPatchExtensionBVT(TestSuite):
         assert_that(states).described_as(
             f"Expected {_PUBLISHER}.{_EXTENSION_TYPE} to be provisioned"
         ).contains("Succeeded")
+
+
+def _verify_guest_agent_running(node: Node) -> None:
+    status = node.execute(
+        "powershell.exe -NoProfile -NonInteractive -Command "
+        '"(Get-Service -Name WindowsAzureGuestAgent -ErrorAction '
+        'SilentlyContinue).Status"',
+        timeout=60,
+    ).stdout.strip()
+    if status != "Running":
+        raise SkippedException(
+            f"{_EXTENSION_TYPE} requires the Windows Azure Guest Agent, but the "
+            f"WindowsAzureGuestAgent service status is '{status or 'not found'}'."
+        )
 
 
 def _get_vm(node: Node, environment: Environment) -> Any:
