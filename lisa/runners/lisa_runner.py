@@ -215,6 +215,9 @@ class LisaRunner(BaseRunner):
         if delete_task:
             return delete_task
 
+        # Decide before the search, since an environment may be released during it.
+        has_pending_environment = self._has_pending_environment()
+
         # Loop environments instead of test results, because it needs to reuse
         # environment as much as possible.
         if available_results and available_environments:
@@ -259,14 +262,11 @@ class LisaRunner(BaseRunner):
                 if task:
                     return task
 
-            if not any(
-                x.is_in_use or x.status == EnvironmentStatus.New
-                for x in available_environments
-            ):
+            if not has_pending_environment:
                 # if there is no environment in used, new, and results are
                 # not fit envs. those results cannot be run.
                 self._skip_test_results(available_results)
-        elif available_results:
+        elif available_results and not has_pending_environment:
             # no available environments, so mark all test results skipped.
             self._skip_test_results(available_results)
             self.status = ActionStatus.SUCCESS
@@ -659,9 +659,17 @@ class LisaRunner(BaseRunner):
         # remove reference to unused environments. It can save memory on big runs.
         new_environments: List[Environment] = []
         for environment in self.environments[:]:
-            if environment.status != EnvironmentStatus.Deleted:
+            # Keep environments still in use: a retry may reset them to New. Read
+            # is_in_use first, because the worker sets the status before releasing.
+            if environment.is_in_use or environment.status != EnvironmentStatus.Deleted:
                 new_environments.append(environment)
         self.environments = new_environments
+
+    def _has_pending_environment(self) -> bool:
+        # In use or New may still run queued test results. Read is_in_use first.
+        return any(
+            x.is_in_use or x.status == EnvironmentStatus.New for x in self.environments
+        )
 
     def _cleanup_done_results(self) -> None:
         # remove reference to completed test results. It can save memory on big runs.
