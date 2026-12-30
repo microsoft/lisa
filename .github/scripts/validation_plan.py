@@ -8,14 +8,16 @@ import importlib
 import json
 import re
 from pathlib import Path
-from typing import Dict, List, Set, Tuple, Type, TypedDict
+from typing import Dict, List, Optional, Set, Tuple, Type, TypedDict
 
+from tool_impact import tool_change_impact
 from validation_report import ValidationRecommendation
 
 from lisa.operating_system import OperatingSystem
 from lisa.testselector import _is_os_compatible, _is_platform_compatible
 from lisa.testsuite import TestCaseMetadata, get_cases_metadata
 from lisa.util.os_resolver import infer_target_os, resolve_os_class
+from lisa.util.package import _import_root_package
 
 
 class ValidationGroup(TypedDict):
@@ -77,17 +79,22 @@ def manual_plan(
     metadata: Dict[str, TestCaseMetadata],
     required_cases: List[str],
     reasons: Dict[str, str],
+    additional_requirement: str = "",
 ) -> ValidationPlan:
     recommendations: List[ValidationRecommendation] = []
     for name, path in case_files.items():
         platform, requirements = manual_requirements(path, metadata[name])
+        requirements = requirements or (
+            "Azure-compatible case deferred with this mixed-platform plan; "
+            "validate separately using reviewed images and real requirements."
+        )
+        if additional_requirement:
+            requirements = f"{requirements}\n{additional_requirement}"
         recommendations.append(
             {
                 "case": metadata[name].full_name,
                 "platform": platform or "Azure",
-                "requirements": requirements
-                or "Azure-compatible case deferred with this mixed-platform plan; "
-                "validate separately using reviewed images and real requirements.",
+                "requirements": requirements,
                 "reason": reasons.get(name, "AI-ranked related case"),
                 "required": name in required_cases,
                 "execution_status": "not_executed",
@@ -127,6 +134,9 @@ def reviewed_images(repo_root: Path) -> List[str]:
 def load_metadata(
     repo_root: Path, case_files: Dict[str, str]
 ) -> Dict[str, TestCaseMetadata]:
+    # Match LISA's builtin extension namespace without importing every suite.
+    if case_files:
+        _import_root_package("microsoft", repo_root / "lisa" / "microsoft")
     for path in sorted(set(case_files.values())):
         module = importlib.import_module(path.removesuffix(".py").replace("/", "."))
         if Path(module.__file__ or "").resolve() != (repo_root / path).resolve():
@@ -140,7 +150,8 @@ def load_metadata(
         matches = [
             case
             for case in registered.values()
-            if case.name == name
+            if case.name == name.rsplit(".", 1)[-1]
+            and ("." not in name or case.full_name == name)
             and case.suite.name == case.full_name.rsplit(".", 1)[0]
             and getattr(case.suite.test_class, "__module__", "") == module_name
         ]
@@ -167,6 +178,187 @@ def _os_names(node: ast.AST) -> Set[str]:
     return result
 
 
+def _is_os_value_expression(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "os") or (
+        isinstance(node, ast.Attribute) and node.attr == "os"
+    )
+
+
+def _is_os_type_expression(node: ast.AST) -> bool:
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        name = node.id if isinstance(node, ast.Name) else node.attr
+        return resolve_os_class(name) is not None
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return bool(node.elts) and all(
+            _is_os_type_expression(item) for item in node.elts
+        )
+    return False
+
+
+def _is_pure_os_guard(node: ast.AST) -> bool:
+    if isinstance(node, ast.BoolOp):
+        return bool(node.values) and all(
+            _is_pure_os_guard(item) for item in node.values
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _is_pure_os_guard(node.operand)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "isinstance"
+        and len(node.args) == 2
+    ):
+        return _is_os_value_expression(node.args[0]) and _is_os_type_expression(
+            node.args[1]
+        )
+    return False
+
+
+def _has_negated_os_guard(node: ast.AST) -> bool:
+    return any(
+        isinstance(item, ast.UnaryOp)
+        and isinstance(item.op, ast.Not)
+        and _os_names(item.operand)
+        for item in ast.walk(node)
+    )
+
+
+def _line_in_node(node: ast.AST, line: int) -> bool:
+    start = getattr(node, "lineno", None)
+    if not isinstance(start, int):
+        return False
+    end = getattr(node, "end_lineno", start)
+    if not isinstance(end, int):
+        end = start
+    return start <= line <= end
+
+
+def _changed_if_guard_context(node: ast.If, line: int) -> Tuple[Set[str], str]:
+    os_names = _os_names(node.test)
+    positive_branch = _line_in_node(node.test, line) or any(
+        _line_in_node(item, line) for item in node.body
+    )
+    else_branch = any(_line_in_node(item, line) for item in node.orelse)
+    if positive_branch and os_names:
+        if not _is_pure_os_guard(node.test):
+            return set(), "MANUAL_OS_RUNTIME_GUARD"
+        if _has_negated_os_guard(node.test):
+            return set(), "UNRESOLVED_OS_BRANCH"
+        return os_names, ""
+    if else_branch:
+        if not _is_pure_os_guard(node.test):
+            return set(), "MANUAL_OS_RUNTIME_GUARD"
+        if os_names:
+            return set(), "UNRESOLVED_OS_BRANCH"
+    return set(), ""
+
+
+def changed_class_attributes(
+    source: ast.Module, lines: Set[int]
+) -> List[Tuple[ast.ClassDef, ast.stmt, str, List[ast.Attribute]]]:
+    changes: List[Tuple[ast.ClassDef, ast.stmt, str, List[ast.Attribute]]] = []
+    for owner in source.body:
+        if not isinstance(owner, ast.ClassDef):
+            continue
+        for statement in owner.body:
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or not any(
+                statement.lineno <= line <= (statement.end_lineno or statement.lineno)
+                for line in lines
+            ):
+                continue
+            targets = (
+                statement.targets
+                if isinstance(statement, ast.Assign)
+                else [statement.target]
+            )
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                references = [
+                    node
+                    for node in ast.walk(owner)
+                    if isinstance(node, ast.Attribute)
+                    and isinstance(node.ctx, ast.Load)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in ("self", "cls", owner.name)
+                    and node.attr == target.id
+                ]
+                changes.append((owner, statement, target.id, references))
+    return changes
+
+
+def _append_guard_context(
+    guard: ast.expr, names: Set[str], contexts: List[str]
+) -> None:
+    names.update(_os_names(guard))
+    contexts.append(ast.unparse(guard))
+    if not _is_pure_os_guard(guard):
+        contexts.append("MANUAL_OS_RUNTIME_GUARD")
+    if _has_negated_os_guard(guard):
+        contexts.append("UNRESOLVED_OS_BRANCH")
+
+
+def _changed_lines_os_context(
+    path: str, source: str, tree: ast.Module, line_numbers: Set[int]
+) -> Tuple[Set[str], List[str]]:
+    names: Set[str] = set()
+    contexts: List[str] = []
+    nodes = list(ast.walk(tree))
+    for line in sorted(line_numbers):
+        enclosing = [
+            node
+            for node in nodes
+            if isinstance(node, ast.stmt) and _line_in_node(node, line)
+        ]
+        for node in enclosing:
+            if isinstance(node, ast.ClassDef) and path == "lisa/operating_system.py":
+                names.update(_os_names(ast.Name(id=node.name, ctx=ast.Load())))
+            elif isinstance(node, ast.If):
+                guard_names, guard_context = _changed_if_guard_context(node, line)
+                names.update(guard_names)
+                if guard_context:
+                    contexts.append(guard_context)
+                contexts.append(ast.get_source_segment(source, node.test) or "")
+        statements = [
+            node
+            for node in enclosing
+            if not isinstance(
+                node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.If)
+            )
+        ]
+        if statements:
+            smallest = min(
+                statements,
+                key=lambda node: getattr(node, "end_lineno", 0) - node.lineno,
+            )
+            names.update(_os_names(smallest))
+            contexts.append(ast.get_source_segment(source, smallest) or "")
+    return names, contexts
+
+
+def _changed_file_os_context(
+    path: str, file_path: Path, line_numbers: Set[int]
+) -> Tuple[Set[str], List[str]]:
+    source = file_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    names: Set[str] = set()
+    contexts: List[str] = []
+    impact = tool_change_impact(tree, line_numbers)
+    for guard in impact.factory_guards:
+        _append_guard_context(guard, names, contexts)
+    for _, guard, _ in impact.guarded_calls:
+        _append_guard_context(guard, names, contexts)
+    expanded_lines = set(line_numbers)
+    for _, _, _, references in changed_class_attributes(tree, expanded_lines):
+        expanded_lines.update(node.lineno for node in references)
+    line_names, line_contexts = _changed_lines_os_context(
+        path, source, tree, expanded_lines
+    )
+    names.update(line_names)
+    contexts.extend(line_contexts)
+    return names, contexts
+
+
 def changed_os_context(
     repo_root: Path, changed_lines: Dict[str, Set[int]]
 ) -> Tuple[Set[str], str]:
@@ -177,58 +369,11 @@ def changed_os_context(
         file_path = repo_root / path
         if not line_numbers or not file_path.is_file() or file_path.suffix != ".py":
             continue
-        source = file_path.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        nodes = list(ast.walk(tree))
-        for line in sorted(line_numbers):
-            enclosing = [
-                node
-                for node in nodes
-                if isinstance(node, ast.stmt)
-                and node.lineno <= line <= getattr(node, "end_lineno", node.lineno)
-            ]
-            for node in enclosing:
-                if (
-                    isinstance(node, ast.ClassDef)
-                    and path == "lisa/operating_system.py"
-                ):
-                    names.update(_os_names(ast.Name(id=node.name, ctx=ast.Load())))
-                elif isinstance(node, ast.If):
-                    negative = any(
-                        isinstance(item, ast.UnaryOp)
-                        and isinstance(item.op, ast.Not)
-                        and _os_names(item.operand)
-                        for item in ast.walk(node.test)
-                    )
-                    positive_branch = any(
-                        item.lineno <= line <= item.end_lineno
-                        for item in [node.test, *node.body]
-                        if isinstance(item, (ast.expr, ast.stmt))
-                        and item.end_lineno is not None
-                    )
-                    if positive_branch and not negative:
-                        names.update(_os_names(node.test))
-                    elif _os_names(node.test) and not (
-                        len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If)
-                    ):
-                        contexts.append("UNRESOLVED_OS_BRANCH")
-                    if negative:
-                        contexts.append("UNRESOLVED_OS_BRANCH")
-                    contexts.append(ast.get_source_segment(source, node.test) or "")
-            statements = [
-                node
-                for node in enclosing
-                if not isinstance(
-                    node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.If)
-                )
-            ]
-            if statements:
-                smallest = min(
-                    statements,
-                    key=lambda node: getattr(node, "end_lineno", 0) - node.lineno,
-                )
-                names.update(_os_names(smallest))
-                contexts.append(ast.get_source_segment(source, smallest) or "")
+        file_names, file_contexts = _changed_file_os_context(
+            path, file_path, line_numbers
+        )
+        names.update(file_names)
+        contexts.extend(file_contexts)
     return names, "\n".join(contexts)
 
 
@@ -298,11 +443,18 @@ def build_validation_plan(
     reasons: Dict[str, str],
     changed_lines: Dict[str, Set[int]],
     explicit_images: List[str],
+    no_guest_reason: Optional[str] = None,
 ) -> ValidationPlan:
+    if case_files and no_guest_reason is not None:
+        raise ValueError("A no-guest reason cannot accompany selected cases.")
     if not case_files:
         return {
             "status": "not_required",
-            "reason": "No guest validation required.",
+            "reason": (
+                "No guest validation required."
+                if no_guest_reason is None
+                else no_guest_reason
+            ),
             "groups": [],
         }
     metadata = load_metadata(repo_root, case_files)
@@ -311,7 +463,7 @@ def build_validation_plan(
         for name, path in case_files.items()
     ):
         return manual_plan(case_files, metadata, required_cases, reasons)
-    return _azure_validation_plan(
+    plan = _azure_validation_plan(
         repo_root,
         case_files,
         required_cases,
@@ -320,6 +472,47 @@ def build_validation_plan(
         explicit_images,
         metadata,
     )
+    prerequisites: List[str] = []
+    for path, lines in changed_lines.items():
+        file_path = repo_root / path
+        if file_path.suffix != ".py" or not file_path.is_file():
+            continue
+        tree = ast.parse(file_path.read_text(encoding="utf-8"))
+        for caller, guard, helper in tool_change_impact(tree, lines).guarded_calls:
+            if not _is_pure_os_guard(guard):
+                prerequisites.append(
+                    f"{path}:{caller} requires {ast.unparse(guard)}.\n{helper}"
+                )
+    if not prerequisites:
+        return plan
+    if plan["status"] == "manual_required":
+        for recommendation in plan.get("recommendations", []):
+            recommendation["requirements"] += "\n" + "\n".join(
+                dict.fromkeys(prerequisites)
+            )
+        return plan
+    return {
+        "status": "manual_required",
+        "reason": "Changed Tool method is reached through a runtime guard. "
+        "A compatible image and testcase alone do not prove this path executes; "
+        "configure and verify the prerequisites before dedicated validation.",
+        "groups": [],
+        "recommendations": [
+            {
+                "case": name,
+                "platform": "Azure",
+                "requirements": (
+                    f"Marketplace image: {group['marketplace_image']}\n"
+                    + "\n".join(dict.fromkeys(prerequisites))
+                ),
+                "reason": group["reasons"][name],
+                "required": name in group["required_cases"],
+                "execution_status": "not_executed",
+            }
+            for group in plan["groups"]
+            for name in group["cases"]
+        ],
+    }
 
 
 def _azure_validation_plan(
@@ -332,6 +525,16 @@ def _azure_validation_plan(
     metadata: Dict[str, TestCaseMetadata],
 ) -> ValidationPlan:
     os_names, context = changed_os_context(repo_root, changed_lines)
+    if "MANUAL_OS_RUNTIME_GUARD" in context:
+        return manual_plan(
+            case_files,
+            metadata,
+            required_cases,
+            reasons,
+            "Changed code is guarded by an OS and runtime condition. "
+            "Manually verify both prerequisites; selecting an image alone "
+            "cannot prove that the path executes.",
+        )
     catalog = reviewed_images(repo_root)
     candidates = _image_candidates(catalog, context, explicit_images)
     for os_name in sorted(os_names):
