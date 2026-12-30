@@ -79,6 +79,35 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
     ) -> None:
         self._verify_vmsnapshot_extension(log, node, environment)
 
+    @TestCaseMetadata(
+        description="""
+        Create an application consistent restore point for a Windows VM, which
+        makes Azure install Microsoft.Azure.RecoveryServices.VMSnapshot.
+        Validate the restore point succeeds and the extension is provisioned.
+        """,
+        priority=1,
+        requirement=simple_requirement(
+            supported_features=[AzureExtension, CvmDisabled()],
+            supported_os=[Windows],
+            supported_platform_type=[AZURE],
+        ),
+        tags=["microsoft.azure.recoveryservices.vmsnapshot"],
+    )
+    def verify_vmsnapshot_extension_windows(
+        self, log: Logger, node: Node, environment: Environment
+    ) -> None:
+        self._verify_vmsnapshot_extension(log, node, environment)
+        states = [
+            str(extension.provisioning_state)
+            for extension in node.features[AzureExtension].list_all()
+            if (extension.publisher or "").casefold()
+            == "microsoft.azure.recoveryservices"
+            and (extension.type_properties_type or "").casefold() == "vmsnapshot"
+        ]
+        assert_that(states).described_as(
+            "Expected Microsoft.Azure.RecoveryServices.VMSnapshot to be provisioned"
+        ).contains("Succeeded")
+
     def _wait_for_restore_point(
         self,
         log: Logger,
