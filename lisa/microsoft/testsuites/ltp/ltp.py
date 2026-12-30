@@ -376,12 +376,20 @@ class Ltp(Tool):
                     "libaio-devel",
                     "libattr",
                     "libcap-devel",
-                    "libdb",
                     "pkgconf",
                     "kernel-headers",
                     "glibc-headers",
                 ]
             )
+
+            # Berkeley DB was removed in RHEL 10.
+            if self.node.os.is_package_in_repo("libdb"):
+                self.node.os.install_packages(["libdb"])
+            else:
+                self._log.debug(
+                    "libdb is not available in the repositories; "
+                    "skipping this optional LTP dependency"
+                )
 
             # db4-utils and ntp are not available in Redhat >= 8.0
             # ntp is replaced by chrony in Redhat8 release
