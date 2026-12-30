@@ -9,9 +9,12 @@ from typing import Tuple
 
 from lisa.util import SkippedException
 
-_CUSTOM_REMEDIATION_PATH = (
+# The active recovery handler varies by rollout, so stage remediations for both.
+_CUSTOM_REMEDIATION_PATHS = (
+    "C:\\Packages\\Plugins\\Microsoft.CPlat.Core."
+    "WindowsRecoveryExtension\\CustomRemediations",
     "C:\\Packages\\Plugins\\Microsoft.Azure.Extensions.Edp."
-    "WindowsRecoveryExtensionTest\\CustomRemediations"
+    "WindowsRecoveryExtensionTest\\CustomRemediations",
 )
 _PREPARATION_RECEIPT_PREFIX = "WINRE_PREPARATION:"
 _WINRE_CONFIGURATION_RECEIPT_PREFIX = "WINRE_CONFIGURATION:"
@@ -183,8 +186,9 @@ def remediation_script(
     encoded_client_id = base64.b64encode(
         managed_identity_client_id.encode("utf-8")
     ).decode("ascii")
-    destination = f"{_CUSTOM_REMEDIATION_PATH}\\{file_name}"
+    directories = ", ".join(f"'{path}'" for path in _CUSTOM_REMEDIATION_PATHS)
     return (
+        "$ErrorActionPreference = 'Stop'; "
         f"$uri = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("
         f"'{encoded_url}')); "
         f"$clientId = [Text.Encoding]::UTF8.GetString("
@@ -198,10 +202,16 @@ def remediation_script(
         "-Uri $tokenUri -Headers @{Metadata='true'} -ErrorAction Stop).access_token; "
         "$headers = @{Authorization=('Bearer ' + $token); "
         "'x-ms-version'='2023-11-03'}; "
-        f"$directory = '{_CUSTOM_REMEDIATION_PATH}'; "
+        f"$directories = @({directories}); "
+        "foreach ($directory in $directories) { "
         "if (-not (Test-Path $directory)) { "
-        "New-Item -ItemType Directory -Path $directory | Out-Null }; "
+        "New-Item -ItemType Directory -Path $directory -Force | Out-Null } }; "
+        f"$destination = Join-Path $directories[0] '{file_name}'; "
         f"Invoke-WebRequest -UseBasicParsing -Uri $uri -Headers $headers "
-        f"-OutFile '{destination}' -ErrorAction Stop; "
-        f"Write-Output 'Downloaded {file_name}'"
+        "-OutFile $destination -ErrorAction Stop; "
+        "$directories | Select-Object -Skip 1 | ForEach-Object { "
+        f"Copy-Item -LiteralPath $destination -Destination "
+        f"(Join-Path $_ '{file_name}') -Force }}; "
+        f"Write-Output ('Downloaded {file_name} and staged it in ' "
+        "+ $directories.Count + ' remediation directories')"
     )
