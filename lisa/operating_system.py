@@ -2642,6 +2642,16 @@ class Suse(Linux):
         r"can't create transaction lock on.*\.rpm\.lock",
         re.I,
     )
+    # Exit code 8 is also returned when a package download fails transiently,
+    # e.g. the susecloud repository plugin times out:
+    #   Can't provide file ... from repository ...
+    #   History: - Not ready to read within timeout.
+    #   Abort, retry, ignore? [a/r/i] (a): a
+    _zypper_download_error_pattern = re.compile(
+        r"Not ready to read within timeout|Timeout exceeded when accessing|"
+        r"Download \(curl\) error",
+        re.I,
+    )
 
     @classmethod
     def name_pattern(cls) -> Pattern[str]:
@@ -2713,19 +2723,23 @@ class Suse(Linux):
             repo_name="packages-microsoft-com-azurecore",
         )
 
-    def _is_zypper_lock_error(self, result: ExecutableResult) -> bool:
-        """Check if a zypper result indicates lock contention.
+    def _is_zypper_retryable_error(self, result: ExecutableResult) -> bool:
+        """Check if a zypper result indicates a transient, retryable failure.
 
-        Detects two lock scenarios:
+        Detects:
         - Exit code 7: zypper-level lock (another zypper instance running).
         - Exit code 8 with RPM lock message: zypper resolved dependencies but
           the RPM transaction failed on /usr/lib/sysimage/rpm/.rpm.lock.
+        - Exit code 8 with a package download timeout.
         """
         if result.exit_code == self._ZYPPER_EXIT_LOCK:
             return True
         if result.exit_code == self._ZYPPER_EXIT_COMMIT:
             output = f"{result.stdout}\n{result.stderr}"
             if self._rpm_lock_pattern.search(output):
+                return True
+            if self._zypper_download_error_pattern.search(output):
+                self._log.debug("zypper failed to download a package (timeout)")
                 return True
         return False
 
@@ -2735,10 +2749,11 @@ class Suse(Linux):
         operation_name: str,
         **execute_kwargs: Any,
     ) -> ExecutableResult:
-        """Execute a zypper command, retrying on lock contention.
+        """Execute a zypper command, retrying on transient failures.
 
         Retries on zypper exit code 7 (zypper lock) and exit code 8 when
-        the RPM transaction lock (.rpm.lock) is held by another process.
+        the RPM transaction lock (.rpm.lock) is held by another process or
+        a package download timed out.
 
         Args:
             cmd: The zypper command string to execute.
@@ -2756,16 +2771,16 @@ class Suse(Linux):
         for retry_num in range(self._ZYPPER_LOCK_MAX_RETRIES):
             self.wait_running_process("zypper")
             result = self._node.execute(cmd, **execute_kwargs)
-            if not self._is_zypper_lock_error(result):
+            if not self._is_zypper_retryable_error(result):
                 return result
             self._log.warning(
-                f"zypper lock contention (exit code {result.exit_code}) "
+                f"zypper transient error (exit code {result.exit_code}) "
                 f"during {operation_name}, "
                 f"retry {retry_num + 1}/{self._ZYPPER_LOCK_MAX_RETRIES}"
             )
             time.sleep(self._ZYPPER_LOCK_RETRY_DELAY)
         raise LisaException(
-            f"zypper {operation_name} failed due to persistent lock contention "
+            f"zypper {operation_name} failed due to a persistent transient error "
             f"(exit code {result.exit_code}) "
             f"after {self._ZYPPER_LOCK_MAX_RETRIES} retries "
             f"with {self._ZYPPER_LOCK_RETRY_DELAY}s delay between retries. "
