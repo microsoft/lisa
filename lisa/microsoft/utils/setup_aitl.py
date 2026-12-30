@@ -237,6 +237,12 @@ def _set_target_role_parameters(
         "Microsoft.Compute/virtualMachines/assessPatches/action",
         # for VM resize test suite
         "Microsoft.Compute/virtualMachines/vmSizes/read",
+        # for Windows recovery test suite
+        "Microsoft.Compute/virtualMachines/instanceView/read",
+        "Microsoft.Compute/virtualMachines/runCommand/action",
+        "Microsoft.Compute/virtualMachines/runCommands/read",
+        "Microsoft.Compute/virtualMachines/runCommands/write",
+        "Microsoft.Compute/virtualMachines/runCommands/delete",
         # For disk_support_restore_point & verify_vmsnapshot_extension
         "Microsoft.Compute/restorePointCollections/write",
         # For verify_vmsnapshot_extension
