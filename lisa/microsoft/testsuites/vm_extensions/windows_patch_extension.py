@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import re
 from typing import Any, Dict
 
 from assertpy import assert_that
@@ -36,7 +37,7 @@ _UNSUPPORTED_IMAGE = "The selected VM image is not supported"
     area="vm_extension",
     category="functional",
     description=f"Tests {_PUBLISHER}.{_EXTENSION_TYPE} through Azure patch APIs.",
-    tags=["VM_Extension", _TAG],
+    tags=["VM_Extension"],
     requirement=simple_requirement(
         supported_features=[AzureExtension],
         supported_platform_type=[AZURE],
@@ -51,7 +52,8 @@ class WindowsPatchExtensionBVT(TestSuite):
         Skips when the Windows Azure Guest Agent is not running. Checks for
         updates through the Azure assess-patches API, which makes Azure install
         Microsoft.CPlat.Core.WindowsPatchExtension. Verifies the assessment
-        succeeds and the extension is provisioned on the VM.
+        succeeds and the handler is installed under C:\\Packages\\Plugins.
+        Azure does not list this handler as a VM extension resource.
         """,
         priority=1,
         timeout=900,
@@ -72,7 +74,6 @@ class WindowsPatchExtensionBVT(TestSuite):
         """,
         priority=3,
         timeout=INSTALL_TIMEOUT + 1800,
-        tags=[_TAG],
     )
     def verify_windows_vm_install_patches(
         self, node: Node, environment: Environment, log: Logger
@@ -117,19 +118,28 @@ class WindowsPatchExtensionBVT(TestSuite):
         assert_that(result.get("status")).described_as(
             f"Expected assess patches to succeed. Result: {result}"
         ).is_equal_to("Succeeded")
-        self._verify_extension_provisioned(node)
+        self._verify_handler_installed(node, log)
 
-    def _verify_extension_provisioned(self, node: Node) -> None:
-        states = [
-            str(extension.provisioning_state)
-            for extension in node.features[AzureExtension].list_all()
-            if (extension.publisher or "").casefold() == _PUBLISHER.casefold()
-            and (extension.type_properties_type or "").casefold()
-            == _EXTENSION_TYPE.casefold()
+    def _verify_handler_installed(self, node: Node, log: Logger) -> None:
+        # Azure installs this handler for patch operations without listing it
+        # as a VM extension resource, so check the guest plugin directory.
+        result = node.execute(
+            "powershell.exe -NoProfile -NonInteractive -Command "
+            f'"Get-ChildItem C:\\Packages\\Plugins\\{_PUBLISHER}.{_EXTENSION_TYPE} '
+            "-Directory -ErrorAction SilentlyContinue "
+            '| Select-Object -ExpandProperty Name"',
+            timeout=60,
+        )
+        versions = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if re.fullmatch(r"\d+(\.\d+)+", line.strip())
         ]
-        assert_that(states).described_as(
-            f"Expected {_PUBLISHER}.{_EXTENSION_TYPE} to be provisioned"
-        ).contains("Succeeded")
+        assert_that(versions).described_as(
+            f"Expected {_PUBLISHER}.{_EXTENSION_TYPE} to be installed under "
+            "C:\\Packages\\Plugins after assess patches"
+        ).is_not_empty()
+        log.info(f"{_EXTENSION_TYPE} handler versions installed: {versions}")
 
 
 def _verify_guest_agent_running(node: Node) -> None:

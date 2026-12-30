@@ -3,6 +3,7 @@
 
 import base64
 import os
+import re
 import time
 import uuid
 from datetime import datetime
@@ -81,9 +82,11 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
 
     @TestCaseMetadata(
         description="""
-        Create an application consistent restore point for a Windows VM, which
-        makes Azure install Microsoft.Azure.RecoveryServices.VMSnapshot.
-        Validate the restore point succeeds and the extension is provisioned.
+        Create a restore point for a Windows VM, which makes Azure install
+        Microsoft.Azure.RecoveryServices.VMSnapshot in the guest. Validate the
+        restore point succeeds and the handler is installed under
+        C:\\Packages\\Plugins. Azure does not list this handler as a VM
+        extension resource.
         """,
         priority=1,
         requirement=simple_requirement(
@@ -97,16 +100,23 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
         self, log: Logger, node: Node, environment: Environment
     ) -> None:
         self._verify_vmsnapshot_extension(log, node, environment)
-        states = [
-            str(extension.provisioning_state)
-            for extension in node.features[AzureExtension].list_all()
-            if (extension.publisher or "").casefold()
-            == "microsoft.azure.recoveryservices"
-            and (extension.type_properties_type or "").casefold() == "vmsnapshot"
+        result = node.execute(
+            "powershell.exe -NoProfile -NonInteractive -Command "
+            r'"Get-ChildItem C:\Packages\Plugins\Microsoft.Azure.RecoveryServices.'
+            r"VMSnapshot -Directory -ErrorAction SilentlyContinue "
+            r'| Select-Object -ExpandProperty Name"',
+            timeout=60,
+        )
+        versions = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if re.fullmatch(r"\d+(\.\d+)+", line.strip())
         ]
-        assert_that(states).described_as(
-            "Expected Microsoft.Azure.RecoveryServices.VMSnapshot to be provisioned"
-        ).contains("Succeeded")
+        assert_that(versions).described_as(
+            "Expected Microsoft.Azure.RecoveryServices.VMSnapshot to be installed "
+            r"under C:\Packages\Plugins after the restore point"
+        ).is_not_empty()
+        log.info(f"VMSnapshot handler versions installed: {versions}")
 
     def _wait_for_restore_point(
         self,
