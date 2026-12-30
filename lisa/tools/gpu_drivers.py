@@ -709,14 +709,38 @@ class NvidiaCudaDriver(GpuDriver):
 
         major_version = self.node.os.information.version.major
 
-        # Add Mariner NVIDIA repository
-        self.node.os.add_repository(
-            f"https://raw.githubusercontent.com/microsoft/CBL-Mariner/"
-            f"{major_version}.0/toolkit/docs/nvidia/mariner-nvidia.repo"
-        )
+        if major_version == 4:
+            self.node.os.install_packages(
+                ["kernel-devel-matched", "kernel-headers", "dnf5-plugins"]
+            )
+            repo = (
+                "https://developer.download.nvidia.com/compute/cuda/repos/"
+                "azl4/x86_64/cuda-azl4.repo"
+            )
+            self.node.execute(
+                f"dnf config-manager addrepo --from-repofile={repo}",
+                sudo=True,
+                expected_exit_code=0,
+                expected_exit_code_failure_message=(
+                    "failed to add NVIDIA CUDA repository"
+                ),
+            )
+            self.node.execute(
+                "dnf clean expire-cache",
+                sudo=True,
+                expected_exit_code=0,
+            )
+            self.node.os.install_packages("nvidia-open", signed=False)
+        else:
+            # Add Mariner NVIDIA repository
+            self.node.os.add_repository(
+                f"https://raw.githubusercontent.com/microsoft/CBL-Mariner/"
+                f"{major_version}.0/toolkit/docs/nvidia/mariner-nvidia.repo"
+            )
 
-        # Install CUDA
-        self.node.os.install_packages("cuda", signed=False)
+            # Install CUDA
+            self.node.os.install_packages("cuda", signed=False)
+
         self._log.info(
             f"Successfully installed CUDA driver for CBL-Mariner {major_version}"
         )
