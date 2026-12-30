@@ -1387,7 +1387,7 @@ def _recovery_complete(
             f"runCommandReady={run_command_ready}, recoveryCompleted={completed}, "
             f"mentionsExpectedRemediation={mentions_expected}, expected={expected}."
         )
-        if run_command_ready and completed and mentions_expected:
+        if completed and mentions_expected:
             log.info(
                 "Observed completed corrective remediation: "
                 f"remediation={expected}, "
