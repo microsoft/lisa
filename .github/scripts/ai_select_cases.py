@@ -723,6 +723,7 @@ def _resolve_function_tools(
     plain_calls: Dict[Tuple[str, str], Set[str]],
     cache: Dict[Tuple[str, str], Set[str]],
     visiting: Set[Tuple[str, str]],
+    unresolved_plain_calls: Optional[Set[str]] = None,
 ) -> Set[str]:
     if key in cache:
         return cache[key]
@@ -742,32 +743,26 @@ def _resolve_function_tools(
                 plain_calls,
                 cache,
                 visiting,
+                unresolved_plain_calls,
             )
         )
 
     for called_name in plain_calls.get(key, set()):
-        if (scope, called_name) in direct_tools:
+        module_key = ("", called_name)
+        if module_key in direct_tools:
             resolved_tools.update(
                 _resolve_function_tools(
-                    (scope, called_name),
+                    module_key,
                     direct_tools,
                     self_calls,
                     plain_calls,
                     cache,
                     visiting,
+                    unresolved_plain_calls,
                 )
             )
-        elif ("", called_name) in direct_tools:
-            resolved_tools.update(
-                _resolve_function_tools(
-                    ("", called_name),
-                    direct_tools,
-                    self_calls,
-                    plain_calls,
-                    cache,
-                    visiting,
-                )
-            )
+        elif unresolved_plain_calls is not None:
+            unresolved_plain_calls.add(called_name)
 
     visiting.remove(key)
     cache[key] = resolved_tools
@@ -2165,12 +2160,25 @@ def _testsuite_logic_callers(source: ast.Module) -> Dict[str, Set[str]]:
             for hook in ("before_case", "after_case", "before_suite", "after_suite")
             if (scope, hook) in direct
         ]
-        callers[f"{scope}.{node.name}"] = set().union(
+        unresolved_calls: Set[str] = set()
+        resolved_calls = set().union(
             *[
-                _resolve_function_tools(key, direct, self_calls, plain_calls, {}, set())
+                _resolve_function_tools(
+                    key,
+                    direct,
+                    self_calls,
+                    plain_calls,
+                    {},
+                    set(),
+                    unresolved_calls,
+                )
                 for key in keys
             ]
         )
+        resolved_calls.update(
+            f"__unresolved_call__:{name}" for name in unresolved_calls
+        )
+        callers[f"{scope}.{node.name}"] = resolved_calls
     return callers
 
 
@@ -2401,6 +2409,16 @@ def testsuite_coverage(
             key = f"{scope}.{node.name}" if scope else node.name
             if key in candidates:
                 mandatory.append(key)
+                continue
+            unresolved_binding = f"__unresolved_call__:{node.name}"
+            if any(
+                unresolved_binding in callers.get(name, set()) for name in candidates
+            ):
+                print(
+                    f"Cannot prove bare-call binding for {path}:{key}; "
+                    "retaining its candidate cases."
+                )
+                mandatory.extend(candidates)
                 continue
             matching = [name for name in candidates if key in callers.get(name, set())]
             if (

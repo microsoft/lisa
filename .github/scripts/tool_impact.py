@@ -33,6 +33,68 @@ def _retrieved_tool(node: ast.AST) -> str:
     return ""
 
 
+def _statement_sequences(
+    node: ast.AST, parents: Dict[ast.AST, ast.AST]
+) -> Iterator[Tuple[List[ast.stmt], int]]:
+    current = node
+    while current in parents:
+        parent = parents[current]
+        for field_name in ("body", "orelse", "finalbody"):
+            statements = getattr(parent, field_name, None)
+            if isinstance(statements, list) and current in statements:
+                yield statements, statements.index(current)
+                break
+        current = parent
+
+
+def _contains_control_exit(node: ast.AST, root: bool = True) -> bool:
+    if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if not root and isinstance(
+        node,
+        (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+    ):
+        return False
+    return any(
+        _contains_control_exit(child, root=False)
+        for child in ast.iter_child_nodes(node)
+    )
+
+
+def _block_always_exits(statements: List[ast.stmt]) -> bool:
+    return any(
+        isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+        or (
+            isinstance(statement, ast.If)
+            and bool(statement.orelse)
+            and _block_always_exits(statement.body)
+            and _block_always_exits(statement.orelse)
+        )
+        for statement in statements
+    )
+
+
+def _preceding_exit_guards(
+    node: ast.AST, parents: Dict[ast.AST, ast.AST]
+) -> Iterator[ast.expr]:
+    for statements, index in _statement_sequences(node, parents):
+        for statement in statements[:index]:
+            if not isinstance(statement, ast.If) or not _contains_control_exit(
+                statement
+            ):
+                continue
+            body_exits = _block_always_exits(statement.body)
+            else_exits = bool(statement.orelse) and _block_always_exits(
+                statement.orelse
+            )
+            if body_exits and not else_exits:
+                yield ast.UnaryOp(op=ast.Not(), operand=statement.test)
+            elif else_exits and not body_exits:
+                yield statement.test
+            else:
+                yield ast.Name(id="UNRESOLVED_REACHABILITY", ctx=ast.Load())
+
+
 def _declared_tool_dependencies(owner: ast.ClassDef) -> Set[str]:
     """Return Tool class names declared by a Tool's dependencies property."""
     dependencies: Set[str] = set()
@@ -55,6 +117,7 @@ def _declared_tool_dependencies(owner: ast.ClassDef) -> Set[str]:
 
 
 def _guards(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> Iterator[ast.expr]:
+    target = node
     while node in parents:
         parent = parents[node]
         if isinstance(parent, ast.If):
@@ -62,7 +125,15 @@ def _guards(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> Iterator[ast.expr
                 yield parent.test
             elif node in parent.orelse:
                 yield ast.UnaryOp(op=ast.Not(), operand=parent.test)
+        elif isinstance(parent, ast.BoolOp) and node in parent.values:
+            index = parent.values.index(node)
+            for operand in parent.values[:index]:
+                if isinstance(parent.op, ast.And):
+                    yield operand
+                else:
+                    yield ast.UnaryOp(op=ast.Not(), operand=operand)
         node = parent
+    yield from _preceding_exit_guards(target, parents)
 
 
 def _implementation_guards(

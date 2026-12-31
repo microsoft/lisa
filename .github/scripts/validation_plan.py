@@ -240,6 +240,18 @@ def _has_negated_os_guard(node: ast.AST) -> bool:
     )
 
 
+def _has_unsafe_os_disjunction(node: ast.AST) -> bool:
+    return any(
+        isinstance(item, ast.BoolOp)
+        and isinstance(item.op, ast.Or)
+        and any(
+            not _is_pure_os_guard(value) or _has_negated_os_guard(value)
+            for value in item.values
+        )
+        for item in ast.walk(node)
+    )
+
+
 def _line_in_node(node: ast.AST, line: int) -> bool:
     start = getattr(node, "lineno", None)
     if not isinstance(start, int):
@@ -259,12 +271,14 @@ def _changed_if_guard_context(node: ast.If, line: int) -> Tuple[Set[str], str]:
     else_branch = any(_line_in_node(item, line) for item in node.orelse)
     result: Tuple[Set[str], str] = (set(), "")
     if positive_branch and guard_os_names:
+        markers: List[str] = []
         if not _is_pure_os_guard(node.test):
-            result = (os_names, "MANUAL_OS_RUNTIME_GUARD")
-        elif _has_negated_os_guard(node.test) and not os_names:
-            result = (set(), "UNRESOLVED_OS_BRANCH")
-        else:
-            result = (os_names, "")
+            markers.append("MANUAL_OS_RUNTIME_GUARD")
+        if _has_unsafe_os_disjunction(node.test) or (
+            _has_negated_os_guard(node.test) and not os_names
+        ):
+            markers.append("UNRESOLVED_OS_BRANCH")
+        result = (os_names, "\n".join(markers))
     elif else_branch:
         is_elif = any(
             isinstance(item, ast.If) and _line_in_node(item, line)
@@ -324,6 +338,8 @@ def _append_guard_context(
         contexts.append("MANUAL_OS_RUNTIME_GUARD")
     if _has_negated_os_guard(guard):
         contexts.append("NEGATED_OS_GUARD")
+    if _has_unsafe_os_disjunction(guard):
+        contexts.append("UNRESOLVED_OS_BRANCH")
 
 
 def _changed_lines_os_context(
@@ -525,14 +541,24 @@ def build_validation_plan(
         impact = tool_change_impact(tree, lines)
         for guard in impact.factory_guards:
             if not _is_pure_os_guard(guard):
-                prerequisites.append(
-                    f"{path}: factory selection requires {ast.unparse(guard)}."
+                requirement = (
+                    "reachability cannot be established; manually validate "
+                    "the factory-selected path"
+                    if isinstance(guard, ast.Name)
+                    and guard.id == "UNRESOLVED_REACHABILITY"
+                    else f"factory selection requires {ast.unparse(guard)}"
                 )
+                prerequisites.append(f"{path}: {requirement}.")
         for caller, guard, helper in impact.guarded_calls:
             if not _is_pure_os_guard(guard):
-                prerequisites.append(
-                    f"{path}:{caller} requires {ast.unparse(guard)}.\n{helper}"
+                requirement = (
+                    "reachability cannot be established; manually validate "
+                    "the changed Tool path"
+                    if isinstance(guard, ast.Name)
+                    and guard.id == "UNRESOLVED_REACHABILITY"
+                    else f"requires {ast.unparse(guard)}"
                 )
+                prerequisites.append(f"{path}:{caller} {requirement}.\n{helper}")
     if not prerequisites:
         return plan
     if plan["status"] == "manual_required":
