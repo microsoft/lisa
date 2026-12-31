@@ -36,7 +36,8 @@ _UNSUPPORTED_IMAGE = "The selected VM image is not supported"
 @TestSuiteMetadata(
     area="vm_extension",
     category="functional",
-    description=f"Tests {_PUBLISHER}.{_EXTENSION_TYPE} through Azure patch APIs.",
+    description="Tests Microsoft.CPlat.Core.WindowsPatchExtension through Azure "
+    "patch APIs.",
     tags=["VM_Extension"],
     requirement=simple_requirement(
         supported_features=[AzureExtension],
@@ -73,7 +74,8 @@ class WindowsPatchExtensionBVT(TestSuite):
         updates.
         """,
         priority=3,
-        timeout=INSTALL_TIMEOUT + 1800,
+        # INSTALL_TIMEOUT plus 30 minutes; a literal keeps docs generation working.
+        timeout=10800,
     )
     def verify_windows_vm_install_patches(
         self, node: Node, environment: Environment, log: Logger
@@ -148,6 +150,8 @@ def _verify_guest_agent_running(node: Node) -> None:
         '"(Get-Service -Name WindowsAzureGuestAgent -ErrorAction '
         'SilentlyContinue).Status"',
         timeout=60,
+        expected_exit_code=0,
+        expected_exit_code_failure_message="Failed to query WindowsAzureGuestAgent",
     ).stdout.strip()
     if status != "Running":
         raise SkippedException(
