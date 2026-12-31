@@ -3,6 +3,7 @@
 
 import base64
 import os
+import re
 import time
 import uuid
 from datetime import datetime
@@ -78,6 +79,44 @@ class VmSnapsotLinuxBVTExtension(TestSuite):
         self, log: Logger, node: Node, environment: Environment
     ) -> None:
         self._verify_vmsnapshot_extension(log, node, environment)
+
+    @TestCaseMetadata(
+        description="""
+        Create a restore point for a Windows VM, which makes Azure install
+        Microsoft.Azure.RecoveryServices.VMSnapshot in the guest. Validate the
+        restore point succeeds and the handler is installed under
+        C:\\Packages\\Plugins. Azure does not list this handler as a VM
+        extension resource.
+        """,
+        priority=1,
+        requirement=simple_requirement(
+            supported_features=[AzureExtension, CvmDisabled()],
+            supported_os=[Windows],
+            supported_platform_type=[AZURE],
+        ),
+        tags=["microsoft.azure.recoveryservices.vmsnapshot"],
+    )
+    def verify_vmsnapshot_extension_windows(
+        self, log: Logger, node: Node, environment: Environment
+    ) -> None:
+        self._verify_vmsnapshot_extension(log, node, environment)
+        result = node.execute(
+            "powershell.exe -NoProfile -NonInteractive -Command "
+            r'"Get-ChildItem C:\Packages\Plugins\Microsoft.Azure.RecoveryServices.'
+            r"VMSnapshot -Directory -ErrorAction SilentlyContinue "
+            r'| Select-Object -ExpandProperty Name"',
+            timeout=60,
+        )
+        versions = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if re.fullmatch(r"\d+(\.\d+)+", line.strip())
+        ]
+        assert_that(versions).described_as(
+            "Expected Microsoft.Azure.RecoveryServices.VMSnapshot to be installed "
+            r"under C:\Packages\Plugins after the restore point"
+        ).is_not_empty()
+        log.info(f"VMSnapshot handler versions installed: {versions}")
 
     def _wait_for_restore_point(
         self,
