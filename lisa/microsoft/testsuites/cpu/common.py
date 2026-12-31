@@ -21,6 +21,19 @@ def check_runnable(node: Node) -> None:
         )
 
 
+def get_synthetic_nic_name(node: Node) -> str:
+    # The synthetic network adapter (hv_netvsc) isn't always named eth0, and
+    # MANA Direct vms have none, the MANA VF is the only nic.
+    synthetic_nics = node.nics.get_synthetic_devices()
+    if not synthetic_nics:
+        raise SkippedException(
+            "no synthetic network adapter (hv_netvsc) on the node, e.g. a MANA "
+            "Direct vm, so there are no network channels to test."
+        )
+    default_nic = node.nics.default_nic
+    return default_nic if default_nic in synthetic_nics else synthetic_nics[0]
+
+
 def set_interrupts_assigned_cpu(
     log: Logger, node: Node, target_cpu: str = "0"
 ) -> Dict[str, str]:
