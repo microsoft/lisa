@@ -82,7 +82,15 @@ def get_idle_cpus(node: Node) -> List[str]:
 
 def set_cpu_state_serial(
     log: Logger, node: Node, idle_cpu: List[str], state: str
-) -> None:
+) -> List[str]:
+    """
+    Set the CPUs to the state one by one and return the CPUs that were changed.
+    When taking CPUs offline, a CPU that the kernel refuses to offline because
+    the remaining online CPUs can't take over its IRQ vectors is left online.
+    This is by design on large VMs, where the last non-boot CPUs can't be
+    offlined.
+    """
+    changed_cpus: List[str] = []
     for target_cpu in idle_cpu:
         log.debug(f"setting cpu{target_cpu} to {state}.")
         if state == CPUState.ONLINE:
@@ -90,12 +98,41 @@ def set_cpu_state_serial(
         else:
             set_state = set_cpu_state(node, target_cpu, False)
         if not set_state:
+            if state == CPUState.OFFLINE and _is_cpu_vector_exhausted(node, target_cpu):
+                log.info(
+                    f"kernel refused to offline cpu{target_cpu}: not enough "
+                    "IRQ vectors on the online CPUs. Leaving it online."
+                )
+                continue
             raise BadEnvironmentStateException(
                 (
                     f"Expected cpu{target_cpu} state: {state}."
                     f"The test failed leaving cpu{target_cpu} in a bad state."
                 ),
             )
+        changed_cpus.append(target_cpu)
+    return changed_cpus
+
+
+def set_idle_cpus_offline(log: Logger, node: Node, idle_cpu: List[str]) -> List[str]:
+    offline_cpus = set_cpu_state_serial(log, node, idle_cpu, CPUState.OFFLINE)
+    if not offline_cpus:
+        raise SkippedException(
+            "the kernel refused to offline all idle cpus, "
+            "no cpu can be used to test hotplug."
+        )
+    return offline_cpus
+
+
+def _is_cpu_vector_exhausted(node: Node, cpu: str) -> bool:
+    # e.g. "CPU 255 has 133 vectors, 62 available. Cannot disable CPU"
+    result = node.execute(
+        f"dmesg | grep -E 'CPU {cpu} has [0-9]+ vectors, [0-9]+ available\\. "
+        "Cannot disable CPU'",
+        sudo=True,
+        shell=True,
+    )
+    return result.exit_code == 0
 
 
 def set_idle_cpu_offline_online(log: Logger, node: Node, idle_cpu: List[str]) -> None:
