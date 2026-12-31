@@ -229,6 +229,13 @@ class WinREValidationScenario:
         self.log.info(
             "WinRE artifact URLs are ready; beginning BugChecker installation."
         )
+        identity_id = self.artifact_configuration.managed_identity_resource_id
+        identity = self.compute.get(self.group, self.vm_name).identity
+        assigned = identity and identity.user_assigned_identities
+        if not any(key.casefold() == identity_id.casefold() for key in assigned or {}):
+            _attach_artifact_managed_identity(
+                self.compute, self.group, self.vm_name, identity_id, self.log
+            )
         _install_bugchecker(
             self.arm,
             self.group,
