@@ -720,7 +720,7 @@ def _wait_for_extension_ready(
     log: Logger,
     timeout: int = 1800,
 ) -> None:
-    _wait_for(
+    view = _wait_for(
         compute,
         group,
         vm_name,
@@ -729,6 +729,11 @@ def _wait_for_extension_ready(
         timeout,
         log,
         fail_on_timeout=True,
+    )
+    extension = _recovery_extension(view)
+    log.info(
+        f"Windows Recovery Extension: type={extension.type or 'unknown'}, "
+        f"version={extension.type_handler_version or 'unknown'}."
     )
 
 
