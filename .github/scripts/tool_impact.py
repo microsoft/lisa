@@ -33,6 +33,27 @@ def _retrieved_tool(node: ast.AST) -> str:
     return ""
 
 
+def _declared_tool_dependencies(owner: ast.ClassDef) -> Set[str]:
+    """Return Tool class names declared by a Tool's dependencies property."""
+    dependencies: Set[str] = set()
+    for method in owner.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if method.name != "dependencies":
+            continue
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            if not isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                continue
+            dependencies.update(
+                _name(item)
+                for item in node.value.elts
+                if isinstance(item, (ast.Name, ast.Attribute))
+            )
+    return dependencies
+
+
 def _guards(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> Iterator[ast.expr]:
     while node in parents:
         parent = parents[node]
@@ -210,7 +231,10 @@ def tool_change_impact(source: ast.Module, lines: Set[int]) -> ToolImpact:
             name
             for name, owner in classes.items()
             if name in tool_classes
-            and any(_retrieved_tool(node) in impacted for node in ast.walk(owner))
+            and (
+                any(_retrieved_tool(node) in impacted for node in ast.walk(owner))
+                or bool(_declared_tool_dependencies(owner) & impacted)
+            )
         }
         added = (ancestors | consumers) & classes.keys()
         if added <= impacted:

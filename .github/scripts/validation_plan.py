@@ -178,6 +178,23 @@ def _os_names(node: ast.AST) -> Set[str]:
     return result
 
 
+def _positive_os_names(node: ast.AST) -> Set[str]:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return set()
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        return _os_names(node)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "isinstance"
+        and len(node.args) == 2
+    ):
+        return _os_names(node.args[1])
+    return set().union(
+        *(_positive_os_names(child) for child in ast.iter_child_nodes(node))
+    )
+
+
 def _is_os_value_expression(node: ast.AST) -> bool:
     return (isinstance(node, ast.Name) and node.id == "os") or (
         isinstance(node, ast.Attribute) and node.attr == "os"
@@ -234,23 +251,34 @@ def _line_in_node(node: ast.AST, line: int) -> bool:
 
 
 def _changed_if_guard_context(node: ast.If, line: int) -> Tuple[Set[str], str]:
-    os_names = _os_names(node.test)
+    guard_os_names = _os_names(node.test)
+    os_names = _positive_os_names(node.test)
     positive_branch = _line_in_node(node.test, line) or any(
         _line_in_node(item, line) for item in node.body
     )
     else_branch = any(_line_in_node(item, line) for item in node.orelse)
-    if positive_branch and os_names:
+    result: Tuple[Set[str], str] = (set(), "")
+    if positive_branch and guard_os_names:
         if not _is_pure_os_guard(node.test):
-            return set(), "MANUAL_OS_RUNTIME_GUARD"
-        if _has_negated_os_guard(node.test):
-            return set(), "UNRESOLVED_OS_BRANCH"
-        return os_names, ""
-    if else_branch:
-        if not _is_pure_os_guard(node.test):
-            return set(), "MANUAL_OS_RUNTIME_GUARD"
-        if os_names:
-            return set(), "UNRESOLVED_OS_BRANCH"
-    return set(), ""
+            result = (os_names, "MANUAL_OS_RUNTIME_GUARD")
+        elif _has_negated_os_guard(node.test) and not os_names:
+            result = (set(), "UNRESOLVED_OS_BRANCH")
+        else:
+            result = (os_names, "")
+    elif else_branch:
+        is_elif = any(
+            isinstance(item, ast.If) and _line_in_node(item, line)
+            for item in node.orelse
+        )
+        if is_elif:
+            if guard_os_names and not _is_pure_os_guard(node.test):
+                result = (set(), "MANUAL_OS_RUNTIME_GUARD")
+        elif guard_os_names:
+            if not _is_pure_os_guard(node.test):
+                result = (set(), "MANUAL_OS_RUNTIME_GUARD")
+            else:
+                result = (set(), "UNRESOLVED_OS_BRANCH")
+    return result
 
 
 def changed_class_attributes(
@@ -290,12 +318,12 @@ def changed_class_attributes(
 def _append_guard_context(
     guard: ast.expr, names: Set[str], contexts: List[str]
 ) -> None:
-    names.update(_os_names(guard))
+    names.update(_positive_os_names(guard))
     contexts.append(ast.unparse(guard))
     if not _is_pure_os_guard(guard):
         contexts.append("MANUAL_OS_RUNTIME_GUARD")
     if _has_negated_os_guard(guard):
-        contexts.append("UNRESOLVED_OS_BRANCH")
+        contexts.append("NEGATED_OS_GUARD")
 
 
 def _changed_lines_os_context(
@@ -356,6 +384,10 @@ def _changed_file_os_context(
     )
     names.update(line_names)
     contexts.extend(line_contexts)
+    if "NEGATED_OS_GUARD" in contexts:
+        contexts = [item for item in contexts if item != "NEGATED_OS_GUARD"]
+        if not names:
+            contexts.append("UNRESOLVED_OS_BRANCH")
     return names, contexts
 
 
@@ -410,10 +442,10 @@ def _image_candidates(
         return list(dict.fromkeys(explicit_images))
     if "UNRESOLVED_OS_BRANCH" in context:
         raise ValueError("Negative/else OS branch needs explicit validationImages.")
-    if re.search(r"\bversion\b.*(?:[<>]=?|==)|parse_version\s*\(", context):
+    if re.search(r"\b(?:version|release)\b.*(?:[<>]=?|==)|parse_version\s*\(", context):
         raise ValueError(
-            "Version-specific change needs explicit validationImages from the reviewed "
-            "list; automatic selection cannot prove version-branch coverage."
+            "Version- or release-specific change needs explicit validationImages from "
+            "the reviewed list; automatic selection cannot prove branch coverage."
         )
     arm = bool(re.search(r"\b(?:arm64|aarch64)\b", context, re.IGNORECASE))
     gen1 = bool(re.search(r"\bgen1\b", context, re.IGNORECASE))
@@ -463,6 +495,7 @@ def build_validation_plan(
         for name, path in case_files.items()
     ):
         return manual_plan(case_files, metadata, required_cases, reasons)
+    _, os_context = changed_os_context(repo_root, changed_lines)
     plan = _azure_validation_plan(
         repo_root,
         case_files,
@@ -473,12 +506,29 @@ def build_validation_plan(
         metadata,
     )
     prerequisites: List[str] = []
+    if "MANUAL_OS_RUNTIME_GUARD" in os_context:
+        guard_context = [
+            item.strip()
+            for item in os_context.splitlines()
+            if item.strip()
+            and item.strip() not in ("MANUAL_OS_RUNTIME_GUARD", "NEGATED_OS_GUARD")
+        ]
+        prerequisites.append(
+            "Verify the runtime-dependent OS guard before execution:\n"
+            + "\n".join(dict.fromkeys(guard_context))
+        )
     for path, lines in changed_lines.items():
         file_path = repo_root / path
         if file_path.suffix != ".py" or not file_path.is_file():
             continue
         tree = ast.parse(file_path.read_text(encoding="utf-8"))
-        for caller, guard, helper in tool_change_impact(tree, lines).guarded_calls:
+        impact = tool_change_impact(tree, lines)
+        for guard in impact.factory_guards:
+            if not _is_pure_os_guard(guard):
+                prerequisites.append(
+                    f"{path}: factory selection requires {ast.unparse(guard)}."
+                )
+        for caller, guard, helper in impact.guarded_calls:
             if not _is_pure_os_guard(guard):
                 prerequisites.append(
                     f"{path}:{caller} requires {ast.unparse(guard)}.\n{helper}"
@@ -525,16 +575,6 @@ def _azure_validation_plan(
     metadata: Dict[str, TestCaseMetadata],
 ) -> ValidationPlan:
     os_names, context = changed_os_context(repo_root, changed_lines)
-    if "MANUAL_OS_RUNTIME_GUARD" in context:
-        return manual_plan(
-            case_files,
-            metadata,
-            required_cases,
-            reasons,
-            "Changed code is guarded by an OS and runtime condition. "
-            "Manually verify both prerequisites; selecting an image alone "
-            "cannot prove that the path executes.",
-        )
     catalog = reviewed_images(repo_root)
     candidates = _image_candidates(catalog, context, explicit_images)
     for os_name in sorted(os_names):

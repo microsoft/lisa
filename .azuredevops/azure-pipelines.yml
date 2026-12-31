@@ -230,7 +230,9 @@ jobs:
         # untrusted. Reject anything that is not a plain test-case
         # identifier before it flows into ##vso commands or the shell.
         for name in cases + recommended_names:
-            if not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", name):
+            if not re.fullmatch(
+                r"[A-Za-z0-9_]+(?: [A-Za-z0-9_]+)*\.[A-Za-z0-9_]+", name
+            ):
                 raise ValueError(f"Invalid test case name: {name!r}")
         for image in images:
             if not re.fullmatch(r"[A-Za-z0-9 ._-]+", image):

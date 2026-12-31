@@ -546,8 +546,13 @@ def _without_removed_test_cases(
         return "", True, None
 
     # Text diff anchors can land in an unchanged neighbor after a method deletion.
+    suite_names = {
+        node.name: _suite_display_name(node)
+        for node in after.body
+        if isinstance(node, ast.ClassDef)
+    }
     changed_methods = [
-        f"{key[0]}.{key[1]}"
+        f"{suite_names.get(key[0], key[0])}.{key[1]}"
         for key, method in new_methods.items()
         if key not in old_methods or ast.dump(old_methods[key]) != ast.dump(method)
     ]
@@ -1254,7 +1259,9 @@ def _case_os_calls(source: ast.Module, affected: Set[str]) -> Dict[str, Set[str]
                 for item in child.decorator_list
             ):
                 continue
-            result[f"{cls.name}.{child.name}"] = _resolve_function_tools(
+            result[
+                f"{_suite_display_name(cls)}.{child.name}"
+            ] = _resolve_function_tools(
                 (cls.name, child.name), direct, self_calls, plain_calls, {}, set()
             )
     return result
