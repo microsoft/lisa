@@ -8,17 +8,17 @@ from typing import Any, Dict
 
 from azure.core.exceptions import HttpResponseError
 from microsoft.testsuites.vm_extensions.runtime_extensions.common import (
+    execute_command,
     retrieve_storage_account_name_and_key,
     retrieve_storage_blob_url,
 )
 from microsoft.testsuites.vm_extensions.vm_extension_base import VmExtensionTestBase
 
 from lisa import Logger, Node, TestCaseMetadata, TestSuiteMetadata, simple_requirement
-from lisa.environment import Environment
+from lisa.environment import Environment, EnvironmentStatus
 from lisa.operating_system import BSD
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.features import AzureExtension
-from lisa.sut_orchestrator.azure.tools import Waagent
 
 
 @TestSuiteMetadata(
@@ -44,8 +44,11 @@ from lisa.sut_orchestrator.azure.tools import Waagent
     12. File uri (pointing to python script) and command in public settings
 
     """,
-    tags=["VM_Extension"],
+    tags=["VM_Extension", "RunCommandV1"],
+    reuse_deployed_environment=True,
     requirement=simple_requirement(
+        environment_status=EnvironmentStatus.Deployed,
+        remote_connection_required=False,
         supported_features=[AzureExtension],
         supported_platform_type=[AZURE],
         unsupported_os=[BSD],
@@ -78,12 +81,17 @@ class RunCommandV1Tests(VmExtensionTestBase):  # type: ignore[misc]
     def microsoft_cplat_core_runcommandlinux_boot_validation_test(
         self, log: Logger, node: Node, variables: Dict[str, Any]
     ) -> None:
-        self._boot_validation(
-            node=node,
-            log=log,
-            variables=variables,
-            settings={"commandToExecute": "echo 'RCv1 boot validation success'"},
+        marker = "/tmp/rcv1-boot-validation.txt"
+        result = self._install(
+            node,
+            variables,
+            settings={"commandToExecute": f"touch {marker}"},
         )
+        try:
+            self._assert_provisioned(result, variables)
+            execute_command(marker, 0, node)
+        finally:
+            self._uninstall(node)
 
     @TestCaseMetadata(
         description="""
@@ -452,7 +460,8 @@ class RunCommandV1Tests(VmExtensionTestBase):  # type: ignore[misc]
             node=node,
             variables=variables,
             settings=settings,
-            assert_exception=HttpResponseError,
+            test_file=test_file,
+            expected_exit_code=2,
         )
 
     @TestCaseMetadata(
@@ -565,7 +574,7 @@ class RunCommandV1Tests(VmExtensionTestBase):  # type: ignore[misc]
         container_name = "rcv1lisa-public"
         blob_name = "python.py"
         test_file = "/tmp/rcv1-python.txt"
-        python_command, _ = node.tools[Waagent].get_python_cmd()
+        python_command = "python3"
 
         blob_url = retrieve_storage_blob_url(
             node=node,
@@ -581,6 +590,90 @@ class RunCommandV1Tests(VmExtensionTestBase):  # type: ignore[misc]
             "commandToExecute": f"{python_command} {blob_name}",
         }
 
+        self._create_and_verify_extension_run(
+            node=node,
+            variables=variables,
+            settings=settings,
+            test_file=test_file,
+            expected_exit_code=0,
+        )
+
+    @TestCaseMetadata(
+        description="Run public and protected inline commands and base64 scripts.",
+        priority=3,
+    )
+    def verify_inline_settings_variants(
+        self, node: Node, variables: Dict[str, Any]
+    ) -> None:
+        cases = (
+            (
+                {"commandToExecute": "touch /tmp/rcv1-inline-public-command.txt"},
+                {},
+                "/tmp/rcv1-inline-public-command.txt",
+            ),
+            (
+                {},
+                {"commandToExecute": "touch /tmp/rcv1-inline-protected-command.txt"},
+                "/tmp/rcv1-inline-protected-command.txt",
+            ),
+            (
+                {
+                    "script": base64.b64encode(
+                        b"#!/bin/sh\ntouch /tmp/rcv1-inline-public-script.txt\n"
+                    ).decode()
+                },
+                {},
+                "/tmp/rcv1-inline-public-script.txt",
+            ),
+            (
+                {},
+                {
+                    "script": base64.b64encode(
+                        b"#!/bin/sh\ntouch /tmp/rcv1-inline-protected-script.txt\n"
+                    ).decode()
+                },
+                "/tmp/rcv1-inline-protected-script.txt",
+            ),
+        )
+        for settings, protected_settings, test_file in cases:
+            self._create_and_verify_extension_run(
+                node=node,
+                variables=variables,
+                settings=settings,
+                protected_settings=protected_settings,
+                test_file=test_file,
+                expected_exit_code=0,
+            )
+
+    @TestCaseMetadata(
+        description="Preserve CRLF bytes when skipDos2Unix is enabled.",
+        priority=5,
+    )
+    def verify_skip_dos_to_unix(
+        self,
+        node: Node,
+        environment: Environment,
+        variables: Dict[str, Any],
+    ) -> None:
+        container_name = "rcv1lisa"
+        blob_name = "preserve-crlf.sh"
+        test_file = "/tmp/rcv1-preserved-crlf.txt"
+        blob_url = retrieve_storage_blob_url(
+            node=node,
+            environment=environment,
+            container_name=container_name,
+            blob_name=blob_name,
+            test_file=test_file,
+            script=f"#!/bin/sh\r\ntouch {test_file}\r\n",
+            is_sas=True,
+        )
+        settings = {
+            "fileUris": [blob_url],
+            "commandToExecute": (
+                f"grep -q \"$(printf '\\r')\" {blob_name} && " f"touch {test_file}"
+            ),
+            "skipDos2Unix": True,
+        }
         self._create_and_verify_extension_run(
             node=node,
             variables=variables,

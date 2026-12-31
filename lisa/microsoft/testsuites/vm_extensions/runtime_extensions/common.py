@@ -1,10 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
+import time
 from typing import Any, Dict, Optional
 
 from assertpy import assert_that
 from azure.core.exceptions import ResourceExistsError
+from azure.mgmt.compute.models import RunCommandInput
 from azure.storage.blob import BlobType
 
 from lisa import Node
@@ -14,13 +16,16 @@ from lisa.sut_orchestrator.azure.common import (
     AZURE_SHARED_RG_NAME,
     AzureNodeSchema,
     generate_user_delegation_sas_token,
+    get_compute_client,
+    get_node_context,
     get_or_create_storage_container,
     get_storage_account_name,
+    get_storage_client,
     get_storage_credential,
+    wait_operation,
 )
 from lisa.sut_orchestrator.azure.features import AzureExtension
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
-from lisa.sut_orchestrator.azure.tools import Waagent
 from lisa.util import SkippedException, parse_version
 
 
@@ -46,33 +51,61 @@ def create_and_verify_vmaccess_extension_run(
 
 
 def execute_command(file_name: str, expected_exit_code: int, node: Node) -> None:
-    command = f"ls '{file_name}'"
-    if expected_exit_code == 0:
-        failure_message = f"File {file_name} was not created on the test machine"
-    else:
-        failure_message = (
-            f"File {file_name} downloaded on test machine though it should not have"
-        )
-
-    node.execute(
-        command,
-        shell=True,
-        expected_exit_code=expected_exit_code,
-        expected_exit_code_failure_message=failure_message,
+    extension = node.features[AzureExtension]
+    platform = extension._platform  # type: ignore
+    assert isinstance(platform, AzurePlatform)
+    context = get_node_context(node)
+    compute = get_compute_client(platform)
+    deadline = time.monotonic() + 600
+    while True:
+        try:
+            operation = compute.virtual_machines.begin_run_command(
+                resource_group_name=context.resource_group_name,
+                vm_name=context.vm_name,
+                parameters=RunCommandInput(
+                    command_id="RunShellScript",
+                    script=[
+                        f"if test -e '{file_name}'; then echo EXISTS; "
+                        "else echo MISSING; fi"
+                    ],
+                ),
+            )
+            break
+        except ResourceExistsError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(10)
+    response = wait_operation(
+        operation,
+        time_out=600,
+        failure_identity="Run Command guest validation",
     )
+    output = "\n".join(
+        str(status.get("message") or "")
+        for status in (response or {}).get("value") or []
+    )
+    expected = "EXISTS" if expected_exit_code == 0 else "MISSING"
+    expected_state = "present" if expected == "EXISTS" else "absent"
+    assert_that(output).described_as(
+        f"Expected {file_name!r} to be {expected_state}"
+    ).contains(expected)
 
 
 def check_waagent_version_supported(node: Node) -> None:
-    waagent = node.tools[Waagent]
-    waagent_version = waagent.get_version()
-    result = parse_version(waagent_version).compare("2.4.0")
-    if result < 0:
-        waagent_auto_update_enabled = waagent.is_autoupdate_enabled()
-        if not waagent_auto_update_enabled:
-            raise SkippedException(
-                f"Node with Windows Azure Linux Agent version {waagent_version}"
-                " is lower than 2.4.0 and doesn't have multiconfig support."
-            )
+    extension = node.features[AzureExtension]
+    platform = extension._platform  # type: ignore
+    assert isinstance(platform, AzurePlatform)
+    context = get_node_context(node)
+    view = get_compute_client(platform).virtual_machines.instance_view(
+        context.resource_group_name, context.vm_name
+    )
+    agent_version = str(view.vm_agent.vm_agent_version if view.vm_agent else "").strip()
+    if agent_version and parse_version(agent_version).compare("2.4.0") < 0:
+        raise SkippedException(
+            f"Node reports Windows Azure Linux Agent version {agent_version}; "
+            "versions lower than 2.4.0 do not support the multiconfig extension "
+            "behavior required by this suite."
+        )
 
 
 def retrieve_storage_blob_url(
@@ -106,23 +139,23 @@ def retrieve_storage_blob_url(
     )
 
     blob = container_client.get_blob_client(blob_name)
-    if not blob.exists():
-        if is_public_container:
-            try:
-                container_client.set_container_access_policy(
-                    signed_identifiers={}, public_access="container"
+    if is_public_container:
+        try:
+            container_client.set_container_access_policy(
+                signed_identifiers={}, public_access="container"
+            )
+        except ResourceExistsError as ex:
+            if (
+                "public access is not permitted on this storage account"
+                in str(ex).lower()
+            ):
+                raise SkippedException(
+                    "Public access is not permitted on this storage account "
+                    f"{storage_account_name}. {ex}"
                 )
-            except ResourceExistsError as ex:
-                if (
-                    "public access is not permitted on this storage account"
-                    in str(ex).lower()
-                ):
-                    raise SkippedException(
-                        "Public access is not permitted on this storage account "
-                        f"{storage_account_name}. {ex}"
-                    )
-                raise ex
-        # Upload blob to container if doesn't exist
+            raise
+    if not blob.exists():
+        # Upload blob to container if it doesn't exist.
         container_client.upload_blob(
             name=blob_name, data=blob_data, blob_type=blob_type
         )
@@ -157,6 +190,19 @@ def retrieve_storage_account_name_and_key(
     storage_account_name = get_storage_account_name(
         subscription_id=subscription_id, location=location
     )
+    storage = get_storage_client(
+        credential=platform.credential,
+        subscription_id=subscription_id,
+        cloud=platform.cloud,
+    )
+    properties = storage.storage_accounts.get_properties(
+        AZURE_SHARED_RG_NAME, storage_account_name
+    )
+    if properties.allow_shared_key_access is False:
+        raise SkippedException(
+            f"Shared Key is disabled on {storage_account_name}; "
+            "the test will not enable it."
+        )
 
     return get_storage_credential(
         credential=platform.credential,

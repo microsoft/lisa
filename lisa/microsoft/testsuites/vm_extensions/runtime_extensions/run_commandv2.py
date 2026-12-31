@@ -4,16 +4,28 @@
 import uuid
 from typing import Any, Dict
 
+from azure.core.exceptions import HttpResponseError
 from microsoft.testsuites.vm_extensions.runtime_extensions.common import (
     check_waagent_version_supported,
     create_and_verify_vmaccess_extension_run,
+    execute_command,
     retrieve_storage_blob_url,
+)
+from microsoft.testsuites.vm_extensions.runtime_extensions.windows_common import (
+    extension_status,
 )
 from microsoft.testsuites.vm_extensions.vm_extension_base import VmExtensionTestBase
 
-from lisa import Logger, Node, TestCaseMetadata, TestSuiteMetadata, simple_requirement
-from lisa.environment import Environment
-from lisa.operating_system import BSD, CBLMariner, CpuArchitecture
+from lisa import (
+    Logger,
+    Node,
+    TestCaseMetadata,
+    TestSuiteMetadata,
+    schema,
+    simple_requirement,
+)
+from lisa.environment import Environment, EnvironmentStatus
+from lisa.operating_system import BSD
 from lisa.sut_orchestrator import AZURE
 from lisa.sut_orchestrator.azure.common import AzureNodeSchema
 from lisa.sut_orchestrator.azure.features import AzureExtension
@@ -42,7 +54,10 @@ from lisa.util import SkippedException
         12. Provided a different invalid user to run a command with (should fail)
     """,
     tags=["VM_Extension", "RunCommandHandlerLinux"],
+    reuse_deployed_environment=True,
     requirement=simple_requirement(
+        environment_status=EnvironmentStatus.Deployed,
+        remote_connection_required=False,
         supported_features=[AzureExtension],
         supported_platform_type=[AZURE],
         unsupported_os=[BSD],
@@ -55,25 +70,31 @@ class RunCommandV2Tests(VmExtensionTestBase):  # type: ignore[misc]
     DEFAULT_VERSION = "1.3"
     SUPPORTS_DELETE = False
 
-    def before_case(self, log: Logger, **kwargs: Any) -> None:
-        node: Node = kwargs.pop("node")
-        self._check_architecture_supported(node=node)
-        check_waagent_version_supported(node=node)
+    def before_case(self, node: Node, **kwargs: Any) -> None:
+        self._check_architecture_supported(node)
+        check_waagent_version_supported(node)
 
     @staticmethod
     def _check_architecture_supported(node: Node) -> None:
-        arch = node.os.get_kernel_information().hardware_platform  # type: ignore
-        if arch == CpuArchitecture.ARM64:
-            # Support RCv2 on ARM64 Mariner in Canary regions
-            if isinstance(node.os, CBLMariner):
-                node_context = node.capability.get_extended_runbook(
-                    AzureNodeSchema, AZURE
-                )
-                canary_locations = ["centraluseuap", "eastus2euap"]
-                if node_context.location in canary_locations:
-                    return
+        context = node.capability.get_extended_runbook(AzureNodeSchema, AZURE)
+        marketplace = context.marketplace
+        architecture = marketplace.architecture if marketplace else None
+        if architecture != schema.ArchitectureType.Arm64:
+            return
 
-            raise SkippedException("RunCommandv2 Extension not published on ARM64.")
+        is_mariner = False
+        if marketplace:
+            is_mariner = any(
+                token
+                in " ".join(
+                    (marketplace.publisher, marketplace.offer, marketplace.sku)
+                ).casefold()
+                for token in ("mariner", "cblmariner", "azure-linux")
+            )
+        if is_mariner and context.location in ("centraluseuap", "eastus2euap"):
+            return
+
+        raise SkippedException("RunCommandv2 Extension not published on ARM64.")
 
     @TestCaseMetadata(
         description="""
@@ -100,17 +121,19 @@ class RunCommandV2Tests(VmExtensionTestBase):  # type: ignore[misc]
     def microsoft_cplat_core_runcommandhandlerlinux_boot_validation_test(
         self, log: Logger, node: Node, variables: Dict[str, Any]
     ) -> None:
-        self._boot_validation(
-            node=node,
-            log=log,
-            variables=variables,
+        marker = "/tmp/rcv2-boot-validation.txt"
+        result = self._install(
+            node,
+            variables,
             settings={
                 "source": {
                     "CommandId": "RunShellScript",
-                    "script": "echo 'RCv2 boot validation success'",
+                    "script": f"touch {marker}",
                 }
             },
         )
+        self._assert_provisioned(result, variables)
+        execute_command(marker, 0, node)
 
     @TestCaseMetadata(
         description="""
@@ -518,3 +541,59 @@ class RunCommandV2Tests(VmExtensionTestBase):  # type: ignore[misc]
             test_file=test_file,
             expected_exit_code=2,
         )
+
+    @TestCaseMetadata(
+        description="Capture stdout/stderr and complete an ordinary command failure.",
+        priority=3,
+    )
+    def verify_output_and_script_failure(
+        self, node: Node, variables: Dict[str, Any]
+    ) -> None:
+        marker = uuid.uuid4().hex
+        settings = {
+            "source": {
+                "CommandId": "RunShellScript",
+                "script": f"echo {marker}-stdout; echo {marker}-stderr >&2; exit 23",
+            }
+        }
+        self._create_and_verify_extension_run(
+            node=node, variables=variables, settings=settings
+        )
+        _, status = extension_status(node.features[AzureExtension], self.extension_name)
+        assert f"{marker}-stdout" in status, status
+        assert f"{marker}-stderr" in status, status
+
+    @TestCaseMetadata(
+        description="Return after async execution starts and finish in the guest.",
+        priority=3,
+    )
+    def verify_async_execution(self, node: Node, variables: Dict[str, Any]) -> None:
+        test_file = f"/tmp/rcv2-async-{uuid.uuid4().hex}.txt"
+        settings = {
+            "asyncExecution": True,
+            "source": {
+                "CommandId": "RunShellScript",
+                "script": f"sleep 2; touch {test_file}",
+            },
+        }
+        self._create_and_verify_extension_run(
+            node=node, variables=variables, settings=settings
+        )
+        execute_command(test_file, 0, node)
+
+    @TestCaseMetadata(
+        description="Reject empty and malformed Run Command v2 configuration.",
+        priority=3,
+    )
+    def verify_invalid_configuration(
+        self, node: Node, variables: Dict[str, Any]
+    ) -> None:
+        for settings in ({}, {"source": {"badElement": "invalid"}}):
+            try:
+                self._install(node, variables, settings=settings)
+            except HttpResponseError:
+                continue
+            _, status = extension_status(
+                node.features[AzureExtension], self.extension_name
+            )
+            assert "failed" in status.casefold(), status
