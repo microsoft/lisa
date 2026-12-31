@@ -8,7 +8,6 @@ from typing import Any, Dict, List, NoReturn, Optional, cast
 from uuid import uuid4
 
 from azure.core.exceptions import (
-    AzureError,
     HttpResponseError,
     ResourceNotFoundError,
     ServiceRequestError,
@@ -1147,56 +1146,6 @@ def _prepare_bugchecker(
         f"previousBoot={previous_boot.isoformat()}, "
         f"currentBoot={current_boot.isoformat()}."
     )
-
-
-def _install_bugchecker_with_retry(
-    compute: Any,
-    arm: ResourceManagementClient,
-    group: str,
-    vm_name: str,
-    location: str,
-    urls: Dict[str, str],
-    identity_id: str,
-    client_id: str,
-    log: Logger,
-) -> None:
-    def attached() -> bool:
-        identity = compute.get(group, vm_name).identity
-        assigned = identity and identity.user_assigned_identities
-        return any(key.casefold() == identity_id.casefold() for key in assigned or {})
-
-    def restore_if_missing() -> bool:
-        try:
-            if attached():
-                return False
-            log.info("Restoring missing WinRE artifact identity before BugChecker.")
-            _attach_artifact_managed_identity(compute, group, vm_name, identity_id, log)
-            if not attached():
-                raise LisaException("WinRE artifact identity was not restored.")
-            return True
-        except AzureError as error:
-            raise LisaException(f"WinRE identity check failed: {error}") from error
-
-    restore_if_missing()
-    try:
-        _install_bugchecker(arm, group, vm_name, location, urls, client_id, log)
-    except HttpResponseError as error:
-        details = _azure_error_summary(error).casefold()
-        if (
-            "winrebugchecker" not in details
-            or "error code: '72'" not in details
-            or "unable to download the msi" not in details
-        ):
-            raise
-        if not restore_if_missing():
-            raise
-        log.info("Retrying BugChecker once after restoring the artifact identity.")
-        try:
-            _install_bugchecker(arm, group, vm_name, location, urls, client_id, log)
-        except (AzureError, LisaException) as retry_error:
-            raise LisaException(
-                f"BugChecker retry failed: {retry_error}"
-            ) from retry_error
 
 
 def _install_bugchecker(

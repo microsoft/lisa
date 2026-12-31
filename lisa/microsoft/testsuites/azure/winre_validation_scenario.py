@@ -18,7 +18,7 @@ from lisa.microsoft.testsuites.azure.winre_operations_logging_helper import log_
 from lisa.microsoft.testsuites.azure.winre_vm_operations import (
     _attach_artifact_managed_identity,
     _in_recovery,
-    _install_bugchecker_with_retry,
+    _install_bugchecker,
     _prepare_bugchecker,
     _raise_azure_operation_failure,
     _submit_recovery_run_command,
@@ -229,14 +229,12 @@ class WinREValidationScenario:
         self.log.info(
             "WinRE artifact URLs are ready; beginning BugChecker installation."
         )
-        _install_bugchecker_with_retry(
-            self.compute,
+        _install_bugchecker(
             self.arm,
             self.group,
             self.vm_name,
             self.machine.location,
             self.urls,
-            self.artifact_configuration.managed_identity_resource_id,
             self.artifact_configuration.managed_identity_client_id,
             self.log,
         )
