@@ -2,7 +2,7 @@
 # Licensed under the MIT license.
 import pathlib
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
@@ -14,7 +14,7 @@ from lisa.messages import (
     send_unified_perf_message,
 )
 from lisa.operating_system import BSD, CBLMariner, CentOs, Debian, Posix, Redhat, Suse
-from lisa.util import LisaException, RepoNotExistException, constants
+from lisa.util import LisaException, RepoNotExistException, SkippedException, constants
 from lisa.util.process import Process
 
 from .git import Git
@@ -85,6 +85,33 @@ class Fio(Tool):
         if not self._check_exists():
             self._install_from_src()
         return self._check_exists()
+
+    def ensure_ioengine(self, ioengine: IoEngine) -> None:
+        if self._is_ioengine_available(ioengine):
+            return
+
+        if ioengine == IoEngine.LIBAIO and isinstance(self.node.os, Redhat):
+            package = "fio-engine-libaio"
+            if self.node.os.is_package_in_repo(package):
+                self.node.os.install_packages(package)
+                if self._is_ioengine_available(ioengine, force_run=True):
+                    return
+
+        raise SkippedException(
+            f"fio IO engine '{ioengine.value}' is not available on this image "
+            "(fio --enghelp)."
+        )
+
+    def _is_ioengine_available(
+        self, ioengine: IoEngine, force_run: bool = False
+    ) -> bool:
+        result = self.run("--enghelp", force_run=force_run, sudo=True)
+        result.assert_exit_code(
+            message="Failed to query available fio IO engines", include_output=True
+        )
+        return any(
+            line.strip() == ioengine.value for line in result.stdout.splitlines()
+        )
 
     def launch(
         self,
@@ -211,14 +238,24 @@ class Fio(Tool):
         # match raw output to get iops and latency
         matched_results = self._result_pattern.match(output)
         assert matched_results, "not found matched iops and latency from fio results."
-        # 'K' in IOPS can be lower or upper case. forcing to lower for simplicity
+        # fio uses decimal SI suffixes for IOPS.
         # read: IOPS=947k, BW=3701MiB/s (3880MB/s)(434GiB/120001msec)
         # read : io=803081MB, bw=6692.3MB/s, iops=1713.3K, runt=120001msec
-        iops = matched_results.group("iops").lower()
-        if iops.endswith("k"):
-            iops_value = Decimal(iops[:-1]) * 1000
-        else:
-            iops_value = Decimal(iops)
+        # read: IOPS=15.7M, BW=60.1GiB/s (64.5GB/s)(7208GiB/120001msec)
+        iops = matched_results.group("iops").strip()
+        iops_multipliers = {"k": 1000, "m": 1000**2, "g": 1000**3}
+        suffix = iops[-1:].lower()
+        try:
+            if suffix in iops_multipliers:
+                iops_value = Decimal(iops[:-1]) * iops_multipliers[suffix]
+            else:
+                iops_value = Decimal(iops)
+        except InvalidOperation as error:
+            raise LisaException(
+                f"Invalid IOPS value in fio output: {iops!r}. Expected a number "
+                "with an optional case-insensitive k, M, or G suffix. "
+                "Inspect the raw fio output for unsupported formats."
+            ) from error
         latency = matched_results.group("latency")
 
         # create fio result object
@@ -341,6 +378,8 @@ class Fio(Tool):
     ) -> str:
         if isinstance(self.node.os, BSD):
             ioengine = IoEngine.POSIXAIO
+
+        self.ensure_ioengine(ioengine)
 
         cmd = (
             f"--ioengine={ioengine.value} --filename={filename} "

@@ -12,6 +12,7 @@ from lisa import (
     simple_requirement,
 )
 from lisa.operating_system import Debian, Ubuntu
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.tools import VcRunner
 from lisa.util import MissingPackagesException, SkippedException
 
@@ -19,6 +20,7 @@ from lisa.util import MissingPackagesException, SkippedException
 @TestSuiteMetadata(
     area="virtual_client",
     category="performance",
+    maturity="preview",
     description="""
         This test suite runs the performance test cases with Virtual Client.
     """,
@@ -32,6 +34,7 @@ class VirtualClient(TestSuite):
         requirement=simple_requirement(
             supported_os=[Debian],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def perf_vc_redis(

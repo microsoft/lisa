@@ -386,6 +386,7 @@ class LibvirtSourceInstaller(LibvirtInstaller):
             "libnl-route-3-dev",
             "libtirpc-dev",
             "libyajl-dev",
+            "libjson-c-dev",
             "libcurl4-gnutls-dev",
             "python3-pip",
         ],
@@ -402,6 +403,7 @@ class LibvirtSourceInstaller(LibvirtInstaller):
             "curl-devel",
             "ebtables",
             "yajl-devel",
+            "json-c-devel",
             "python3-pip",
             "dnsmasq",
             "nmap-ncat",
@@ -427,6 +429,11 @@ class LibvirtSourceInstaller(LibvirtInstaller):
             cwd=code_path,
             shell=True,
             sudo=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                "Libvirt Meson configuration failed. See "
+                f"{code_path}/build/meson-logs/meson-log.txt."
+            ),
         )
         self._node.execute(
             "ninja -C build",
@@ -448,7 +455,9 @@ class LibvirtSourceInstaller(LibvirtInstaller):
 
     def _install_dependencies(self) -> None:
         linux: Linux = cast(Linux, self._node.os)
-        dep_packages_list = self._distro_package_mapping[type(linux).__name__]
+        dep_packages_list = list(self._distro_package_mapping[type(linux).__name__])
+        if isinstance(linux, CBLMariner) and not linux.package_exists("libvirt"):
+            dep_packages_list.append("libvirt")
         linux.install_packages(dep_packages_list)
         result = self._node.execute("pip3 install meson", shell=True, sudo=True)
         assert not result.exit_code, "Failed to install meson"
@@ -461,6 +470,7 @@ class LibvirtSourceInstaller(LibvirtInstaller):
         code_path = _get_source_code(runbook, self._node, self.type_name(), self._log)
         self._log.info("Building source code of Libvirt...")
         self._build_and_install(code_path)
+        _fix_mariner_installation(node=self._node)
         return self._get_version()
 
 

@@ -55,7 +55,12 @@ class TcpDump(Tool):
         command = f"{self.command} -n -i {nic_name} {expression} -w {full_name}"
         if timeout > 0:
             command = f"timeout {timeout} {command}"
-        return self.node.execute_async(cmd=command, shell=True, sudo=True)
+        process = self.node.execute_async(cmd=command, shell=True, sudo=True)
+        # tcpdump can take seconds to start capturing on a busy VM. Wait for
+        # its "listening on <nic>" banner, so packets sent right after this
+        # call are captured.
+        process.wait_output("listening on", timeout=60)
+        return process
 
     # It may be called too fast, and the capture file may not be ready.
     # Use retry to wait it completed.

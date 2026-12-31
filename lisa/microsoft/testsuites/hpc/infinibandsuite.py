@@ -16,6 +16,7 @@ from lisa import (
 )
 from lisa.features import AvailabilitySetEnabled, Infiniband, Sriov
 from lisa.operating_system import BSD, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.sut_orchestrator.azure.tools import Waagent
 from lisa.tools import Find, KernelConfig, Ls, Modprobe, Ssh
 from lisa.util import (
@@ -47,6 +48,7 @@ class InfinibandSuite(TestSuite):
         requirement=simple_requirement(
             supported_features=[Infiniband],
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_ib_naming(self, log: Logger, node: Node) -> None:
@@ -82,6 +84,7 @@ class InfinibandSuite(TestSuite):
             network_interface=Sriov(),
             supported_features=[Infiniband],
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_hpc_over_sriov(self, log: Logger, node: Node) -> None:
@@ -133,6 +136,7 @@ class InfinibandSuite(TestSuite):
         requirement=simple_requirement(
             supported_features=[Infiniband],
             unsupported_os=[BSD, Windows],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_hpc_over_nd(self, log: Logger, node: Node) -> None:

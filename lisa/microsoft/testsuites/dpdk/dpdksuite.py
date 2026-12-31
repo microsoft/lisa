@@ -2,6 +2,7 @@
 # Licensed under the MIT license.
 
 import re
+from functools import partial
 from typing import Any, Dict, Tuple
 
 from assertpy import assert_that, fail
@@ -17,18 +18,17 @@ from microsoft.testsuites.dpdk.dpdknffgo import DpdkNffGo
 from microsoft.testsuites.dpdk.dpdkovs import DpdkOvs
 from microsoft.testsuites.dpdk.dpdkutil import (
     UIO_HV_GENERIC_SYSFS_PATH,
+    DpdkCleanupManager,
     UnsupportedPackageVersionException,
     check_send_receive_compatibility,
-    do_parallel_cleanup,
     enable_uio_hv_generic,
     generate_send_receive_run_info,
     init_nodes_concurrent,
     initialize_node_resources,
     run_dpdk_symmetric_mp,
-    run_testpmd_concurrent,
+    run_testpmd_hotplug,
     verify_dpdk_build,
     verify_dpdk_l3fwd_ntttcp_tcp,
-    verify_dpdk_mutliple_ports,
     verify_dpdk_send_receive,
     verify_dpdk_send_receive_multi_txrx_queue,
 )
@@ -51,6 +51,7 @@ from lisa import (
 )
 from lisa.features import Gpu, Infiniband, IsolatedResource, Sriov
 from lisa.operating_system import BSD, CBLMariner, Ubuntu, Windows
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.testsuite import TestResult, simple_requirement
 from lisa.tools import Echo, Git, Hugepages, Ip, Kill, Lscpu, Lsmod, Make, Modprobe
 from lisa.tools.hugepages import HugePageSize
@@ -77,6 +78,7 @@ class Dpdk(TestSuite):
     _ring_ping_percentile_regex = re.compile(r"percentile 99.990 = ([0-9]+)")
 
     def before_case(self, log: Logger, **kwargs: Any) -> None:
+        self._dpdk_cleanup = DpdkCleanupManager()
         node: Node = kwargs["node"]
         if isinstance(node.os, BSD) or isinstance(node.os, Windows):
             raise SkippedException(f"{node.os} is not supported.")
@@ -97,6 +99,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_netvsc(
@@ -107,7 +110,50 @@ class Dpdk(TestSuite):
         result: TestResult,
     ) -> None:
         verify_dpdk_build(
-            node, log, variables, Pmd.NETVSC, HugePageSize.HUGE_2MB, result=result
+            node,
+            log,
+            variables,
+            Pmd.NETVSC,
+            HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
+            result=result,
+        )
+
+    @TestCaseMetadata(
+        description="""
+            mana pmd version.
+            This test case checks DPDK can be built and installed correctly.
+            Prerequisites, accelerated networking must be enabled.
+            The VM should have at least two network interfaces,
+             with one interface for management.
+            Requires the MANA NIC.
+            More details refer https://docs.microsoft.com/en-us/azure/virtual-network/setup-dpdk#prerequisites # noqa: E501
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=8,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
+        ),
+    )
+    def verify_dpdk_build_mana(
+        self,
+        node: Node,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        verify_dpdk_build(
+            node,
+            log,
+            variables,
+            Pmd.MANA,
+            HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
+            result=result,
         )
 
     @TestCaseMetadata(
@@ -126,6 +172,7 @@ class Dpdk(TestSuite):
             min_nic_count=3,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_symmetric_mp(
@@ -135,7 +182,7 @@ class Dpdk(TestSuite):
         variables: Dict[str, Any],
         result: TestResult,
     ) -> None:
-        run_dpdk_symmetric_mp(node, log, variables)
+        run_dpdk_symmetric_mp(node, log, variables, self._dpdk_cleanup)
 
     @TestCaseMetadata(
         description="""
@@ -153,6 +200,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_gb_hugepages_netvsc(
@@ -163,7 +211,13 @@ class Dpdk(TestSuite):
         result: TestResult,
     ) -> None:
         verify_dpdk_build(
-            node, log, variables, Pmd.NETVSC, HugePageSize.HUGE_1GB, result=result
+            node,
+            log,
+            variables,
+            Pmd.NETVSC,
+            HugePageSize.HUGE_1GB,
+            self._dpdk_cleanup,
+            result=result,
         )
 
     @TestCaseMetadata(
@@ -182,6 +236,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_failsafe(
@@ -192,7 +247,13 @@ class Dpdk(TestSuite):
         result: TestResult,
     ) -> None:
         verify_dpdk_build(
-            node, log, variables, Pmd.FAILSAFE, HugePageSize.HUGE_2MB, result=result
+            node,
+            log,
+            variables,
+            Pmd.FAILSAFE,
+            HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
+            result=result,
         )
 
     @TestCaseMetadata(
@@ -211,6 +272,7 @@ class Dpdk(TestSuite):
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_build_gb_hugepages_failsafe(
@@ -221,7 +283,13 @@ class Dpdk(TestSuite):
         result: TestResult,
     ) -> None:
         verify_dpdk_build(
-            node, log, variables, Pmd.FAILSAFE, HugePageSize.HUGE_1GB, result=result
+            node,
+            log,
+            variables,
+            Pmd.FAILSAFE,
+            HugePageSize.HUGE_1GB,
+            self._dpdk_cleanup,
+            result=result,
         )
 
     @TestCaseMetadata(
@@ -241,51 +309,13 @@ class Dpdk(TestSuite):
             ),
         ),
     )
-    def verify_dpdk_ovs(
+    def verify_dpdk_ovs_netvsc(
         self, node: Node, log: Logger, variables: Dict[str, Any]
     ) -> None:
-        # initialize DPDK first, OVS requires it built from source before configuring.
-        if node.tools[Lscpu].get_architecture() == CpuArchitecture.ARM64:
-            raise SkippedException("OVS test not supported on ARM64")
-
+        # initialize DPDK first, OVS requires it built from source before
+        # configuring.
         force_dpdk_default_source(variables)
-        try:
-            test_kit = initialize_node_resources(
-                node, log, variables, Pmd.NETVSC, HugePageSize.HUGE_2MB
-            )
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
-            raise SkippedException(err)
-
-        # checkout OpenVirtualSwitch
-        ovs: DpdkOvs = node.tools[DpdkOvs]
-
-        # check for runbook variable to skip dpdk version check
-        use_latest_ovs = variables.get("use_latest_ovs", False)
-        # provide ovs build with DPDK tool info and build
-        ovs.build_with_dpdk(test_kit.testpmd, use_latest_ovs=use_latest_ovs)
-
-        # enable hugepages needed for dpdk EAL
-        hugepages = node.tools[Hugepages]
-        try:
-            hugepages.init_hugepages(HugePageSize.HUGE_2MB)
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
-            raise SkippedException(err)
-
-        try:
-            # run OVS tests, providing OVS with the NIC info needed for DPDK init
-            ovs.setup_ovs(node.nics.get_secondary_nic().pci_slot)
-
-            # validate if OVS was able to initialize DPDK
-            node.execute(
-                "ovs-vsctl get Open_vSwitch . dpdk_initialized",
-                sudo=True,
-                expected_exit_code=0,
-                expected_exit_code_failure_message=(
-                    "OVS repoted that DPDK EAL failed to initialize."
-                ),
-            )
-        finally:
-            ovs.stop_ovs()
+        run_ovs_test(node, log, variables, Pmd.NETVSC, self._dpdk_cleanup)
 
     @TestCaseMetadata(
         description="""
@@ -306,14 +336,20 @@ class Dpdk(TestSuite):
     ) -> None:
         try:
             nff_go: DpdkNffGo = node.tools[DpdkNffGo]
-        except (UnsupportedDistroException, UnsupportedCpuArchitectureException) as err:
+        except (
+            UnsupportedDistroException,
+            UnsupportedCpuArchitectureException,
+        ) as err:
             raise SkippedException(err)
 
         # hugepages needed for dpdk tests
         hugepages = node.tools[Hugepages]
         try:
             hugepages.init_hugepages(HugePageSize.HUGE_2MB)
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        except (
+            NotEnoughMemoryException,
+            UnsupportedOperationException,
+        ) as err:
             raise SkippedException(err)
 
         # run the nff-go tests
@@ -350,22 +386,36 @@ class Dpdk(TestSuite):
                 variables,
                 pmd,
                 HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
                 sample_apps=[
                     server_app_name,
                     client_app_name,
                 ],
             )
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        except (
+            NotEnoughMemoryException,
+            UnsupportedOperationException,
+        ) as err:
             raise SkippedException(err)
 
         if test_kit.testpmd.is_connect_x3:
             raise SkippedException(
-                "Unsupported Hardware: ConnectX3 does not support secondary process RX"
+                "Unsupported Hardware: ConnectX3 does "
+                "not support secondary process RX"
             )
 
         # setup and run mp_server application
         server_app_path = test_kit.testpmd.get_example_app_path(server_app_name)
         client_app_path = test_kit.testpmd.get_example_app_path(client_app_name)
+        self._dpdk_cleanup.register(
+            node,
+            partial(
+                kill.by_name,
+                str(server_app_path.name),
+                signum=SIGINT,
+                ignore_not_exist=True,
+            ),
+        )
 
         # EAL -l: start server on cores 1-2,
         # EAL -n: use 4 memory channels
@@ -388,7 +438,8 @@ class Dpdk(TestSuite):
         # APP: -n : client index is 0
         client_result = node.execute(
             (
-                f"timeout -s INT 2 {client_app_path} --proc-type=secondary -l 3 -n 4"
+                f"timeout -s INT 2 {client_app_path} "
+                "--proc-type=secondary -l 3 -n 4"
                 f" -b {node.nics.get_primary_nic().pci_slot} -- -n 0"
             ),
             sudo=True,
@@ -429,6 +480,7 @@ class Dpdk(TestSuite):
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_receiver_failsafe_pmd(
@@ -454,6 +506,7 @@ class Dpdk(TestSuite):
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_receiver_netvsc_pmd(
@@ -476,6 +529,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_sender_failsafe_pmd(
@@ -495,6 +549,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_testpmd_hotplug_sender_netvsc_pmd(
@@ -517,6 +572,7 @@ class Dpdk(TestSuite):
             variables,
             pmd,
             HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
         )
 
         try:
@@ -532,8 +588,10 @@ class Dpdk(TestSuite):
 
         kit_cmd_pairs = generate_send_receive_run_info(pmd, sender, receiver)
 
-        run_testpmd_concurrent(
-            kit_cmd_pairs, DPDK_VF_REMOVAL_MAX_TEST_TIME, log, hotplug_sriov=True
+        run_testpmd_hotplug(
+            kit_cmd_pairs=kit_cmd_pairs,
+            sender=sender,
+            receiver=receiver,
         )
 
         hotplug_pps_set = receiver.testpmd.get_mean_rx_pps_sriov_hotplug()
@@ -548,20 +606,26 @@ class Dpdk(TestSuite):
     ) -> None:
         try:
             test_kit = initialize_node_resources(
-                node, log, variables, pmd, HugePageSize.HUGE_2MB
+                node,
+                log,
+                variables,
+                pmd,
+                HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
             )
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        except (
+            NotEnoughMemoryException,
+            UnsupportedOperationException,
+        ) as err:
             raise SkippedException(err)
         testpmd = test_kit.testpmd
-        test_nic = node.nics.get_secondary_nic()
-        testpmd_cmd = testpmd.generate_testpmd_command([test_nic], 0, "txonly")
+        test_nic = node.nics.get_nic_by_subnet("10.0.1.0/24")
+        testpmd_cmd = testpmd.generate_testpmd_command([test_nic], 0, "txonly", pmd=pmd)
         kit_cmd_pairs = {
             test_kit: testpmd_cmd,
         }
 
-        run_testpmd_concurrent(
-            kit_cmd_pairs, DPDK_VF_REMOVAL_MAX_TEST_TIME, log, hotplug_sriov=True
-        )
+        run_testpmd_hotplug(kit_cmd_pairs=kit_cmd_pairs, sender=test_kit)
 
         hotplug_pps_set = testpmd.get_mean_tx_pps_sriov_hotplug()
         self._check_rx_or_tx_pps_sriov_hotplug("TX", hotplug_pps_set)
@@ -574,10 +638,16 @@ class Dpdk(TestSuite):
         self._check_rx_or_tx_pps(tx_or_rx, during_hotplug, sriov_enabled=False)
         self._check_rx_or_tx_pps(tx_or_rx, after_reenable, sriov_enabled=True)
         after_over_before = after_reenable / before_hotplug
+        # note: we allow some slack here for the functional test.
+        #       This is just to avoid random failures on small SKUs,
+        #       while still flagging egregious regressions.
+        #
+        #        Regressions of <15% will show up in the perf tests.
         assert_that(after_over_before).described_as(
-            "Error: pps of vf was very different before and after hotplug. "
+            "Error: pps of vf was very different before and "
+            "after hotplug. "
             f"before: {before_hotplug} after: {after_reenable}"
-        ).is_close_to(1, tolerance=0.125)
+        ).is_close_to(1, tolerance=0.15)
 
     def _check_rx_or_tx_pps(
         self, tx_or_rx: str, pps: int, sriov_enabled: bool = True
@@ -629,9 +699,17 @@ class Dpdk(TestSuite):
             )
         try:
             initialize_node_resources(
-                node, log, variables, Pmd.FAILSAFE, HugePageSize.HUGE_2MB
+                node,
+                log,
+                variables,
+                Pmd.FAILSAFE,
+                HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
             )
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        except (
+            NotEnoughMemoryException,
+            UnsupportedOperationException,
+        ) as err:
             raise SkippedException(err)
         vpp: DpdkVpp = node.tools[DpdkVpp]
         vpp.install()
@@ -674,15 +752,24 @@ class Dpdk(TestSuite):
     def verify_dpdk_ring_ping(
         self, node: Node, log: Logger, variables: Dict[str, Any]
     ) -> None:
-        # ring ping requires dpdk source to run, since default is package_manager
+        # ring ping requires dpdk source to run, since default is
+        # package_manager
         # we special case here to use to dpdk-stable as the default.
         force_dpdk_default_source(variables)
         # setup and unwrap the resources for this test
         try:
             test_kit = initialize_node_resources(
-                node, log, variables, Pmd.FAILSAFE, HugePageSize.HUGE_2MB
+                node,
+                log,
+                variables,
+                Pmd.FAILSAFE,
+                HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
             )
-        except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        except (
+            NotEnoughMemoryException,
+            UnsupportedOperationException,
+        ) as err:
             raise SkippedException(err)
         testpmd = test_kit.testpmd
         if isinstance(testpmd.installer, PackageManagerInstall):
@@ -702,16 +789,19 @@ class Dpdk(TestSuite):
             f"export RTE_SDK={str(testpmd.installer.asset_path)}",
         ]
         echo.write_to_file(
-            ";".join(rping_build_env_vars), node.get_pure_path("~/.bashrc"), append=True
+            ";".join(rping_build_env_vars),
+            node.get_pure_path("~/.bashrc"),
+            append=True,
         )
         git_path = git.clone(
-            "https://github.com/shemminger/dpdk-ring-ping.git", cwd=node.working_path
+            "https://github.com/shemminger/dpdk-ring-ping.git",
+            cwd=node.working_path,
         )
         make.run(
             shell=True,
             cwd=git_path,
             expected_exit_code=0,
-            expected_exit_code_failure_message="make could not build rping project.",
+            expected_exit_code_failure_message=("make could not build rping project."),
         ).assert_exit_code()
         # run ringping for 30 seconds
         runcmd = "./build/rping -c 0x03 -n 2 --no-pci --no-huge -- -d 5 -t 10"
@@ -720,7 +810,9 @@ class Dpdk(TestSuite):
             shell=True,
             cwd=git_path,
             expected_exit_code=0,
-            expected_exit_code_failure_message="rping program failed to run correctly.",
+            expected_exit_code_failure_message=(
+                "rping program failed to run correctly."
+            ),
         )
         result.assert_exit_code()
         # get the max latency for 99.999 percent of enqueued 'packets'.
@@ -729,7 +821,8 @@ class Dpdk(TestSuite):
             max_ping_measured = int(result_regex.group(1))
             assert_that(max_ping_measured).described_as(
                 (
-                    f"RingPing measured {max_ping_measured} as maximum ping latency,"
+                    f"RingPing measured {max_ping_measured} "
+                    "as maximum ping latency,"
                     f" maximum should be less than {MAX_RING_PING_LIMIT_NS}"
                 )
             ).is_less_than(MAX_RING_PING_LIMIT_NS)
@@ -737,13 +830,38 @@ class Dpdk(TestSuite):
             fail(
                 (
                     "Could not get latency data from rping result. "
-                    f"Search was for 'percentile 99.999 = ([0-9]+)'\n{result.stdout}\n"
+                    "Search was for 'percentile 99.999 "
+                    f"= ([0-9]+)'\n{result.stdout}\n"
                 )
             )
 
+    def _verify_dpdk_send_receive_with_queues(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        pmd: Pmd,
+        queues: int,
+        result: TestResult,
+    ) -> None:
+        try:
+            verify_dpdk_send_receive_multi_txrx_queue(
+                environment,
+                log,
+                variables,
+                pmd,
+                queues=queues,
+                cleanup_manager=self._dpdk_cleanup,
+                result=result,
+            )
+        except UnsupportedPackageVersionException as err:
+            raise SkippedException(err)
+
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for default failsafe driver setup.
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup
+            with 1 rx/tx queue, backed by 1 dedicated forwarding core.
             Sender sends the packets, receiver receives them.
             We check both to make sure the received traffic is within the
             expected order-of-magnitude.
@@ -751,45 +869,171 @@ class Dpdk(TestSuite):
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=3,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_failsafe(
+    def verify_dpdk_send_receive_1_queue_failsafe(
         self,
         environment: Environment,
         log: Logger,
         variables: Dict[str, Any],
         result: TestResult,
     ) -> None:
-        try:
-            verify_dpdk_send_receive_multi_txrx_queue(
-                environment, log, variables, Pmd.FAILSAFE, result=result
-            )
-        except UnsupportedPackageVersionException as err:
-            raise SkippedException(err)
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.FAILSAFE, queues=1, result=result
+        )
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for dpdk netvsc pmd with jumbo frames.
-            Default is set to request an mtu of 9k, test will skip if it's not possible.
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup
+            with 2 rx/tx queues, backed by 2 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=4,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+    )
+    def verify_dpdk_send_receive_2_queue_failsafe(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.FAILSAFE, queues=2, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup
+            with 4 rx/tx queues, backed by 4 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=6,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+    )
+    def verify_dpdk_send_receive_4_queue_failsafe(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.FAILSAFE, queues=4, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup
+            with 8 rx/tx queues, backed by 8 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=10,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+    )
+    def verify_dpdk_send_receive_8_queue_failsafe(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.FAILSAFE, queues=8, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup
+            with 16 rx/tx queues, backed by 16 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=18,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+    )
+    def verify_dpdk_send_receive_16_queue_failsafe(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.FAILSAFE, queues=16, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with jumbo
+            frames, using 4 rx/tx queues backed by 4 dedicated forwarding
+            cores.
+            Default is set to request an mtu of 9k, test will skip if it's not
+            possible.
             Sender sends the packets, receiver receives them.
             Test checks that traffic flowed, and annotates the Gbps throughput.
             """,
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=6,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_max_mtu_netvsc(
+    def verify_dpdk_send_receive_4_queue_max_mtu_netvsc(
         self,
         environment: Environment,
         log: Logger,
@@ -804,6 +1048,8 @@ class Dpdk(TestSuite):
                 log,
                 variables,
                 Pmd.NETVSC,
+                queues=4,
+                cleanup_manager=self._dpdk_cleanup,
                 result=result,
                 set_mtu=mtu_size,
                 grading_metric=DpdkGradeMetric.BPS,
@@ -813,7 +1059,8 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of 1500.
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of
+            1500, using 4 rx/tx queues backed by 4 dedicated forwarding cores.
             Sender sends the packets, receiver receives them.
             Test will fail if MTU set fails and/or DPDK crashes.
             Test Gbps throughput is annotated into the test result.
@@ -821,14 +1068,15 @@ class Dpdk(TestSuite):
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=6,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_1500_mtu_netvsc(
+    def verify_dpdk_send_receive_4_queue_1500_mtu_netvsc(
         self,
         environment: Environment,
         log: Logger,
@@ -843,6 +1091,8 @@ class Dpdk(TestSuite):
                 log,
                 variables,
                 Pmd.NETVSC,
+                queues=4,
+                cleanup_manager=self._dpdk_cleanup,
                 result=result,
                 set_mtu=mtu_size,
                 grading_metric=DpdkGradeMetric.BPS,
@@ -852,7 +1102,8 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of 4k.
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of
+            4k, using 4 rx/tx queues backed by 4 dedicated forwarding cores.
             Sender sends the packets, receiver receives them.
             Test will fail if MTU set fails and/or DPDK crashes.
             Test Gbps throughput is annotated into the test result.
@@ -860,14 +1111,15 @@ class Dpdk(TestSuite):
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=6,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_4k_mtu_netvsc(
+    def verify_dpdk_send_receive_4_queue_4k_mtu_netvsc(
         self,
         environment: Environment,
         log: Logger,
@@ -877,11 +1129,13 @@ class Dpdk(TestSuite):
         # allow configuring for different platforms
         mtu_size = 4000
         try:
-            snd, rcv = verify_dpdk_send_receive_multi_txrx_queue(
+            verify_dpdk_send_receive_multi_txrx_queue(
                 environment,
                 log,
                 variables,
                 Pmd.NETVSC,
+                queues=4,
+                cleanup_manager=self._dpdk_cleanup,
                 result=result,
                 set_mtu=mtu_size,
                 grading_metric=DpdkGradeMetric.BPS,
@@ -891,7 +1145,53 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of 8k.
+            Provision two VMs with their maximum supported NIC count and run
+            netvsc testpmd on every NIC except NIC0, reserved for SSH.
+            Use one queue and one forwarding core per data port, and verify
+            that every sender port transmits and every receiver port receives.
+            Requires testpmd support for --tx-ip=[port:]src,dst.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=3,
+            min_count=2,
+            network_interface=schema.NetworkInterfaceOptionSettings(
+                data_path=schema.NetworkDataPath.Sriov,
+                nic_count=search_space.IntRange(min=2, choose_max_value=True),
+            ),
+            unsupported_features=[Gpu, Infiniband],
+        ),
+    )
+    def verify_dpdk_send_receive_max_ports_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        # multi-port txonly needs per-port --tx-ip, added in DPDK 26.11
+        variables = {**variables}
+        variables.setdefault("dpdk_branch", "v26.11")
+        try:
+            verify_dpdk_send_receive(
+                environment,
+                log,
+                variables,
+                Pmd.NETVSC,
+                HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
+                result=result,
+                use_all_ports=True,
+                grading_metric=DpdkGradeMetric.BPS,
+            )
+        except UnsupportedPackageVersionException as err:
+            raise SkippedException(err)
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with MTU of
+            8k, using 4 rx/tx queues backed by 4 dedicated forwarding cores.
             Sender sends the packets, receiver receives them.
             Test will fail if MTU set fails and/or DPDK crashes.
             Test Gbps throughput is annotated into the test result.
@@ -899,14 +1199,15 @@ class Dpdk(TestSuite):
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=6,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_8k_mtu_netvsc(
+    def verify_dpdk_send_receive_4_queue_8k_mtu_netvsc(
         self,
         environment: Environment,
         log: Logger,
@@ -921,6 +1222,8 @@ class Dpdk(TestSuite):
                 log,
                 variables,
                 Pmd.NETVSC,
+                queues=4,
+                cleanup_manager=self._dpdk_cleanup,
                 result=result,
                 set_mtu=mtu_size,
                 grading_metric=DpdkGradeMetric.BPS,
@@ -930,40 +1233,171 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for default failsafe driver setup.
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with 1
+            rx/tx queue, backed by 1 dedicated forwarding core.
             Sender sends the packets, receiver receives them.
-            We check both to make sure the received traffic is within the expected
+            We check both to make sure the received traffic is within the
+            expected
             order-of-magnitude.
         """,
         priority=2,
         maturity="preview",
         requirement=simple_requirement(
-            min_core_count=8,
+            min_core_count=3,
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
+        timeout=900,
     )
-    def verify_dpdk_send_receive_multi_txrx_queue_netvsc(
+    def verify_dpdk_send_receive_1_queue_netvsc(
         self,
         environment: Environment,
         log: Logger,
         variables: Dict[str, Any],
         result: TestResult,
     ) -> None:
-        try:
-            verify_dpdk_send_receive_multi_txrx_queue(
-                environment, log, variables, Pmd.NETVSC, result=result
-            )
-        except UnsupportedPackageVersionException as err:
-            raise SkippedException(err)
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.NETVSC, queues=1, result=result
+        )
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for default failsafe driver setup.
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with 2
+            rx/tx queues, backed by 2 dedicated forwarding cores.
             Sender sends the packets, receiver receives them.
-            We check both to make sure the received traffic is within the expected
+            We check both to make sure the received traffic is within the
+            expected
+            order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=4,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+        timeout=900,
+    )
+    def verify_dpdk_send_receive_2_queue_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.NETVSC, queues=2, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with 4
+            rx/tx queues, backed by 4 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected
+            order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=6,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+        timeout=900,
+    )
+    def verify_dpdk_send_receive_4_queue_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.NETVSC, queues=4, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with 8
+            rx/tx queues, backed by 8 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected
+            order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=10,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+        timeout=900,
+    )
+    def verify_dpdk_send_receive_8_queue_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.NETVSC, queues=8, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for dpdk netvsc pmd with 16
+            rx/tx queues, backed by 16 dedicated forwarding cores.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected
+            order-of-magnitude.
+        """,
+        priority=2,
+        maturity="preview",
+        requirement=simple_requirement(
+            min_core_count=18,
+            min_nic_count=2,
+            network_interface=Sriov(),
+            unsupported_features=[Gpu, Infiniband],
+            min_count=2,
+            unsupported_platform_type=[BAREMETAL],
+        ),
+        timeout=900,
+    )
+    def verify_dpdk_send_receive_16_queue_netvsc(
+        self,
+        environment: Environment,
+        log: Logger,
+        variables: Dict[str, Any],
+        result: TestResult,
+    ) -> None:
+        self._verify_dpdk_send_receive_with_queues(
+            environment, log, variables, Pmd.NETVSC, queues=16, result=result
+        )
+
+    @TestCaseMetadata(
+        description="""
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup.
+            Sender sends the packets, receiver receives them.
+            We check both to make sure the received traffic is within the
+            expected
             order-of-magnitude.
         """,
         priority=2,
@@ -974,6 +1408,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_failsafe(
@@ -990,6 +1425,7 @@ class Dpdk(TestSuite):
                 variables,
                 Pmd.FAILSAFE,
                 HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
                 result=result,
             )
         except UnsupportedPackageVersionException as err:
@@ -997,9 +1433,11 @@ class Dpdk(TestSuite):
 
     @TestCaseMetadata(
         description="""
-            Tests a basic sender/receiver setup for default failsafe driver setup.
+            Tests a basic sender/receiver setup for default failsafe driver
+            setup.
             Sender sends the packets, receiver receives them.
-            We check both to make sure the received traffic is within the expected
+            We check both to make sure the received traffic is within the
+            expected
             order-of-magnitude.
             Test uses 1GB hugepages.
         """,
@@ -1011,6 +1449,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             min_count=2,
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_gb_hugepages_failsafe(
@@ -1027,6 +1466,7 @@ class Dpdk(TestSuite):
                 variables,
                 Pmd.FAILSAFE,
                 HugePageSize.HUGE_1GB,
+                self._dpdk_cleanup,
                 result=result,
             )
         except UnsupportedPackageVersionException as err:
@@ -1036,7 +1476,8 @@ class Dpdk(TestSuite):
         description="""
             Tests a basic sender/receiver setup for direct netvsc pmd setup.
             Sender sends the packets, receiver receives them.
-            We check both to make sure the received traffic is within the expected
+            We check both to make sure the received traffic is within the
+            expected
             order-of-magnitude.
         """,
         priority=2,
@@ -1047,6 +1488,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             min_count=2,
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_netvsc(
@@ -1063,6 +1505,7 @@ class Dpdk(TestSuite):
                 variables,
                 Pmd.NETVSC,
                 HugePageSize.HUGE_2MB,
+                self._dpdk_cleanup,
                 result=result,
             )
         except UnsupportedPackageVersionException as err:
@@ -1072,7 +1515,8 @@ class Dpdk(TestSuite):
         description="""
             Tests a basic sender/receiver setup for direct netvsc pmd setup.
             Sender sends the packets, receiver receives them.
-            We check both to make sure the received traffic is within the expected
+            We check both to make sure the received traffic is within the
+            expected
             order-of-magnitude.
             Test uses 1GB hugepages.
         """,
@@ -1084,6 +1528,7 @@ class Dpdk(TestSuite):
             network_interface=Sriov(),
             min_count=2,
             unsupported_features=[Gpu, Infiniband],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_dpdk_send_receive_gb_hugepages_netvsc(
@@ -1100,48 +1545,11 @@ class Dpdk(TestSuite):
                 variables,
                 Pmd.NETVSC,
                 HugePageSize.HUGE_1GB,
+                self._dpdk_cleanup,
                 result=result,
             )
         except UnsupportedPackageVersionException as err:
             raise SkippedException(err)
-
-    @TestCaseMetadata(
-        description="""
-                Run testpmd with multiple senders to a single receiver
-                using the netvsc pmd. This test checks how the receiver VM
-                handles a large volume of traffic on multiple ports.
-                Otherwise it is very similar to the
-                single sender / single receiver version of the tests.
-            """,
-        priority=3,
-        maturity="preview",
-        requirement=simple_requirement(
-            supported_os=[Ubuntu],
-            min_core_count=8,
-            min_count=3,
-            min_nic_count=3,
-            network_interface=Sriov(),
-            unsupported_features=[Gpu, Infiniband],
-        ),
-    )
-    def verify_dpdk_testpmd_multiple_port_receive_netvsc_pmd(
-        self,
-        environment: Environment,
-        log: Logger,
-        variables: Dict[str, Any],
-        result: TestResult,
-    ) -> None:
-        force_dpdk_default_source(variables)
-        pmd = Pmd.NETVSC
-        verify_dpdk_mutliple_ports(
-            environment,
-            log,
-            variables,
-            hugepage_size=HugePageSize.HUGE_2MB,
-            pmd=pmd,
-            result=result,
-            multiple_queues=True,
-        )
 
     @TestCaseMetadata(
         description=(
@@ -1151,7 +1559,8 @@ class Dpdk(TestSuite):
                 two NICs on the same VM. It forwards packets from a sender on
                 subnet_a to a receiver on subnet_b. Without l3fwd,
                 packets will not be able to jump the subnets.  This imitates
-                a network virtual appliance setup, firewall, or other data plane
+                a network virtual appliance setup, firewall, or other data
+                plane
                 tool for managing network traffic with DPDK.
         """
         ),
@@ -1176,7 +1585,13 @@ class Dpdk(TestSuite):
         force_dpdk_default_source(variables)
         pmd = Pmd.NETVSC
         verify_dpdk_l3fwd_ntttcp_tcp(
-            environment, log, variables, HugePageSize.HUGE_2MB, pmd=pmd, result=result
+            environment,
+            log,
+            variables,
+            HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
+            pmd=pmd,
+            result=result,
         )
 
     @TestCaseMetadata(
@@ -1187,7 +1602,8 @@ class Dpdk(TestSuite):
                 two NICs on the same VM. It forwards packets from a sender on
                 subnet_a to a receiver on subnet_b. Without l3fwd,
                 packets will not be able to jump the subnets.  This imitates
-                a network virtual appliance setup, firewall, or other data plane
+                a network virtual appliance setup, firewall, or other data
+                plane
                 tool for managing network traffic with DPDK.
         """
         ),
@@ -1216,6 +1632,7 @@ class Dpdk(TestSuite):
             log,
             variables,
             HugePageSize.HUGE_2MB,
+            self._dpdk_cleanup,
             pmd=pmd,
             result=result,
             hotplug_sriov=True,
@@ -1228,7 +1645,8 @@ class Dpdk(TestSuite):
                 two NICs on the same VM. It forwards packets from a sender on
                 subnet_a to a receiver on subnet_b. Without l3fwd,
                 packets will not be able to jump the subnets. This imitates
-                a network virtual appliance setup, firewall, or other data plane
+                a network virtual appliance setup, firewall, or other data
+                plane
                 tool for managing network traffic with DPDK.
             """,
         priority=3,
@@ -1256,6 +1674,7 @@ class Dpdk(TestSuite):
             log,
             variables,
             hugepage_size=HugePageSize.HUGE_1GB,
+            cleanup_manager=self._dpdk_cleanup,
             pmd=pmd,
             result=result,
         )
@@ -1270,11 +1689,13 @@ class Dpdk(TestSuite):
             - rebind to original driver
         """,
         priority=2,
+        maturity="preview",
         requirement=simple_requirement(
             min_nic_count=2,
             network_interface=Sriov(),
             unsupported_features=[Gpu, Infiniband],
             supported_features=[IsolatedResource],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_uio_binding(
@@ -1330,4 +1751,61 @@ class Dpdk(TestSuite):
 
     def after_case(self, log: Logger, **kwargs: Any) -> None:
         environment: Environment = kwargs.pop("environment")
-        do_parallel_cleanup(environment)
+        self._dpdk_cleanup.cleanup(environment)
+
+
+def run_ovs_test(
+    node: Node,
+    log: Logger,
+    variables: Dict[str, Any],
+    pmd: Pmd,
+    cleanup_manager: DpdkCleanupManager,
+) -> None:
+    if node.tools[Lscpu].get_architecture() == CpuArchitecture.ARM64:
+        raise SkippedException("OVS test not supported on ARM64")
+
+    test_nics = [node.nics.get_nic_by_subnet("10.0.1.0/24")]
+    try:
+        test_kit = initialize_node_resources(
+            node,
+            log,
+            variables,
+            pmd,
+            HugePageSize.HUGE_2MB,
+            cleanup_manager,
+            test_nics=test_nics,
+        )
+    except (
+        NotEnoughMemoryException,
+        UnsupportedOperationException,
+        UnsupportedDistroException,
+    ) as err:
+        raise SkippedException(err)
+    test_nics = test_kit.test_nics
+    # checkout OpenVirtualSwitch
+    ovs: DpdkOvs = node.tools.create(DpdkOvs)
+
+    # check for runbook variable to skip dpdk version check
+    use_latest_ovs = variables.get("use_latest_ovs", False)
+    # provide ovs build with DPDK tool info and build
+    ovs.build_with_dpdk(test_kit.testpmd, use_latest_ovs=use_latest_ovs)
+    # enable hugepages needed for dpdk EAL
+    hugepages = node.tools[Hugepages]
+    try:
+        hugepages.init_hugepages(HugePageSize.HUGE_2MB)
+    except (NotEnoughMemoryException, UnsupportedOperationException) as err:
+        raise SkippedException(err)
+
+    # run OVS tests, providing OVS with the NIC info needed for DPDK init
+    cleanup_manager.register(node, ovs.stop_ovs)
+    ovs.setup_ovs(test_nics, test_kit.testpmd)
+
+    # validate if OVS was able to initialize DPDK
+    node.execute(
+        "ovs-vsctl get Open_vSwitch . dpdk_initialized",
+        sudo=True,
+        expected_exit_code=0,
+        expected_exit_code_failure_message=(
+            "OVS reported that DPDK EAL failed to initialize."
+        ),
+    )

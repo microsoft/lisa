@@ -67,6 +67,12 @@ class SerialConsole(Feature):
             r".*EFI stub:.*FIRMWARE BUG: kernel image not aligned on 64k boundary.*",
             re.IGNORECASE,
         ),
+        # Informational message on RHEL/CentOS 7 kernels when the hard lockup
+        # detector is disabled (for example, no PMU in the VM). Not a lockup.
+        re.compile(
+            r"^(.*NMI watchdog: Shutting down hard lockup detector on all cpus.*)$",
+            re.MULTILINE | re.IGNORECASE,
+        ),
     ]
 
     # Patterns for extracting error codes from panic messages
@@ -248,6 +254,8 @@ class SerialConsole(Feature):
         """
         Check for kernel panic in serial console log.
 
+        Normalize line endings for matching without altering saved log bytes.
+
         Args:
             saved_path: Path to save console log
             force_run: Force re-fetch console log
@@ -263,6 +271,7 @@ class SerialConsole(Feature):
         self._node.log.debug("checking panic in serial log...")
 
         content: str = self.get_console_log(saved_path=saved_path, force_run=force_run)
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
 
         ignored_candidates = [
             x

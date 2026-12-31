@@ -81,7 +81,7 @@ Usage Example:
     finally:
         runner.cleanup_workers()
 """
-
+import os
 import re
 from dataclasses import dataclass, field
 from functools import partial
@@ -90,7 +90,7 @@ from typing import Any, Callable, Dict, List, Optional, Type, cast
 
 from assertpy import assert_that
 
-from lisa import Logger
+from lisa import Logger, Node
 from lisa.executable import Tool
 from lisa.messages import TestStatus, send_sub_test_result_message
 from lisa.operating_system import (
@@ -149,6 +149,8 @@ class XfstestsRunResult:
     success: bool = True
     fail_count: int = 0
     total_count: int = 0
+    skipped_count: int = 0
+    expunged_count: int = 0
     fail_cases: List[str] = field(default_factory=list)
     fail_info: str = ""
     run_id: str = ""
@@ -472,12 +474,6 @@ class XfstestsParallelRunner:
                     run_id=exec_result.run_id,
                     xfstests_path=worker_path,
                 )
-                status = "PASSED" if final_result.success else "FAILED"
-                self.log.info(
-                    f"Worker {exec_result.run_id}: {status} - "
-                    f"{final_result.total_count} tests, "
-                    f"{final_result.fail_count} failed"
-                )
                 final_results.append(final_result)
             except Exception as e:
                 self.log.error(f"[{exec_result.run_id}] Result collection failed: {e}")
@@ -508,28 +504,38 @@ class XfstestsParallelRunner:
         """
         total_passed = 0
         total_failed = 0
+        total_skipped = 0
+        total_expunged = 0
         any_failures = False
 
         for worker_result in worker_results:
+            skipped = worker_result.skipped_count + worker_result.expunged_count
+            total_skipped += worker_result.skipped_count
+            total_expunged += worker_result.expunged_count
             if worker_result.success:
                 self.log.info(
                     f"Worker {worker_result.run_id}: PASSED "
-                    f"({worker_result.total_count} tests)"
+                    f"({worker_result.total_count} tests, "
+                    f"{skipped} skipped "
+                    f"({worker_result.expunged_count} expunged))"
                 )
                 total_passed += worker_result.total_count
             else:
                 self.log.error(
                     f"Worker {worker_result.run_id}: FAILED "
                     f"({worker_result.fail_count}/{worker_result.total_count} "
-                    f"tests failed)"
+                    f"tests failed, {skipped} skipped "
+                    f"({worker_result.expunged_count} expunged))"
                 )
                 total_passed += worker_result.total_count - worker_result.fail_count
                 total_failed += worker_result.fail_count
                 any_failures = True
 
+        total_skipped_all = total_skipped + total_expunged
         self.log.info(
             f"Parallel xfstests summary: {total_passed} passed, "
-            f"{total_failed} failed across {len(worker_results)} workers"
+            f"{total_failed} failed, {total_skipped_all} skipped "
+            f"({total_expunged} expunged) across {len(worker_results)} workers"
         )
 
         # Raise if any worker failed and raise_on_failure is True
@@ -567,9 +573,9 @@ class Xfstests(Tool):
     MOUNT_WRAPPER_PATH = Path(__file__).parent / "scripts" / "mount_wrapper.sh"
 
     # This is the default repo and branch for xfstests.
-    # Override this via _install method if needed.
+    # Override per node via node.tools.get(Xfstests, repo=..., branch=...).
     repo = "https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git"
-    branch = "master"
+    branch = ""  # empty = not specified; resolved in _install()
     # This hash table contains recommended tags for different OS versions
     # that require specific xfstests versions due to build or compatibility issues.
     # NOTE: Most distros should work with master branch after the autoreconf fix.
@@ -589,8 +595,9 @@ class Xfstests(Tool):
     # recommended tag for the OS version.
     # If the OS Version is not detected, the method "get_os_id_version" will return
     # "unknown" and a corresponding value will be used from the hash table.
-    # If the OS Version is not found in the hash table,
-    # the default branch will be used from line 45 (master).
+    # If the OS Version is not found in the hash table, the "master" branch
+    # will be used. A user-specified branch (runbook variable xfstests_branch)
+    # always takes precedence over this table.
     # NOTE: This table is retained for fallback purposes. Add distros here only
     # if they fail to build with master branch even after running autoreconf.
     os_recommended_tags: Dict[str, str] = {
@@ -603,7 +610,7 @@ class Xfstests(Tool):
         "unknown": "v2024.02.09",  # Default tag for distros that cannot be identified
     }
     # for all other distros not part of the above hash table,
-    # the default branch will be used from line 45
+    # the "master" branch will be used (see _install)
     # these are dependencies for xfstests. Update on regular basis.
     common_dep = [
         "acl",
@@ -644,7 +651,6 @@ class Xfstests(Tool):
         "libacl1-dev",
         "libaio-dev",
         "libcap-dev",
-        "libgcrypt20-dev",
         "libgdbm-dev",
         "libtool-bin",
         "liburing-dev",
@@ -686,7 +692,6 @@ class Xfstests(Tool):
         "libaio-devel",
         "libattr-devel",
         "libbtrfs-devel",
-        "libcap",
         "libcap2",
         "libcap-devel",
         "libtool",
@@ -757,12 +762,18 @@ class Xfstests(Tool):
         r"([\w\W]*?)Not run: (?P<not_run_cases>.*)",
         re.MULTILINE,
     )
+    # Example:
+    # generic/001	[expunged]
+    __expunged_case_pattern = re.compile(r"(?P<case>[\w/]+)\s+\[expunged\]")
 
     @property
     def command(self) -> str:
         # The command is not used
         # _check_exists is overwritten to check tool existence
-        return str(self.get_tool_path(use_global=True) / "xfstests-dev" / "check")
+        return (
+            f"{str(self.get_tool_path(use_global=True))}/"
+            f"{self.get_xfstests_repo_name()}/check"
+        )
 
     @property
     def can_install(self) -> bool:
@@ -915,9 +926,21 @@ class Xfstests(Tool):
             run_result.fail_info = f"Execution error: {e}"
         return run_result
 
+    def __init__(
+        self, node: Node, *args: Any, repo: str = "", branch: str = "", **kwargs: Any
+    ) -> None:
+        super().__init__(node, *args, **kwargs)
+        # Instance attributes, so concurrent cases never share them via the class.
+        if repo:
+            self.repo = repo
+        if branch:
+            self.branch = branch
+
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         super()._initialize(*args, **kwargs)
-        self._code_path = self.get_tool_path(use_global=True) / "xfstests-dev"
+        self._code_path = (
+            self.get_tool_path(use_global=True) / self.get_xfstests_repo_name()
+        )
 
     def _install_dep(self) -> None:
         """
@@ -1038,15 +1061,17 @@ class Xfstests(Tool):
         Dependencies are installed based on the OS type from _install_dep method.
         The test users are added to the node using _add_test_users method.
         This method allows you to specify custom repo and branch for xfstest.
-        Else this defaults to:
-        https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git:master
+        Branch resolution order: branch argument -> self.branch (user-specified)
+        -> os_recommended_tags (exact, then prefix match) -> "master".
+        Repo defaults to self.repo.
         Example:
         xfstest._install(
                          branch="master",
                          repo="https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git"
         )
         """
-        # Set the branch to the recommended tag for the OS if not provided
+        # explicit argument -> user-specified self.branch -> OS recommended tag
+        branch = branch or self.branch
         if not branch:
             os_id_version = self.get_os_id_version()
             # First try full match
@@ -1055,7 +1080,7 @@ class Xfstests(Tool):
             else:
                 # Try partial match - check if any key is a prefix of os_id_version
                 # example: "Ubuntu_20.04" match with "Ubuntu_20" from hash table.
-                branch = self.branch  # default fallback
+                branch = "master"  # default fallback
                 for key in self.os_recommended_tags:
                     if os_id_version.startswith(key):
                         branch = self.os_recommended_tags[key]
@@ -1068,7 +1093,7 @@ class Xfstests(Tool):
         git = self.node.tools[Git]
         git.clone(url=repo, cwd=tool_path, ref=branch)
         make = self.node.tools[Make]
-        code_path = tool_path.joinpath("xfstests-dev")
+        code_path = tool_path.joinpath(self.get_xfstests_repo_name())
 
         # Remove source files that have kernel header compatibility issues.
         # splice2pipe.c and rw_hint.c use kernel macros that may not exist
@@ -1216,6 +1241,10 @@ class Xfstests(Tool):
         self._log.debug(f"Cleaning up worker {worker_id} directory: {worker_path}")
         self.node.execute(f"rm -rf {worker_path}", sudo=True)
 
+    def get_xfstests_repo_name(self) -> str:
+        repo = self.repo
+        return os.path.basename(repo.rstrip("/")).removesuffix(".git")
+
     def set_local_config(
         self,
         file_system: str,
@@ -1334,24 +1363,114 @@ class Xfstests(Tool):
         exclude_tests (str): The test cases to be excluded from testing
         xfstests_path (PurePath): (O)Custom xfstests directory path for worker
             execution. If not provided, uses the default path from get_xfstests_path().
+        Empty/whitespace exclude_tests removes any existing exclude.txt.
         Example Usage:
         xfstest.set_excluded_tests(exclude_tests="generic/001 generic/002")
         """
-        if exclude_tests:
-            # Use custom path if provided, otherwise use default installation path
-            working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
-            exclude_file_path = working_path / "exclude.txt"
-            if self.node.shell.exists(exclude_file_path):
-                self.node.shell.remove(exclude_file_path)
+        # Use custom path if provided, otherwise use default installation path
+        working_path = xfstests_path if xfstests_path else self.get_xfstests_path()
+        exclude_file_path = working_path / "exclude.txt"
+        # Always drop a stale exclude.txt (worker copies inherit it via cp -a);
+        # check ignores a missing -E file, so an empty list excludes nothing.
+        if self.node.shell.exists(exclude_file_path):
+            self.node.shell.remove(exclude_file_path)
 
+        exclude_list = exclude_tests.split()
+        if exclude_list:
             # Write all exclusions in a single command for efficiency.
             # Previous implementation used one echo per test case, causing
             # 50+ SSH roundtrips for typical exclusion lists.
             # Now we join all tests with newlines and write once.
-            exclude_list = exclude_tests.split()
             content = "\n".join(exclude_list)
             echo = self.node.tools[Echo]
             echo.write_to_file(content, exclude_file_path, append=False)
+
+    def _parse_xfstests_cases(
+        self, raw_message: str, test_section: str
+    ) -> Optional[tuple[List[str], List[str], List[str], List[str]]]:
+        """Parse the Ran/Not run/Failures lines from xfstests output.
+
+        Returns a (pass_cases, not_run_cases, fail_cases, expunged_cases)
+        tuple, or None if no recognizable test output was produced (setup
+        failure), in which case the caller should skip subtest notifications.
+        """
+        all_cases_match = self.__all_cases_pattern.match(raw_message)
+        if not all_cases_match:
+            # No "Ran:" line in the output. Either all selected tests were
+            # expunged/skipped (not a failure), or xfstests failed during
+            # setup (e.g., scratch device busy, mkfs failed).
+            all_pass_match = self.__all_pass_pattern.match(raw_message)
+            if all_pass_match and all_pass_match.group("pass_count") == "0":
+                # All selected tests were expunged (or none were selected to
+                # run). Report them as EXPUNGED rather than failing the run.
+                expunged_cases = self.__expunged_case_pattern.findall(raw_message)
+                if not expunged_cases:
+                    self._log.info("No cases were selected to run")
+                return [], [], [], expunged_cases
+
+            self._log.info(
+                f"No test cases found in xfstests output for '{test_section}'. "
+                f"This may indicate a setup failure (e.g., scratch device busy). "
+                f"Skipping subtest notifications."
+            )
+            return None
+
+        all_cases = (all_cases_match.group("all_cases")).split()
+        not_run_cases: List[str] = []
+        not_run_match = self.__not_run_cases_pattern.match(raw_message)
+        if not_run_match:
+            not_run_cases = (not_run_match.group("not_run_cases")).split()
+        fail_cases: List[str] = []
+        fail_match = self.__fail_cases_pattern.match(raw_message)
+        if fail_match:
+            fail_cases = (fail_match.group("fail_cases")).split()
+        not_run_cases_set = set(not_run_cases)
+        fail_cases_set = set(fail_cases)
+        pass_cases = [
+            x
+            for x in all_cases
+            if x not in not_run_cases_set and x not in fail_cases_set
+            # expunged cases aren't part of all_cases, so no need to filter
+        ]
+        return pass_cases, not_run_cases, fail_cases, []
+
+    def _send_case_result_message(
+        self,
+        test_result: "TestResult",
+        result: XfstestsResult,
+        test_section: str,
+        data_disk: str,
+        raw_message: str,
+        xfstests_path: Optional[PurePath],
+    ) -> None:
+        info: Dict[str, Any] = {"information": {}}
+        if test_section:
+            info["information"]["test_section"] = test_section
+        if data_disk:
+            info["information"]["data_disk"] = data_disk
+        info["information"]["test_details"] = str(
+            self.create_xfstest_stack_info(
+                result.name,
+                test_section,
+                str(result.status.name),
+                xfstests_path=xfstests_path,
+            )
+        )
+        # Only PASSED tests prefix their message with a duration (e.g. "39s");
+        # FAILED/SKIPPED messages carry no duration, so default to 0.0.
+        subtest_duration: float = 0.0
+        duration_match = re.match(r"^(\d+)s", result.message)
+        if duration_match:
+            subtest_duration = float(duration_match.group(1))
+
+        send_sub_test_result_message(
+            test_result=test_result,
+            test_case_name=result.name,
+            test_status=result.status,
+            test_message=result.message,
+            other_fields=info,
+            subtest_duration=subtest_duration,
+        )
 
     def create_send_subtest_msg(
         self,
@@ -1360,107 +1479,53 @@ class Xfstests(Tool):
         test_section: str,
         data_disk: str,
         xfstests_path: Optional[PurePath] = None,
+        run_result: Optional["XfstestsRunResult"] = None,
     ) -> None:
         """
         About:This method is internal to LISA and is not intended for direct calls.
         This method will create and send subtest results to the test result object.
-        Parmaeters:
+        Parameters:
         test_result: The test result object to which the subtest results will be sent
         raw_message: The raw message from the xfstests output
         test_section: The test group name used for testing
         data_disk: The data disk used for testing. ( method is partially implemented )
         xfstests_path: Optional custom xfstests directory path. Used for parallel
             worker execution. If not provided, uses get_xfstests_path().
+        run_result: Optional XfstestsRunResult to populate skipped/expunged counts.
         """
-        all_cases_match = self.__all_cases_pattern.match(raw_message)
-        if not all_cases_match:
-            # No tests were run (e.g., xfstests failed during setup).
-            # This can happen when scratch device is busy, mkfs fails, etc.
-            # Log a warning and skip sending notifications for this section.
-            self._log.warning(
-                f"No test cases found in xfstests output for '{test_section}'. "
-                f"This may indicate a setup failure (e.g., scratch device busy). "
-                f"Skipping subtest notifications."
-            )
+        parsed_cases = self._parse_xfstests_cases(raw_message, test_section)
+        if parsed_cases is None:
             return
-        all_cases = (all_cases_match.group("all_cases")).split()
-        not_run_cases: List[str] = []
-        fail_cases: List[str] = []
-        not_run_match = self.__not_run_cases_pattern.match(raw_message)
-        if not_run_match:
-            not_run_cases = (not_run_match.group("not_run_cases")).split()
-        fail_match = self.__fail_cases_pattern.match(raw_message)
-        if fail_match:
-            fail_cases = (fail_match.group("fail_cases")).split()
-        pass_cases = [
-            x for x in all_cases if x not in not_run_cases and x not in fail_cases
-        ]
-        results: List[XfstestsResult] = []
-        for case in fail_cases:
-            results.append(
-                XfstestsResult(
-                    name=case,
-                    status=TestStatus.FAILED,
-                    message=self.extract_case_content(case, raw_message),
-                )
-            )
-        for case in pass_cases:
-            results.append(
-                XfstestsResult(
-                    name=case,
-                    status=TestStatus.PASSED,
-                    message=self.extract_case_content(case, raw_message),
-                )
-            )
-        for case in not_run_cases:
-            results.append(
-                XfstestsResult(
-                    name=case,
-                    status=TestStatus.SKIPPED,
-                    message=self.extract_case_content(case, raw_message),
-                )
-            )
-        for result in results:
-            # create test result message
-            info: Dict[str, Any] = {}
-            info["information"] = {}
-            if test_section:
-                info["information"]["test_section"] = test_section
-            if data_disk:
-                info["information"]["data_disk"] = data_disk
-            info["information"]["test_details"] = str(
-                self.create_xfstest_stack_info(
-                    result.name,
-                    test_section,
-                    str(result.status.name),
-                    xfstests_path=xfstests_path,
-                )
-            )
-            # Parse actual test duration from xfstests output (e.g., "46s", "302s")
-            # The message format starts with duration for PASSED tests.
-            # For FAILED/SKIPPED tests, xfstests doesn't report duration, set to 0.0
-            #
-            # Example raw message format:
-            # Case: Parse actual test duration from xfstests output
-            # (e.g., "46s", "302s")
-            # Raw xfstests output format from check command:
-            #   PASSED:  "generic/001    39s"        → message="39s"
-            #   FAILED:  "generic/615    _check_dmesg: ..."  → message="_check_dmesg:"
-            #   SKIPPED: "generic/010    [not run] reason"   → message="reason"
-            # Only PASSED tests have duration in message; FAILED/SKIPPED set to 0.0
-            subtest_duration: float = 0.0
-            duration_match = re.match(r"^(\d+)s", result.message)
-            if duration_match:
-                subtest_duration = float(duration_match.group(1))
+        pass_cases, not_run_cases, fail_cases, expunged_cases = parsed_cases
 
-            send_sub_test_result_message(
-                test_result=test_result,
-                test_case_name=result.name,
-                test_status=result.status,
-                test_message=result.message,
-                other_fields=info,
-                subtest_duration=subtest_duration,
-            )
+        # Populate skipped/expunged counts on run_result if provided
+        if run_result is not None:
+            run_result.skipped_count = len(not_run_cases)
+            run_result.expunged_count = len(expunged_cases)
+
+        # Order matters: fail -> pass -> not_run -> expunged is the emission
+        # sequence consumers expect.
+        cases_by_status = [
+            (fail_cases, TestStatus.FAILED),
+            (pass_cases, TestStatus.PASSED),
+            (not_run_cases, TestStatus.SKIPPED),
+            (expunged_cases, TestStatus.EXPUNGED),
+        ]
+        for cases, status in cases_by_status:
+            for case in cases:
+                result = XfstestsResult(
+                    name=case,
+                    status=status,
+                    message=self.extract_case_content(case, raw_message),
+                )
+                self._send_case_result_message(
+                    test_result,
+                    result,
+                    test_section,
+                    data_disk,
+                    raw_message,
+                    xfstests_path,
+                )
 
     def _file_exists_with_timeout(self, path: PurePath, timeout: int = 60) -> bool:
         """
@@ -1554,6 +1619,7 @@ class Xfstests(Tool):
                     test_section=test_section,
                     data_disk=data_disk,
                     xfstests_path=working_path,
+                    run_result=run_result,
                 )
 
             # Use _file_exists_with_timeout instead of shell.exists() to avoid

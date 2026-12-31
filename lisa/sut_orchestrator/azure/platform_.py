@@ -118,6 +118,8 @@ from .common import (
     AZURE_SHARED_RG_NAME,
     AZURE_SUBNET_PREFIX,
     AZURE_VIRTUAL_NETWORK_NAME,
+    NIC_NAME_PATTERN,
+    PATTERN_PUBLIC_IP_NAME,
     SAS_URL_PATTERN,
     AzureArmParameter,
     AzureCapability,
@@ -139,6 +141,7 @@ from .common import (
     get_deployable_storage_path,
     get_environment_context,
     get_marketplace_ordering_client,
+    get_network_client,
     get_node_context,
     get_or_create_storage_container,
     get_primary_ip_addresses,
@@ -199,6 +202,80 @@ RETIRED_VM_SIZES: FrozenSet[str] = frozenset(
         # Isolated VM series(retired 02/28/2022)
         "Standard_E64i_v3",
         "Standard_E64is_v3",
+        # NC, NCv2, ND and NV (retired 2023-09-06)
+        "Standard_NC6",
+        "Standard_NC12",
+        "Standard_NC24",
+        "Standard_NC24r",
+        "Standard_NC6s_v2",
+        "Standard_NC12s_v2",
+        "Standard_NC24s_v2",
+        "Standard_NC24rs_v2",
+        "Standard_ND6s",
+        "Standard_ND12s",
+        "Standard_ND24s",
+        "Standard_ND24rs",
+        "Standard_NV6",
+        "Standard_NV12",
+        "Standard_NV24",
+        # Standard A-series (retired by 2024-08-31)
+        "Standard_A0",
+        "Standard_A1",
+        "Standard_A2",
+        "Standard_A3",
+        "Standard_A4",
+        "Standard_A5",
+        "Standard_A6",
+        "Standard_A7",
+        "Standard_A8",
+        "Standard_A9",
+        "Standard_A10",
+        "Standard_A11",
+        # DCsv2 (retired 2026-06-30)
+        "Standard_DC1s_v2",
+        "Standard_DC2s_v2",
+        "Standard_DC4s_v2",
+        "Standard_DC8_v2",
+        # Nested confidential VMs (retired 2026-09-01)
+        "Standard_DC4as_cc_v5",
+        "Standard_DC8as_cc_v5",
+        "Standard_DC16as_cc_v5",
+        "Standard_DC32as_cc_v5",
+        "Standard_DC48as_cc_v5",
+        "Standard_DC64as_cc_v5",
+        "Standard_DC96as_cc_v5",
+        "Standard_DC4ads_cc_v5",
+        "Standard_DC8ads_cc_v5",
+        "Standard_DC16ads_cc_v5",
+        "Standard_DC32ads_cc_v5",
+        "Standard_DC48ads_cc_v5",
+        "Standard_DC64ads_cc_v5",
+        "Standard_DC96ads_cc_v5",
+        "Standard_EC4as_cc_v5",
+        "Standard_EC8as_cc_v5",
+        "Standard_EC16as_cc_v5",
+        "Standard_EC20as_cc_v5",
+        "Standard_EC32as_cc_v5",
+        "Standard_EC48as_cc_v5",
+        "Standard_EC64as_cc_v5",
+        "Standard_EC96as_cc_v5",
+        "Standard_EC4ads_cc_v5",
+        "Standard_EC8ads_cc_v5",
+        "Standard_EC16ads_cc_v5",
+        "Standard_EC20ads_cc_v5",
+        "Standard_EC32ads_cc_v5",
+        "Standard_EC48ads_cc_v5",
+        "Standard_EC64ads_cc_v5",
+        "Standard_EC96ads_cc_v5",
+        # NVv4 (retired 2026-09-30)
+        "Standard_NV4as_v4",
+        "Standard_NV4ahs_v4",
+        "Standard_NV8as_v4",
+        "Standard_NV8ahs_v4",
+        "Standard_NV16as_v4",
+        "Standard_NV16ahs_v4",
+        "Standard_NV32as_v4",
+        "Standard_NV32ahs_v4",
     }
 )
 
@@ -567,6 +644,7 @@ class AzurePlatform(Platform):
             features.SecurityProfile,
             features.ACC,
             features.IsolatedResource,
+            features.Hsm,
             features.HyperVGeneration,
             features.Architecture,
             features.Nfs,
@@ -738,10 +816,31 @@ class AzurePlatform(Platform):
         assert self._azure_runbook
 
         if not environment_context.resource_group_is_specified:
-            log.info(
-                f"skipped to delete resource group: {resource_group_name}, "
-                f"as it's specified in runbook."
-            )
+            if self.runbook.keep_environment != constants.ENVIRONMENT_KEEP_NOTHING:
+                log.info(
+                    f"skipped to delete resource group: {resource_group_name}, "
+                    f"as it's specified in runbook."
+                )
+            elif self._azure_runbook.deploy:
+                log.info(
+                    f"skipped to delete resource group: {resource_group_name}, "
+                    f"as it's specified in runbook. "
+                    f"Deleting individual LISA-created resources instead."
+                )
+                try:
+                    self._delete_nodes_resources(environment, log)
+                except Exception as e:
+                    log.info(
+                        f"error during per-resource cleanup in "
+                        f"{resource_group_name}: {e}"
+                    )
+            else:
+                log.info(
+                    f"Skipped to delete resource group: {resource_group_name}, "
+                    f"as it's specified in runbook. Skipped per-resource "
+                    f"cleanup because LISA reused pre-existing resources "
+                    f"(deploy is false)."
+                )
         elif self._azure_runbook.dry_run:
             log.info(
                 f"skipped to delete resource group: {resource_group_name}, "
@@ -772,6 +871,146 @@ class AzurePlatform(Platform):
             else:
                 log.debug("not wait deleting")
 
+    def _delete_nodes_resources(self, environment: Environment, log: Logger) -> None:
+        """Delete individual LISA-created resources (VM, NICs, Public IPs,
+        disks) when the resource group is user-specified and should not be
+        deleted as a whole."""
+        environment_context = get_environment_context(environment=environment)
+        resource_group_name = environment_context.resource_group_name
+        compute_client = get_compute_client(self)
+        network_client = get_network_client(self)
+
+        for node in environment.nodes.list():
+            node_context = get_node_context(node)
+            vm_name = node_context.vm_name
+            if not vm_name:
+                continue
+
+            try:
+                vm = compute_client.virtual_machines.get(resource_group_name, vm_name)
+            except ResourceNotFoundError:
+                log.debug(f"VM {vm_name} not found, skipping resource cleanup")
+                continue
+
+            nic_names, public_ip_names = self._collect_vm_network_resources(
+                vm, resource_group_name, network_client, log
+            )
+            os_disk_name, data_disk_names = self._collect_vm_disk_resources(vm)
+
+            # Delete VM first (must be gone before its NICs and disks)
+            log.info(f"deleting VM: {vm_name}")
+            try:
+                operation = compute_client.virtual_machines.begin_delete(
+                    resource_group_name, vm_name
+                )
+                wait_operation(operation, failure_identity=f"delete VM {vm_name}")
+            except Exception as e:
+                log.info(f"error deleting VM {vm_name}: {e}")
+                # If VM deletion fails, skip dependent resource cleanup
+                continue
+
+            # Delete dependent resources in order: NICs -> Public IPs -> Disks
+            self._delete_resource_list(
+                network_client.network_interfaces,
+                resource_group_name,
+                nic_names,
+                "NIC",
+                log,
+            )
+            self._delete_resource_list(
+                network_client.public_ip_addresses,
+                resource_group_name,
+                public_ip_names,
+                "Public IP",
+                log,
+            )
+            all_disks = ([os_disk_name] if os_disk_name else []) + data_disk_names
+            self._delete_resource_list(
+                compute_client.disks,
+                resource_group_name,
+                all_disks,
+                "Disk",
+                log,
+            )
+
+            log.info(
+                f"finished cleaning up resources for VM {vm_name}: "
+                f"NICs={nic_names}, PublicIPs={public_ip_names}, "
+                f"OSDisk={os_disk_name}, DataDisks={data_disk_names}"
+            )
+
+    @staticmethod
+    def _collect_vm_network_resources(
+        vm: VirtualMachine,
+        resource_group_name: str,
+        network_client: Any,
+        log: Logger,
+    ) -> Tuple[List[str], List[str]]:
+        """Extract NIC names and public IP names from a VM's network
+        profile."""
+        nic_names: List[str] = []
+        public_ip_names: List[str] = []
+        if not (vm.network_profile and vm.network_profile.network_interfaces):
+            return nic_names, public_ip_names
+
+        for nic_ref in vm.network_profile.network_interfaces:
+            nic_name = get_matched_str(nic_ref.id, NIC_NAME_PATTERN)
+            if not nic_name:
+                continue
+            nic_names.append(nic_name)
+            try:
+                nic = network_client.network_interfaces.get(
+                    resource_group_name, nic_name
+                )
+                for ip_config in nic.ip_configurations or []:
+                    if ip_config.public_ip_address and ip_config.public_ip_address.id:
+                        pip_name = get_matched_str(
+                            ip_config.public_ip_address.id,
+                            PATTERN_PUBLIC_IP_NAME,
+                        )
+                        if pip_name:
+                            public_ip_names.append(pip_name)
+            except Exception as e:
+                log.debug(f"error getting NIC {nic_name} details: {e}")
+
+        return nic_names, public_ip_names
+
+    @staticmethod
+    def _collect_vm_disk_resources(
+        vm: VirtualMachine,
+    ) -> Tuple[str, List[str]]:
+        """Extract OS disk name and data disk names from a VM's storage
+        profile."""
+        os_disk_name = ""
+        data_disk_names: List[str] = []
+        if vm.storage_profile:
+            if vm.storage_profile.os_disk:
+                os_disk_name = vm.storage_profile.os_disk.name
+            if vm.storage_profile.data_disks:
+                data_disk_names = [d.name for d in vm.storage_profile.data_disks]
+        return os_disk_name, data_disk_names
+
+    @staticmethod
+    def _delete_resource_list(
+        client_operations: Any,
+        resource_group_name: str,
+        resource_names: List[str],
+        resource_type: str,
+        log: Logger,
+    ) -> None:
+        """Delete a list of Azure resources using the given client
+        operations (e.g. network_interfaces, public_ip_addresses, disks)."""
+        for name in resource_names:
+            log.info(f"deleting {resource_type}: {name}")
+            try:
+                operation = client_operations.begin_delete(resource_group_name, name)
+                wait_operation(
+                    operation,
+                    failure_identity=f"delete {resource_type} {name}",
+                )
+            except Exception as e:
+                log.debug(f"error deleting {resource_type} {name}: {e}")
+
     def _save_console_log_and_check_panic(
         self,
         resource_group_name: str,
@@ -795,8 +1034,9 @@ class AzurePlatform(Platform):
             log_file_name = saved_path / f"{vm.name}_serial_console.log"
             log_file_name.write_bytes(log_response_content)
             if check_serial_console is True:
-                check_panic(log_response_content.decode("utf-8"), "provision", log)
-                check_rootfs_failure(log_response_content.decode("utf-8"), log)
+                console_log = log_response_content.decode("utf-8", errors="replace")
+                check_panic(console_log, "provision", log)
+                check_rootfs_failure(console_log, log)
 
     def _get_node_information(self, node: Node) -> Dict[str, str]:  # noqa: C901
         platform_runbook = cast(schema.Platform, self.runbook)
@@ -1492,6 +1732,10 @@ class AzurePlatform(Platform):
 
             log.info(f"vm setting: {azure_node_runbook}")
 
+        # Hooks may update the template, so keep the cached original unchanged.
+        template = deepcopy(self._load_template())
+        self._prepare_windows_recovery(nodes_parameters, template)
+
         if is_windows:
             # set password for windows any time.
             arm_parameters.admin_password = self.runbook.admin_password
@@ -1518,9 +1762,6 @@ class AzurePlatform(Platform):
             self._azure_runbook.use_public_address = False
         arm_parameters.source_address_prefixes = self._get_ip_addresses()
 
-        # the arm template may be updated by the hooks, so make a copy to avoid
-        # the original template is modified.
-        template = deepcopy(self._load_template())
         plugin_manager.hook.azure_update_arm_template(
             template=template, environment=environment
         )
@@ -1567,6 +1808,58 @@ class AzurePlatform(Platform):
             },
         )
 
+    def _generate_node_name(self, index: int, name_prefix: str) -> str:
+        # the max length of vm name is 64 chars. Below logic takes last 45
+        # chars in resource group name and keep the leading 5 chars.
+        # name_prefix can contain any of customized (existing) or
+        # generated (starts with "lisa-") resource group name,
+        # so, pass the first 5 chars as prefix to truncate_keep_prefix
+        # to handle both cases.
+        # When a resource group is provided by the user, include a
+        # timestamp in the VM name to ensure uniqueness across
+        # multiple deployments into the same resource group.
+        if self._azure_runbook.resource_group_name:
+            time_stamp = get_datetime_path()
+            node_name = f"{name_prefix}-{time_stamp}-n{index}"
+        else:
+            node_name = f"{name_prefix}-n{index}"
+        return truncate_keep_prefix(node_name, 50, node_name[:5])
+
+    def _resolve_gallery_image_is_linux(
+        self,
+        is_linux: Optional[bool],
+        image: Union[SharedImageGallerySchema, CommunityGalleryImageSchema],
+    ) -> Optional[bool]:
+        if is_linux is not None:
+            return is_linux
+
+        os_type = str(image.query_platform(self).os_type).lower()
+        if os_type == "linux":
+            return True
+        if os_type == "windows":
+            return False
+        return None
+
+    def _resolve_marketplace_image_is_linux(
+        self,
+        is_linux: Optional[bool],
+        location: str,
+        image: AzureVmMarketplaceSchema,
+    ) -> Optional[bool]:
+        # Resolve "latest" even when the OS type was configured explicitly.
+        image.version = self._resolve_marketplace_image(location, image).version
+        if is_linux is not None:
+            return is_linux
+
+        image_info = self.get_image_info(location, image)
+        if (
+            image_info
+            and image_info.os_disk_image
+            and image_info.os_disk_image.operating_system == "Windows"
+        ):
+            return False
+        return is_linux
+
     def _create_node_runbook(
         self,
         index: int,
@@ -1584,14 +1877,7 @@ class AzurePlatform(Platform):
         #  if user gives the vm name, azure_node_runbook.name stores the given user name
         #  if user doesn't give the vm name, it will be filled in initialize_environment
         if self._azure_runbook.deploy and not azure_node_runbook.name:
-            # the max length of vm name is 64 chars. Below logic takes last 45
-            # chars in resource group name and keep the leading 5 chars.
-            # name_prefix can contain any of customized (existing) or
-            # generated (starts with "lisa-") resource group name,
-            # so, pass the first 5 chars as prefix to truncate_keep_prefix
-            # to handle both cases
-            node_name = f"{name_prefix}-n{index}"
-            azure_node_runbook.name = truncate_keep_prefix(node_name, 50, node_name[:5])
+            azure_node_runbook.name = self._generate_node_name(index, name_prefix)
         if azure_node_runbook.name:
             # It's used as computer name only. Windows doesn't support name more
             # than 15 chars
@@ -1635,10 +1921,17 @@ class AzurePlatform(Platform):
             azure_node_runbook.marketplace = None
             azure_node_runbook.community_gallery_image = None
             azure_node_runbook.shared_gallery.resolve_version(self)
+            azure_node_runbook.is_linux = self._resolve_gallery_image_is_linux(
+                azure_node_runbook.is_linux, azure_node_runbook.shared_gallery
+            )
             azure_node_runbook.update_raw()
         elif azure_node_runbook.community_gallery_image:
             azure_node_runbook.marketplace = None
             azure_node_runbook.community_gallery_image.resolve_version(self)
+            azure_node_runbook.is_linux = self._resolve_gallery_image_is_linux(
+                azure_node_runbook.is_linux,
+                azure_node_runbook.community_gallery_image,
+            )
             azure_node_runbook.update_raw()
         elif not azure_node_runbook.marketplace:
             # set to default marketplace, if nothing specified
@@ -1648,23 +1941,11 @@ class AzurePlatform(Platform):
             ...
 
         if azure_node_runbook.marketplace:
-            # resolve "latest" to specified version
-            # _resolve_marketplace_image may return a cached result,
-            #   avoid overriding image properties by only setting the version
-            azure_node_runbook.marketplace.version = self._resolve_marketplace_image(
-                azure_node_runbook.location, azure_node_runbook.marketplace
-            ).version
-            image_info = self.get_image_info(
-                azure_node_runbook.location, azure_node_runbook.marketplace
+            azure_node_runbook.is_linux = self._resolve_marketplace_image_is_linux(
+                azure_node_runbook.is_linux,
+                azure_node_runbook.location,
+                azure_node_runbook.marketplace,
             )
-            # retrieve the os type for arm template.
-            if (
-                image_info
-                and image_info.os_disk_image
-                and image_info.os_disk_image.operating_system == "Windows"
-            ):
-                # TODO: Move this to an AzureImageSchema property
-                azure_node_runbook.is_linux = False
 
         if azure_node_runbook.is_linux is None:
             # fill it default value
@@ -2255,14 +2536,28 @@ class AzurePlatform(Platform):
             )
             node.provision_time = environment_context.provision_time
 
-        # enable ssh for windows, if it's not Windows, or SSH reachable, it will
-        # skip.
-        run_in_parallel(
-            [
-                partial(self._enable_ssh_on_windows, node=x)
-                for x in environment.nodes.list()
-            ]
-        )
+        if self._is_remote_connection_required(environment):
+            # Enable SSH for Windows. Linux nodes and reachable SSH endpoints
+            # are skipped by the helper.
+            run_in_parallel(
+                [
+                    partial(self._enable_ssh_on_windows, node=x)
+                    for x in environment.nodes.list()
+                ]
+            )
+        else:
+            log.debug(
+                "skipping Windows SSH bootstrap because the selected test "
+                "does not require a remote connection"
+            )
+
+    @staticmethod
+    def _is_remote_connection_required(environment: Environment) -> bool:
+        source_test_result = environment.source_test_result
+        if source_test_result is None:
+            return True
+        requirement = source_test_result.runtime_data.metadata.requirement
+        return requirement.remote_connection_required
 
     @classmethod
     def _resource_sku_to_capability(  # noqa: C901
@@ -2727,7 +3022,11 @@ class AzurePlatform(Platform):
         # all nodes support following features
         all_features = self.supported_features()
         node_space.features.update(
-            [schema.FeatureSettings.create(x.name()) for x in all_features]
+            [
+                schema.FeatureSettings.create(x.name())
+                for x in all_features
+                if x != features.Hsm
+            ]
         )
         convert_to_azure_node_space(node_space)
 
@@ -2891,7 +3190,7 @@ class AzurePlatform(Platform):
 
     def _enable_ssh_on_windows(self, node: Node) -> None:
         runbook = node.capability.get_extended_runbook(AzureNodeSchema)
-        if runbook.is_linux:
+        if runbook.is_linux or not runbook.enable_ssh:
             return
 
         context = get_node_context(node)
@@ -3668,6 +3967,51 @@ class AzurePlatform(Platform):
         convert_to_azure_node_space(node_space)
         self._add_image_features(node_space)
         self._check_image_capability(node_space)
+
+    def _prepare_windows_recovery(
+        self, nodes: List[AzureNodeArmParameter], template: Dict[str, Any]
+    ) -> None:
+        if not any(
+            node.enable_windows_recovery and node.is_linux is False for node in nodes
+        ):
+            resources = template["resources"]
+            if isinstance(resources, dict):
+                resources = resources.values()
+            for resource in resources:
+                if resource["type"] == "Microsoft.Compute/virtualMachines":
+                    resource["properties"].pop("recoveryProfile", None)
+            return
+
+        feature_client = FeatureClient(self.credential, self.subscription_id)
+        try:
+            feature = feature_client.features.get(
+                "Microsoft.Compute", "WindowsRecovery"
+            )
+        except HttpResponseError as error:
+            raise LisaException(
+                "Unable to check Microsoft.Compute/WindowsRecovery registration "
+                f"for subscription '{self.subscription_id}'. Verify access to "
+                "read subscription feature registration."
+            ) from error
+
+        if feature.properties is None or not feature.properties.state:
+            raise LisaException(
+                "Microsoft.Compute/WindowsRecovery response did not include "
+                "a registration state."
+            )
+
+        state = feature.properties.state
+        self._log.debug(f"WindowsRecovery feature registration state: {state}")
+        if state.lower() != "registered":
+            raise LisaException(
+                "enable_windows_recovery requires Microsoft.Compute/WindowsRecovery "
+                f"to be Registered in subscription '{self.subscription_id}'; "
+                f"current state is '{state}'. An administrator must run "
+                "'az feature register --namespace Microsoft.Compute "
+                f"--name WindowsRecovery --subscription {self.subscription_id}' "
+                "and wait for the state to become Registered. "
+                "LISA does not automatically register this subscription feature."
+            )
 
     def _is_byoip_feature_registered(self) -> bool:
         if self._cached_byoip_registered is not None:

@@ -52,6 +52,7 @@ class Sockperf(Tool):
         )
 
     _sockperf_repo = "https://github.com/Mellanox/sockperf.git"
+    _CLIENT_ATTEMPTS = 3
 
     sockperf_result_regex = re.compile(
         r"sockperf: ---> <MAX> observation"
@@ -213,7 +214,19 @@ class Sockperf(Tool):
         )
 
     def run_client(self, mode: str, server_ip: str) -> str:
-        return self.run_client_async(mode, server_ip).wait_result().stdout
+        # A short ping-pong run can end without a valid measurement window, for
+        # example when a single UDP reply is lost. sockperf then prints "Test end
+        # before test start" and no statistics, so retry a few times.
+        output = ""
+        for attempt in range(1, self._CLIENT_ATTEMPTS + 1):
+            output = self.run_client_async(mode, server_ip).wait_result().stdout
+            if self.sockperf_result_regex.search(output):
+                return output
+            self._log.debug(
+                f"sockperf client attempt {attempt}/{self._CLIENT_ATTEMPTS} "
+                "produced no latency statistics"
+            )
+        return output
 
     def _send_latency_unified_perf_messages(
         self,

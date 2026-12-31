@@ -110,6 +110,14 @@ class XdpDump(Tool):
             sudo=True,
         )
 
+        # Use POSIX redirection in the bundled libbpf feature probe for dash.
+        sed.substitute(
+            ">& /dev/null",
+            r"> /dev/null 2>\&1",
+            f"{self._code_path.parent}/libbpf/scripts/check-reallocarray.sh",
+            sudo=True,
+        )
+
         # create a default version for exists checking.
         make = self.node.tools[Make]
         make.make(

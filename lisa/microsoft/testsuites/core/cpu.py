@@ -18,7 +18,7 @@ from lisa import (
 )
 from lisa.environment import Environment
 from lisa.operating_system import BSD, CpuArchitecture, Windows
-from lisa.sut_orchestrator import AZURE
+from lisa.sut_orchestrator import AZURE, BAREMETAL
 from lisa.sut_orchestrator.azure.common import AzureNodeSchema
 from lisa.sut_orchestrator.azure.platform_ import AzurePlatform
 from lisa.tools import Cat, InterruptInspector, Lscpu, TaskSet, Uname
@@ -215,6 +215,7 @@ class CPU(TestSuite):
             verify that every vCPU is processing the interrupt.
             """,
         priority=2,
+        requirement=simple_requirement(unsupported_platform_type=[BAREMETAL]),
     )
     def verify_vmbus_interrupts(self, node: Node, log: Logger) -> None:
         found_hyperv_interrupt = False

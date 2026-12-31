@@ -18,7 +18,7 @@ from lisa.operating_system import CBLMariner, Debian, Ubuntu
 from lisa.sut_orchestrator.azure.common import METADATA_ENDPOINT
 from lisa.tools import Curl, Fips
 from lisa.tools.grub_config import GrubConfig
-from lisa.util import SkippedException, to_bool
+from lisa.util import SkippedException, UnsupportedDistroException, to_bool
 
 
 @TestSuiteMetadata(
@@ -50,7 +50,7 @@ class FipsTests(TestSuite):
 
         # Ensure the system is not FIPS enabled.
         log.info(f"Expected FIPS mode is '{expected_fips_mode}', checking.")
-        node.tools[Fips].assert_fips_mode(expected_fips_mode)
+        self._get_fips_tool(node).assert_fips_mode(expected_fips_mode)
 
         log.info("FIPS mode is configured and properly.")
 
@@ -75,7 +75,7 @@ class FipsTests(TestSuite):
     )
     def verify_fips_enablement(self, log: Logger, node: Node) -> None:
         if isinstance(node.os, CBLMariner):
-            fips = node.tools[Fips]
+            fips = self._get_fips_tool(node)
             if not fips.is_kernel_fips_supported():
                 raise SkippedException(
                     "The running Azure Linux kernel does not expose "
@@ -102,6 +102,14 @@ class FipsTests(TestSuite):
                 f"FIPS enablement test is not supported on {node.os.name}. "
                 "Only Azure Linux (CBL-Mariner) and Debian/Ubuntu are supported."
             )
+
+    def _get_fips_tool(self, node: Node) -> Fips:
+        # The FIPS tool only implements known Azure Linux releases, such as 2.0
+        # and 3.0. Newer releases are reported as skipped, not failed.
+        try:
+            return node.tools[Fips]
+        except UnsupportedDistroException as e:
+            raise SkippedException(e) from e
 
     def _verify_fips_enablement_debian(self, log: Logger, node: Node) -> None:
         """

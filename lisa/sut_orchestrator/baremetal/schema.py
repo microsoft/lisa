@@ -88,6 +88,7 @@ class IPPowerSchema(schema.TypedSchema, schema.ExtendableSchemaMixin):
 class Ip9285(IPPowerSchema):
     type: str = "Ip9285"
     port_id: str = ""
+    use_p6_api: bool = False
 
 
 @dataclass_json()
@@ -211,6 +212,7 @@ class RemoteComSerialConsoleServer(SerialConsoleServer):
         default=None, metadata=field_metadata(required=True)
     )
     plink_path: str = ""
+    preserve_raw_output: bool = False
 
 
 @dataclass_json()

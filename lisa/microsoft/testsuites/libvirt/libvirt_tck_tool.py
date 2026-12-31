@@ -38,6 +38,9 @@ class LibvirtTck(Tool):
     }
 
     repo = "https://gitlab.com/libvirt/libvirt-tck.git"
+    # cpanm queries cpanmetadb over HTTPS. When LWP is installed without its
+    # HTTPS transport (e.g. Ubuntu 26.04), cpanm can't resolve dependencies, so
+    # install the HTTPS support packages as well.
     deps = [
         "cpanminus",
         "expat-devel",
@@ -45,6 +48,7 @@ class LibvirtTck(Tool):
         "glibc-devel",
         "kernel-headers",
         "libguestfs-tools",
+        "liblwp-protocol-https-perl",
         "libsys-virt-perl",
         "libtest-xml-perl",
         "libvirt",
@@ -54,6 +58,8 @@ class LibvirtTck(Tool):
         "make",
         "perl",
         "perl-App-cpanminus",
+        "perl-IO-Socket-SSL",
+        "perl-LWP-Protocol-https",
         "perl-Sys-Virt",
         "perl-XML-SAX",
         "qemu-kvm",

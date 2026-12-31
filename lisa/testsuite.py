@@ -278,7 +278,10 @@ class TestResult:
 
         test_supported_platforms = self.runtime_data.requirement.platform_type
 
-        result = environment_platform_type_set.check(test_supported_platforms)
+        if test_supported_platforms.is_allow_set:
+            result = environment_platform_type_set.check(test_supported_platforms)
+        else:
+            result = test_supported_platforms.check(environment_platform_type_set)
 
         return result
 
@@ -411,6 +414,7 @@ class TestResult:
 class TestCaseRequirement:
     environment: Optional[EnvironmentSpace] = None
     environment_status: EnvironmentStatus = EnvironmentStatus.Connected
+    remote_connection_required: bool = True
     platform_type: Optional[search_space.SetSpace[str]] = None
     os_type: Optional[search_space.SetSpace[Type[OperatingSystem]]] = None
     # Host capabilities the case needs (e.g. "mshv"). Selection-time metadata
@@ -434,6 +438,7 @@ def _create_test_case_requirement(
     environment_status: EnvironmentStatus = EnvironmentStatus.Connected,
     supported_host_capabilities: Optional[List[str]] = None,
     unsupported_host_capabilities: Optional[List[str]] = None,
+    remote_connection_required: bool = True,
 ) -> TestCaseRequirement:
     if supported_features:
         node.features = search_space.SetSpace[schema.FeatureSettings](
@@ -467,6 +472,7 @@ def _create_test_case_requirement(
         os_type=os,
         host_capabilities=host_capabilities,
         environment_status=environment_status,
+        remote_connection_required=remote_connection_required,
     )
 
 
@@ -485,6 +491,7 @@ def node_requirement(
     environment_status: EnvironmentStatus = EnvironmentStatus.Connected,
     supported_host_capabilities: Optional[List[str]] = None,
     unsupported_host_capabilities: Optional[List[str]] = None,
+    remote_connection_required: bool = True,
 ) -> TestCaseRequirement:
     return _create_test_case_requirement(
         node,
@@ -497,6 +504,7 @@ def node_requirement(
         environment_status,
         supported_host_capabilities=supported_host_capabilities,
         unsupported_host_capabilities=unsupported_host_capabilities,
+        remote_connection_required=remote_connection_required,
     )
 
 
@@ -523,6 +531,7 @@ def simple_requirement(
     environment_status: EnvironmentStatus = EnvironmentStatus.Connected,
     supported_host_capabilities: Optional[List[str]] = None,
     unsupported_host_capabilities: Optional[List[str]] = None,
+    remote_connection_required: bool = True,
 ) -> TestCaseRequirement:
     """
     define a simple requirement to support most test cases.
@@ -561,6 +570,7 @@ def simple_requirement(
         environment_status,
         supported_host_capabilities=supported_host_capabilities,
         unsupported_host_capabilities=unsupported_host_capabilities,
+        remote_connection_required=remote_connection_required,
     )
 
 
@@ -579,6 +589,7 @@ class TestSuiteMetadata:
         owner: str = "Microsoft",
         full_name: str = "",
         maturity: str = "",
+        reuse_deployed_environment: bool = False,
     ) -> None:
         self.name = name
         self.full_name = full_name
@@ -593,6 +604,7 @@ class TestSuiteMetadata:
             self.tags = []
         self.description = description
         self.requirement = requirement
+        self.reuse_deployed_environment = reuse_deployed_environment
         self.owner = owner
         maturity = maturity.strip() if maturity else ""
         self.maturity = maturity if maturity else constants.TESTCASE_MATURITY_STABLE

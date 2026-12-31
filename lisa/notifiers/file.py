@@ -8,6 +8,7 @@ from typing import Any, List, Type, cast
 from dataclasses_json import dataclass_json
 
 from lisa import messages, notifier, schema
+from lisa.secret import mask
 from lisa.util import constants
 
 from .common import simplify_message
@@ -38,9 +39,11 @@ class Console(notifier.Notifier):
 
     def _received_message(self, message: messages.MessageBase) -> None:
         simplify_message(message)
+        masked_message = mask(str(message))
         # write every time to refresh the content immediately.
         with open(self._file_path, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S.%ff}: {message}\n")
+            timestamp = f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S.%ff}"
+            f.write(f"{timestamp}: {masked_message}\n")
 
     def _subscribed_message_type(self) -> List[Type[messages.MessageBase]]:
         return [messages.MessageBase]

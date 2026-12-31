@@ -1,7 +1,7 @@
 import re
 import shlex
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, Type, cast
+from typing import Any, Dict, List, Optional, Set, Type, Union, cast
 
 from lisa.base_tools import Wget
 from lisa.executable import Tool
@@ -27,6 +27,7 @@ from .find import Find
 from .ip import Ip
 from .lscpu import Lscpu
 from .make import Make
+from .pkgconfig import Pkgconfig
 from .tar import Tar
 
 
@@ -506,8 +507,7 @@ class DeviceRssIndirectionTable:
 
 class DeviceCoalesceSettings:
     # ethtool -c reports integer tunables one per line. Unsupported parameters
-    # are printed as n/a, while the Adaptive RX/TX line contains two values and
-    # is intentionally excluded from this integer setting model.
+    # are printed as n/a; adaptive RX/TX states are stored separately.
     _coalesce_param_pattern = re.compile(
         r"^(?P<name>[\w-]+):[ \t]*(?P<value>\d+|n/a)[ \t]*\r?$", re.MULTILINE
     )
@@ -535,6 +535,27 @@ class DeviceCoalesceSettings:
         self.interface = interface
         self.settings = settings
         self.not_applicable = not_applicable
+        self.boolean_settings = {
+            match[1]: match[2] == "on"
+            for match in re.finditer(
+                r"^([\w-]+):[ \t]*(on|off)[ \t]*\r?$", raw_str, re.MULTILINE
+            )
+        }
+        self.adaptive: Dict[str, bool] = {}
+        adaptive_line = re.search(r"^Adaptive .*$", raw_str, re.MULTILINE)
+        if adaptive_line:
+            match = re.fullmatch(
+                r"Adaptive RX:\s*(on|off|n/a)\s+TX:\s*(on|off|n/a)\s*",
+                adaptive_line[0],
+            )
+            if not match:
+                raise LisaException(
+                    f"Invalid adaptive coalescing output for {interface}: "
+                    f"{adaptive_line[0]}"
+                )
+            for direction, value in zip(("rx", "tx"), match.groups()):
+                if value != "n/a":
+                    self.adaptive[direction] = value == "on"
 
 
 class DeviceRxHashLevel:
@@ -696,9 +717,6 @@ class Ethtool(Tool):
                 f"building ethtool {self._rx_cqe_ethtool_version} is supported "
                 "only on Debian-family, RPM-family, and SUSE systems",
             )
-        mnl_cflags = (
-            "-I/usr/include/libmnl" if isinstance(posix_os, Suse) else "-I/usr/include"
-        )
         # Install the compiler and build tool in the same transaction as the
         # development headers. This avoids a second package operation against
         # fast-moving mirrors after repository metadata has been refreshed.
@@ -707,6 +725,8 @@ class Ethtool(Tool):
             # Some minimal RPM images do not pull the linker and C runtime
             # headers in with gcc.
             build_packages.extend(["binutils", "glibc-devel"])
+        if isinstance(posix_os, Suse):
+            build_packages.append("pkg-config")
         if isinstance(posix_os, CBLMariner):
             # Azure Linux does not pull the userspace Linux API headers in
             # with glibc-devel.
@@ -738,6 +758,21 @@ class Ethtool(Tool):
                 )
 
         posix_os.install_packages(build_packages, extra_args=package_extra_args)
+        mnl_cflags = "-I/usr/include"
+        if isinstance(posix_os, Suse):
+            mnl_cflags = (
+                self.node.tools[Pkgconfig]
+                .run(
+                    "--cflags libmnl",
+                    force_run=True,
+                    expected_exit_code=0,
+                    expected_exit_code_failure_message=(
+                        "Cannot read libmnl pkg-config metadata. Verify "
+                        "libmnl-devel and pkg-config's search path."
+                    ),
+                )
+                .stdout
+            )
         make = self.node.tools[Make]
         tar = self.node.tools[Tar]
         wget = self.node.tools[Wget]
@@ -805,6 +840,72 @@ class Ethtool(Tool):
             raise LisaException(f"No driver information found for device {interface}")
 
         return driver_info.group("value")
+
+    def get_device_private_flags(self, interface: str) -> Dict[str, bool]:
+        """Read fresh private flags, allowing at most 30 seconds for the command."""
+        result = self.run(
+            f"--show-priv-flags {shlex.quote(interface)}",
+            sudo=True,
+            force_run=True,
+            shell=True,
+            timeout=30,
+        )
+        if result.is_timeout:
+            raise LisaException(
+                f"Private-flag read timed out on {interface}: "
+                f"stdout={result.stdout}, stderr={result.stderr}"
+            )
+        if f"{result.stdout}\n{result.stderr}".strip() == "No private flags defined":
+            return {}
+        if result.exit_code != 0 and _is_unsupported(result):
+            raise UnsupportedOperationException(
+                f"Private-flag reads are not supported on {interface}: "
+                f"exit code={result.exit_code}, "
+                f"stdout={result.stdout}, stderr={result.stderr}"
+            )
+        result.assert_exit_code(
+            message=f"Couldn't read private flags on {interface}.",
+            include_output=True,
+        )
+        flags: Dict[str, bool] = {}
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("Private flags for "):
+                continue
+            match = re.fullmatch(r"(\S+)\s*:\s*(on|off)", line)
+            if not match or match[1] in flags:
+                raise LisaException(
+                    f"Invalid private-flag output on {interface}: {result.stdout}"
+                )
+            flags[match[1]] = match[2] == "on"
+        return flags
+
+    def set_device_private_flag(self, interface: str, flag: str, enabled: bool) -> None:
+        """Set a flag within 30 seconds; callers must verify fresh readback."""
+        value = "on" if enabled else "off"
+        result = self.run(
+            f"--set-priv-flags {shlex.quote(interface)} "
+            f"{shlex.quote(flag)} {value}",
+            sudo=True,
+            force_run=True,
+            shell=True,
+            timeout=30,
+        )
+        if result.is_timeout:
+            raise LisaException(
+                f"Setting private flag {flag}={value} timed out on {interface}: "
+                f"stdout={result.stdout}, stderr={result.stderr}"
+            )
+        if result.exit_code != 0 and _is_unsupported(result):
+            raise UnsupportedOperationException(
+                f"Setting private flag {flag}={value} on {interface} "
+                f"is not supported: exit code={result.exit_code}, "
+                f"stdout={result.stdout}, stderr={result.stderr}"
+            )
+        result.assert_exit_code(
+            message=f"Couldn't set private flag {flag}={value} on {interface}.",
+            include_output=True,
+        )
 
     def get_device_list(self, force_run: bool = False) -> Set[str]:
         if (not force_run) and self._device_set:
@@ -1231,12 +1332,13 @@ class Ethtool(Tool):
         return device.device_coalesce_settings
 
     def set_device_coalesce_setting(
-        self, interface: str, parameter: str, value: int
+        self, interface: str, parameter: str, value: Union[int, bool]
     ) -> ExecutableResult:
         """Set one coalescing parameter and return the raw command result."""
+        text = ("on" if value else "off") if isinstance(value, bool) else str(value)
         result = self.run(
             f"-C {shlex.quote(interface)} {shlex.quote(parameter)} "
-            f"{shlex.quote(str(value))}",
+            f"{shlex.quote(text)}",
             sudo=True,
             force_run=True,
             shell=True,

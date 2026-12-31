@@ -22,6 +22,7 @@ from lisa.operating_system import (
     Suse,
     Ubuntu,
 )
+from lisa.sut_orchestrator import BAREMETAL
 from lisa.sut_orchestrator.azure.tools import VmGeneration
 from lisa.testsuite import simple_requirement
 from lisa.tools import Lscpu, Mokutil, Tpm2Pcrread
@@ -50,6 +51,7 @@ class TvmTest(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[SecureBootEnabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_secureboot_compatibility(self, node: Node) -> None:
@@ -97,6 +99,7 @@ class TvmTest(TestSuite):
         priority=2,
         requirement=simple_requirement(
             supported_features=[SecureBootEnabled()],
+            unsupported_platform_type=[BAREMETAL],
         ),
     )
     def verify_measuredboot_compatibility(self, node: Node) -> None:

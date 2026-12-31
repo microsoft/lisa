@@ -281,9 +281,16 @@ class Lsblk(Tool):
                 "-e 7 -b -P -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,UUID,PARTUUID,PKNAME",
                 sudo=True,
                 force_run=force_run,
+                expected_exit_code=0,
+                expected_exit_code_failure_message="failed to list block devices",
             ).stdout
             disks = self.parse_lsblk_raw_output(output)
         else:
+            # Report the command failure itself, not a JSON parsing error on its
+            # partial or empty output.
+            cmd_result.assert_exit_code(
+                message="failed to list block devices", include_output=True
+            )
             disks = self.parse_lsblk_json_output(output)
 
         # sort disk with OS disk first

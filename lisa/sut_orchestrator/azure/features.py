@@ -51,7 +51,7 @@ from retry import retry
 
 from lisa import Logger, features, schema, search_space
 from lisa.environment import Environment
-from lisa.feature import Feature
+from lisa.feature import Feature, get_feature_settings_by_name
 from lisa.features.availability import AvailabilityType
 from lisa.features.gpu import ComputeSDK
 from lisa.features.hibernation import HibernationSettings
@@ -651,11 +651,13 @@ class Gpu(AzureFeatureMixin, features.Gpu):
         """
         supported_versions: Dict[Any, List[str]] = {
             Redhat: ["7.9", "8.2"],
-            Ubuntu: ["20.04", "22.04", "24.04"],
+            Ubuntu: ["22.04", "24.04"],
         }
         release = self._node.os.information.release
         if release not in supported_versions.get(type(self._node.os), []):
-            raise UnsupportedOperationException("GPU Extension not supported")
+            raise UnsupportedOperationException(
+                f"GPU Extension not supported on {self._node.os.name} {release}"
+            )
         if type(self._node.os) is Redhat:
             self._node.os.handle_rhui_issue()
         extension = self._node.features[AzureExtension]
@@ -940,6 +942,7 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
                 f"Fail to add route {route_name} to route table {route_table_name}, {e}"
             )
 
+    @retry(HttpResponseError, tries=10, delay=20)  # type: ignore
     def switch_ip_forwarding(self, enable: bool, private_ip_addr: str = "") -> None:
         azure_platform: AzurePlatform = self._platform  # type: ignore
         network_client = get_network_client(azure_platform)
@@ -977,9 +980,13 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
                     f"now set its status into [{enable}]."
                 )
                 updated_nic.enable_ip_forwarding = enable
+                # wait for the ARM operation to fully complete (not just be
+                # accepted) before re-reading the nic, since the l3fwd test
+                # depends on forwarding actually being enabled before it
+                # starts sending traffic through this VM.
                 network_client.network_interfaces.begin_create_or_update(
                     self._resource_group_name, updated_nic.name, updated_nic
-                )
+                ).result()
                 updated_nic = network_client.network_interfaces.get(
                     self._resource_group_name, nic_name
                 )
@@ -1062,14 +1069,14 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
         vm_name: str,
         network_interfaces_section: List[Dict[str, Any]],
     ) -> None:
-        """Helper method to update VM network interfaces with retry logic."""
+        """Update VM network interfaces and wait for completion, retrying conflicts."""
         compute_client.virtual_machines.begin_update(
             resource_group_name=resource_group_name,
             vm_name=vm_name,
             parameters={
                 "network_profile": {"network_interfaces": network_interfaces_section},
             },
-        )
+        ).result()
 
     def attach_nics(
         self, extra_nic_count: int, enable_accelerated_networking: bool = True
@@ -1127,7 +1134,7 @@ class NetworkInterface(AzureFeatureMixin, features.NetworkInterface):
                 resource_group_name=self._resource_group_name,
                 network_interface_name=extra_nic_name,
                 parameters=params,
-            )
+            ).result()
             self._log.debug(f"create the nic {extra_nic_name} successfully.")
             extra_nic = network_client.network_interfaces.get(
                 network_interface_name=extra_nic_name,
@@ -1869,6 +1876,7 @@ class Disk(AzureFeatureMixin, features.Disk):
     def _initialize(self, *args: Any, **kwargs: Any) -> None:
         super()._initialize(*args, **kwargs)
         self._initialize_information(self._node)
+        self._get_vm_with_disk_state()
 
     def get_hardware_disk_controller_type(self) -> Any:
         azure_platform: AzurePlatform = self._platform  # type: ignore
@@ -2079,6 +2087,15 @@ class Disk(AzureFeatureMixin, features.Disk):
         )
         async_vm_update.wait()
 
+    def _get_vm_with_disk_state(self) -> Any:
+        azure_platform: AzurePlatform = self._platform  # type: ignore
+        vm = get_vm(azure_platform, self._node)
+        if vm.storage_profile.data_disks is None:
+            vm.storage_profile.data_disks = []
+        assert self._node.capability.disk
+        self._node.capability.disk.data_disk_count = len(vm.storage_profile.data_disks)
+        return vm
+
     def add_data_disk(
         self,
         count: int,
@@ -2086,6 +2103,9 @@ class Disk(AzureFeatureMixin, features.Disk):
         size_in_gb: int = 20,
         lun: int = -1,
     ) -> List[str]:
+        assert_that(
+            count, "Data disk add count must not be negative"
+        ).is_greater_than_or_equal_to(0)
         if lun != -1:
             assert_that(
                 count,
@@ -2095,16 +2115,47 @@ class Disk(AzureFeatureMixin, features.Disk):
         disk_sku = _disk_type_mapping.get(disk_type, None)
         assert disk_sku
         assert self._node.capability.disk
-        assert isinstance(self._node.capability.disk.data_disk_count, int)
-        current_disk_count = self._node.capability.disk.data_disk_count
+        assert isinstance(self._node.capability.disk.max_data_disk_count, int)
         platform: AzurePlatform = self._platform  # type: ignore
         compute_client = get_compute_client(platform)
         node_context = self._node.capability.get_extended_runbook(AzureNodeSchema)
+        vm = self._get_vm_with_disk_state()
+        data_disks = vm.storage_profile.data_disks
+        occupied_luns = {disk.lun for disk in data_disks}
+        max_disk_count = self._node.capability.disk.max_data_disk_count
+        if count > max_disk_count - len(data_disks):
+            raise LisaException(
+                f"Cannot add {count} data disks: {len(data_disks)} of "
+                f"{max_disk_count} disks are already attached to {vm.name}"
+            )
+        if lun != -1:
+            if lun in occupied_luns:
+                raise LisaException(f"LUN {lun} is already occupied on {vm.name}")
+            luns = [lun]
+        else:
+            luns = [
+                value for value in range(max_disk_count) if value not in occupied_luns
+            ][:count]
+        existing_names = {
+            disk.name
+            for disk in compute_client.disks.list_by_resource_group(
+                self._resource_group_name
+            )
+        }
+        existing_names.update(disk.name for disk in data_disks)
+        existing_names.update(self.disks)
 
         # create managed disk
         managed_disks = []
-        for i in range(count):
-            name = f"lisa_data_disk_{i + current_disk_count}_{self._node.name}"
+        disk_index = len(data_disks)
+        for _ in luns:
+            name = f"lisa_data_disk_{disk_index}_{self._node.name}"
+            while name in existing_names:
+                disk_index += 1
+                name = f"lisa_data_disk_{disk_index}_{self._node.name}"
+            existing_names.add(name)
+            # Keep failed or timed-out creations visible to after_case cleanup.
+            self.disks.append(name)
             async_disk_update = compute_client.disks.begin_create_or_update(
                 self._resource_group_name,
                 name,
@@ -2118,13 +2169,7 @@ class Disk(AzureFeatureMixin, features.Disk):
             managed_disks.append(async_disk_update.result())
 
         # attach managed disk
-        azure_platform: AzurePlatform = self._platform  # type: ignore
-        vm = get_vm(azure_platform, self._node)
-        for i, managed_disk in enumerate(managed_disks):
-            if lun != -1:
-                lun_temp = lun
-            else:
-                lun_temp = i + current_disk_count
+        for lun_temp, managed_disk in zip(luns, managed_disks):
             self._log.debug(f"attaching disk {managed_disk.name} at lun #{lun_temp}")
             vm.storage_profile.data_disks.append(
                 {
@@ -2140,8 +2185,7 @@ class Disk(AzureFeatureMixin, features.Disk):
 
         # update data disk count
         add_disk_names = [managed_disk.name for managed_disk in managed_disks]
-        self.disks += add_disk_names
-        self._node.capability.disk.data_disk_count += len(managed_disks)
+        self._node.capability.disk.data_disk_count = len(vm.storage_profile.data_disks)
 
         return add_disk_names
 
@@ -2149,33 +2193,52 @@ class Disk(AzureFeatureMixin, features.Disk):
         assert self._node.capability.disk
         platform: AzurePlatform = self._platform  # type: ignore
         compute_client = get_compute_client(platform)
+        vm = self._get_vm_with_disk_state()
 
-        # if names is None, remove all data disks
         if names is None:
-            names = self.disks
-
-        # detach managed disk
-        azure_platform: AzurePlatform = self._platform  # type: ignore
-        vm = get_vm(azure_platform, self._node)
+            # Recover this VM's hot-add disks after in-memory tracking is lost.
+            disk_name_pattern = re.compile(
+                rf"lisa_data_disk_\d+_{re.escape(self._node.name)}"
+            )
+            recovered_names = [
+                disk.name
+                for disk in vm.storage_profile.data_disks
+                if disk_name_pattern.fullmatch(disk.name)
+            ]
+            recovered_names += [
+                disk.name
+                for disk in compute_client.disks.list_by_resource_group(
+                    self._resource_group_name
+                )
+                if disk_name_pattern.fullmatch(disk.name)
+                and (not disk.managed_by or disk.managed_by.lower() == vm.id.lower())
+            ]
+            names = self.disks + recovered_names
+        names = list(dict.fromkeys(names))
 
         # remove managed disk
         data_disks = vm.storage_profile.data_disks
-        data_disks[:] = [disk for disk in data_disks if disk.name not in names]
+        remaining_disks = [disk for disk in data_disks if disk.name not in names]
 
         # update vm
-        self._update_vm_disks(compute_client, self._resource_group_name, vm.name, vm)
+        if len(remaining_disks) != len(data_disks):
+            vm.storage_profile.data_disks = remaining_disks
+            self._update_vm_disks(
+                compute_client, self._resource_group_name, vm.name, vm
+            )
+        self._node.capability.disk.data_disk_count = len(remaining_disks)
 
         # delete managed disk
         for name in names:
-            async_disk_delete = compute_client.disks.begin_delete(
-                self._resource_group_name, name
-            )
-            async_disk_delete.wait()
+            try:
+                async_disk_delete = compute_client.disks.begin_delete(
+                    self._resource_group_name, name
+                )
+                async_disk_delete.wait()
+            except ResourceNotFoundError:
+                self._log.debug(f"Managed disk {name} is already absent")
+            self.disks = [disk_name for disk_name in self.disks if disk_name != name]
 
-        # update data disk count
-        assert isinstance(self._node.capability.disk.data_disk_count, int)
-        self.disks = [name for name in self.disks if name not in names]
-        self._node.capability.disk.data_disk_count -= len(names)
         self._node.close()
 
     # verify that resource disk is mounted
@@ -2381,6 +2444,24 @@ class Resize(AzureFeatureMixin, features.Resize):
 
         self._node.close()
         new_capability = copy.deepcopy(new_vm_size_info.capability)
+        assert new_capability.features, (
+            f"Resize target VM size '{new_vm_size_info.vm_size}' in "
+            f"'{new_vm_size_info.location}' has no capability features."
+        )
+        new_capability.features = search_space.SetSpace(
+            items=[
+                HyperVGenerationSettings(gen=self._get_actual_hyperv_generation())
+                if feature.type == HyperVGenerationSettings.type
+                else feature
+                for feature in new_capability.features
+            ]
+        )
+        node_runbook = copy.deepcopy(
+            self._node.capability.get_extended_runbook(AzureNodeSchema)
+        )
+        node_runbook.vm_size = new_vm_size_info.vm_size
+        node_runbook.location = new_vm_size_info.location
+        new_capability.set_extended_runbook(node_runbook)
         self._node.capability = cast(schema.Capability, new_capability)
         return new_capability, origin_vm_size, new_vm_size_info.vm_size
 
@@ -2439,23 +2520,21 @@ class Resize(AzureFeatureMixin, features.Resize):
             return current_arch.arch == candidate_arch.arch
         return False
 
-    def _compare_size_generation(
-        self,
-        candidate_size: AzureCapability,
-        current_vm_size: AzureCapability,
-    ) -> bool:
-        assert candidate_size.capability
-        assert current_vm_size.capability
-        assert current_vm_size.capability.features
-        assert candidate_size.capability.features
-        current_gen = next(
-            (
-                feature
-                for feature in current_vm_size.capability.features
-                if feature.type == HyperVGenerationSettings.type
-            ),
-            None,
+    def _get_actual_hyperv_generation(self) -> int:
+        generation = self._node.capability._find_feature_by_type(
+            HyperVGenerationSettings.type, self._node.capability.features
         )
+        assert isinstance(
+            generation, HyperVGenerationSettings
+        ), "Deployed VM must have Hyper-V Generation defined."
+        assert isinstance(
+            generation.gen, int
+        ), "Deployed VM must have a concrete Hyper-V Generation."
+        return generation.gen
+
+    def _compare_size_generation(self, candidate_size: AzureCapability) -> bool:
+        assert candidate_size.capability
+        assert candidate_size.capability.features
         candidate_gen = next(
             (
                 feature
@@ -2465,12 +2544,29 @@ class Resize(AzureFeatureMixin, features.Resize):
             None,
         )
 
-        if isinstance(current_gen, HyperVGenerationSettings) and isinstance(
-            candidate_gen, HyperVGenerationSettings
-        ):
-            result = search_space.check_setspace(current_gen.gen, candidate_gen.gen)
+        if isinstance(candidate_gen, HyperVGenerationSettings):
+            result = search_space.check_setspace(
+                self._get_actual_hyperv_generation(), candidate_gen.gen
+            )
             return result.result
         return False
+
+    def _compare_premium_io(
+        self,
+        candidate_size: AzureCapability,
+        current_vm_size: AzureCapability,
+    ) -> bool:
+        def supports_premium_io(size: AzureCapability) -> bool:
+            return any(
+                cap["name"] == "PremiumIO" and cap["value"] == "True"
+                for cap in size.resource_sku["capabilities"]
+            )
+
+        # Fast disk attach/detach mode disallows a running Premium-to-non-Premium
+        # transition even if the attached disks are Standard.
+        return not supports_premium_io(current_vm_size) or supports_premium_io(
+            candidate_size
+        )
 
     def _compare_network_interface(
         self, candidate_size: AzureCapability, current_vm_size: AzureCapability
@@ -2649,7 +2745,8 @@ class Resize(AzureFeatureMixin, features.Resize):
                 candidate_size, actual_disk_controller_type
             )
             and self._compare_security_profile(candidate_size, actual_security_profile)
-            and self._compare_size_generation(candidate_size, current_vm_size)
+            and self._compare_size_generation(candidate_size)
+            and self._compare_premium_io(candidate_size, current_vm_size)
             and self._compare_network_interface(candidate_size, current_vm_size)
             and self._compare_core_count(candidate_size, current_vm_size, resize_action)
         )
@@ -2738,9 +2835,6 @@ class Resize(AzureFeatureMixin, features.Resize):
         index = randint(0, len(avail_eligible_intersect) - 1)
         resize_vm_size_info = avail_eligible_intersect[index]
         origin_vm_size = node_runbook.vm_size
-        node_runbook.vm_size = resize_vm_size_info.vm_size
-        node_runbook.location = resize_vm_size_info.location
-        resize_vm_size_info.capability.set_extended_runbook(node_runbook)
         self._log.info(f"New vm size: {resize_vm_size_info.vm_size}")
         return origin_vm_size, resize_vm_size_info
 
@@ -2884,6 +2978,10 @@ class SecurityProfile(AzureFeatureMixin, features.SecurityProfile):
             security_profile_capabilities.append(SecurityProfileType.CVM)
             security_profile_capabilities.append(SecurityProfileType.Stateless)
             encrypt_capability.append(True)
+        if SecurityProfileType.SecureBoot in security_profile_capabilities:
+            security_profile_capabilities.append(
+                SecurityProfileType.TrustedLaunchNoSecureBoot
+            )
         return SecurityProfileSettings(
             security_profile=search_space.SetSpace(True, security_profile_capabilities),
             encrypt_disk=search_space.SetSpace(True, encrypt_capability),
@@ -2936,6 +3034,13 @@ class SecurityProfile(AzureFeatureMixin, features.SecurityProfile):
             is_vhd = bool(node_parameters.vhd)
             if SecurityProfileType.Standard == settings.security_profile:
                 node_parameters.security_profile["security_type"] = ""
+            elif (
+                SecurityProfileType.TrustedLaunchNoSecureBoot
+                == settings.security_profile
+            ):
+                node_parameters.security_profile["secure_boot"] = False
+                node_parameters.security_profile["security_type"] = "TrustedLaunch"
+                node_parameters.security_profile["encryption_type"] = "TrustedLaunch"
             elif SecurityProfileType.SecureBoot == settings.security_profile:
                 node_parameters.security_profile["secure_boot"] = True
                 node_parameters.security_profile["security_type"] = "TrustedLaunch"
@@ -3208,6 +3313,83 @@ class IsolatedResource(AzureFeatureMixin, features.IsolatedResource):
             return schema.FeatureSettings.create(cls.name())
 
         return None
+
+
+class Hsm(AzureFeatureMixin, features.Hsm):
+    """
+    Azure Integrated HSM support for selected sizes with at least 8 vCPUs.
+
+    Azure Integrated HSM overview:
+    https://learn.microsoft.com/en-us/azure/security/fundamentals/azure-integrated-hardware-security-module-overview
+    """
+
+    supported_vm_sizes = {
+        "Standard_D8as_v7",
+        "Standard_D16as_v7",
+        "Standard_D32as_v7",
+        "Standard_D48as_v7",
+        "Standard_D64as_v7",
+        "Standard_D96as_v7",
+        "Standard_D128as_v7",
+        "Standard_D160as_v7",
+        "Standard_D8ads_v7",
+        "Standard_D16ads_v7",
+        "Standard_D32ads_v7",
+        "Standard_D48ads_v7",
+        "Standard_D64ads_v7",
+        "Standard_D96ads_v7",
+        "Standard_D128ads_v7",
+        "Standard_D160ads_v7",
+        "Standard_E8as_v7",
+        "Standard_E16as_v7",
+        "Standard_E32as_v7",
+        "Standard_E48as_v7",
+        "Standard_E64as_v7",
+        "Standard_E96as_v7",
+        "Standard_E128as_v7",
+        "Standard_E160as_v7",
+        "Standard_E8ads_v7",
+        "Standard_E16ads_v7",
+        "Standard_E32ads_v7",
+        "Standard_E48ads_v7",
+        "Standard_E64ads_v7",
+        "Standard_E96ads_v7",
+        "Standard_E128ads_v7",
+        "Standard_E160ads_v7",
+    }
+
+    @classmethod
+    def create_setting(
+        cls, *args: Any, **kwargs: Any
+    ) -> Optional[schema.FeatureSettings]:
+        resource_sku: Any = kwargs.get("resource_sku")
+
+        if resource_sku.name in cls.supported_vm_sizes:
+            return features.HsmSettings(
+                is_enabled=search_space.SetSpace(True, [True, False])
+            )
+        return None
+
+    @classmethod
+    def on_before_deployment(cls, *args: Any, **kwargs: Any) -> None:
+        environment = cast(Environment, kwargs.get("environment"))
+        arm_parameters = cast(AzureArmParameter, kwargs.get("arm_parameters"))
+
+        assert len(environment.nodes._list) == len(arm_parameters.nodes)
+        for node, node_parameters in zip(environment.nodes._list, arm_parameters.nodes):
+            if not node.capability.features:
+                continue
+            settings = get_feature_settings_by_name(
+                cls.name(), node.capability.features, ignore_error=True
+            )
+            if settings is None:
+                continue
+            assert isinstance(settings, features.HsmSettings)
+            assert isinstance(settings.is_enabled, bool)
+            if settings.is_enabled:
+                node_parameters.vm_tags[
+                    "platformsettings.host_environment.AzureIntegratedHSM"
+                ] = "True"
 
 
 class ACC(AzureFeatureMixin, features.ACC):
@@ -3502,7 +3684,8 @@ class AzureExtension(AzureFeatureMixin, Feature):
         )
         return extension
 
-    def normalize_type_handler_version(self, version: str) -> Tuple[str, bool]:
+    @classmethod
+    def normalize_type_handler_version(cls, version: str) -> Tuple[str, bool]:
         """
         Normalize a requested extension version for installation.
 
@@ -3512,7 +3695,7 @@ class AzureExtension(AzureFeatureMixin, Feature):
             - True if the original version included a patch component
         """
         requested_version = version.strip()
-        matched = self._TYPE_HANDLER_VERSION_PATTERN.fullmatch(requested_version)
+        matched = cls._TYPE_HANDLER_VERSION_PATTERN.fullmatch(requested_version)
         if not matched:
             raise LisaException(
                 "Invalid extension_version format. Expected 'Major.Minor' "
@@ -4109,16 +4292,19 @@ class AzureFileShare(AzureFeatureMixin, Feature):
             version = "3.0"
         return version
 
-    def _find_or_generate_storage_account_name(self, prefix: str) -> Tuple[str, bool]:
+    def _find_or_generate_storage_account_name(
+        self, prefix: str, exact_name: str = ""
+    ) -> Tuple[str, bool]:
         """
         Find an existing LISA-created storage account or generate a new name.
 
-        Searches for storage accounts with the given prefix in the resource group.
-        If found, returns the existing name for reuse. Otherwise generates a new
-        unique name.
+        When exact_name is given, only that account is considered a reuse
+        candidate (so cleanup deletes it only if LISA created it). Otherwise
+        any account matching the prefix is reused, else a new name is generated.
 
         Args:
             prefix: Storage account name prefix (e.g., 'lisafs')
+            exact_name: Specific account name requested by the user
 
         Returns:
             Tuple of (storage_account_name, was_reused)
@@ -4132,15 +4318,41 @@ class AzureFileShare(AzureFeatureMixin, Feature):
         )
 
         for account in storage_accounts:
-            if account.name.startswith(prefix):
+            # Exact name wins when a specific account was requested; otherwise
+            # reuse any LISA-created account matching the prefix.
+            if exact_name and account.name == exact_name:
+                self._log.debug(f"Reusing existing storage account: {account.name}")
+                return (account.name, True)
+            if not exact_name and account.name.startswith(prefix):
                 self._log.debug(f"Reusing existing storage account: {account.name}")
                 return (account.name, True)
 
+        if exact_name:
+            # Requested account doesn't exist yet; LISA will create it.
+            self._log.debug(f"Will create storage account: {exact_name}")
+            return (exact_name, False)
         # No existing account found, generate new name
         random_str = generate_random_chars(string.ascii_lowercase + string.digits, 10)
         new_name = f"{prefix}{random_str}"
         self._log.debug(f"Will create new storage account: {new_name}")
         return (new_name, False)
+
+    def set_storage_account_name(self, name: str) -> None:
+        """Reuse a user-specified storage account, resolving the reuse flag by
+        checking whether it already exists."""
+        (
+            self._storage_account_name,
+            self._storage_account_reused,
+        ) = self._find_or_generate_storage_account_name(
+            self.STORAGE_ACCOUNT_PREFIX, exact_name=name
+        )
+        # Names derived from the account must follow the override.
+        self._private_endpoint_name = (
+            f"{self._storage_account_name}{self.PRIVATE_ENDPOINT_SUFFIX}"
+        )
+        self._credential_file = (
+            f"{self.CREDENTIAL_DIR}/{self._storage_account_name}.cred"
+        )
 
     def _setup_private_endpoint(self, location: str) -> None:
         """

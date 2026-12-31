@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 import re
-from typing import Any, List
+from typing import Any, List, Optional
 
 from lisa import (
     Logger,
@@ -56,25 +56,21 @@ def _parse_test_result(
             "please check if testing runs well or not."
         )
 
-    total_tests = None
-    failed_tests = None
-    skipped_tests = None
     num_regex = r"\d+ "
 
-    total_str = cat.read_with_filter(f"{log_file}", "tests were run", sudo=True)
-    m = re.search(num_regex, total_str)
-    if m:
-        total_tests = m[0]
+    # Autotest omits summary lines whose count is zero (for example, no
+    # "were skipped" line when nothing was skipped), so a missing line must not
+    # abort parsing before the failed-test list is checked.
+    def _read_summary_count(summary_text: str) -> Optional[str]:
+        summary_str = cat.read_with_filter(
+            f"{log_file}", summary_text, sudo=True, ignore_error=True
+        )
+        matched = re.search(num_regex, summary_str)
+        return matched[0] if matched else None
 
-    failed_str = cat.read_with_filter(f"{log_file}", "failed unexpectedly", sudo=True)
-    m = re.search(num_regex, failed_str)
-    if m:
-        failed_tests = m[0]
-
-    skipped_str = cat.read_with_filter(f"{log_file}", "were skipped", sudo=True)
-    m = re.search(num_regex, skipped_str)
-    if m:
-        skipped_tests = m[0]
+    total_tests = _read_summary_count("tests were run")
+    failed_tests = _read_summary_count("failed unexpectedly")
+    skipped_tests = _read_summary_count("were skipped")
 
     # Logs dir contains the list of failed tests.
     current_failures: List[str] = []

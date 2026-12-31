@@ -248,8 +248,12 @@ class Node(subclasses.BaseClassWithRunbookMixin, ContextMixin, InitializableMixi
     @property
     def nics(self) -> Nics:
         if self._nics is None:
-            self._nics = create_nics(self)
-            self._nics.initialize()
+            # Cache the NIC inventory only after it's fully initialized. If
+            # discovery fails, the next caller retries instead of getting a
+            # partially loaded object (e.g. without default_nic).
+            nics = create_nics(self)
+            nics.initialize()
+            self._nics = nics
 
         return self._nics
 

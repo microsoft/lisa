@@ -71,6 +71,34 @@ The output variables will be:
 Since ``prefix`` is set, the values of ``name`` and ``type`` will not affect the output variable names.
 
 
+Libvirt source installer
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``cloudhypervisor_installer`` transformer accepts a ``libvirt`` block. If the
+distribution's libvirt package does not provide the Cloud Hypervisor driver,
+select the source installer with an explicit libvirt ref:
+
+.. code-block:: yaml
+
+   libvirt:
+     type: source
+     repo: https://github.com/libvirt/libvirt.git
+     ref: v11.9.0
+     force_install: true
+
+``force_install`` ensures an existing libvirtd executable does not skip the
+requested source build. The source installer enables the Cloud Hypervisor driver
+and installs the development dependencies, including json-c for newer libvirt
+versions. On Azure Linux, it also installs the distribution's libvirt package for
+runtime configuration only when that package is not already installed, avoiding
+an unrelated package upgrade, and adds the connecting user to the libvirt group.
+Configuration failures stop before compilation and report the Meson log path.
+
+Keep the package installer when the image already supplies the required Cloud
+Hypervisor driver. Source installation is opt-in; select a libvirt ref compatible
+with the Cloud Hypervisor version under test.
+
+
 Use Shared Image Gallery (SIG) transformer
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

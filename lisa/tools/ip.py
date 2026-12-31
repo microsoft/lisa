@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
+import shlex
 from typing import Dict, List, Optional, Type, cast
 
 from assertpy import assert_that
@@ -14,6 +16,10 @@ from lisa.tools import Cat
 from lisa.tools.start_configuration import StartConfiguration
 from lisa.tools.whoami import Whoami
 from lisa.util import LisaException, find_group_in_lines, find_patterns_in_lines
+
+# A dedicated table outside Linux's built-in tables keeps the SSH host route
+# separate from the DHCP-managed routes in the main table.
+_SSH_ROUTE_TABLE = "10333"
 
 
 class IpInfo:
@@ -65,12 +71,18 @@ class Ip(Tool):
         inet6 fe80::215:5dff:fd33:ff17/64 scope link
         valid_lft forever preferred_lft forever
     """
+    # The link line may be followed by any number of indented lines, such as a
+    # wrapped infiniband broadcast address or several "altname" lines, before
+    # the first IPv4 address.
     __ip_addr_show_regex = re.compile(
         (
             r"\d+: (?P<name>\w+): \<.+\> .+\n\s+link\/(?:ether|infiniband|loopback)"
-            r" (?P<mac>[0-9a-z:]+)( .+\n(?:(?:.+\n\s+|.*)altname \w+))?"
+            r" (?P<mac>[0-9a-z:]+)(?: .*\n(?:[ \t]+(?!inet )\S.*\n)*)?"
             r"(.*(?:\s+inet (?P<ip_addr>[\d.]+)\/(?P<subnet_mask>\d+).*\n))?"
         )
+    )
+    __global_ipv6_address_pattern = re.compile(
+        r"\s+inet6\s+(?P<ip_addr>[0-9a-fA-F:]+)/\d+\s+scope\s+global"
     )
     # capturing from ip route show
     # ex:
@@ -171,16 +183,18 @@ class Ip(Tool):
             "subnet_mask": matched.group("subnet_mask"),
         }
 
-    def is_device_up(self, nic_name: str) -> bool:
-        device_info = self.node.execute(
+    def is_device_up(self, nic_name: str, timeout: int = 600) -> bool:
+        result = self.node.execute(
             f"ip -br link show {nic_name}",
             shell=True,
             sudo=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 f"ip show could not get info for device {nic_name}"
             ),
-        ).stdout
+        )
+        device_info = result.stdout
         matched = self.__ip_br_show_regex.match(device_info)
         assert matched is not None, f"Could not parse result: {device_info}"
         return matched.group("status") == "UP"
@@ -205,6 +219,7 @@ class Ip(Tool):
     def add_ipv4_address(self, nic_name: str, ip: str, persist: bool = True) -> None:
         self.run(
             f"addr add {ip} dev {nic_name}",
+            force_run=True,
             sudo=True,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
@@ -469,6 +484,16 @@ class Ip(Tool):
         assert "ip_addr" in matched, f"not find ip address for nic {nic_name}"
         return matched["ip_addr"]
 
+    def get_global_ipv6_address(self, nic_name: str) -> str:
+        result = self.run(
+            f"-6 addr show dev {nic_name} scope global",
+            force_run=True,
+            sudo=True,
+        )
+        matched = self.__global_ipv6_address_pattern.search(result.stdout)
+        assert matched, f"not find global IPv6 address for nic {nic_name}"
+        return matched.group("ip_addr")
+
     def get_subnet_address(self, nic_name: str) -> str:
         """
         Get the subnet address of a nic from 'ip'.
@@ -496,6 +521,54 @@ class Ip(Tool):
         assert_that(dev_match.groups()).is_length(1)
         return dev_match.group(1), dev_match.group()
 
+    def preserve_ssh_route(self, passthrough_interface: str) -> None:
+        """Pin IPv4 SSH replies before configuring the passthrough interface."""
+        connection = self.node.execute(
+            'printf "%s" "${SSH_CONNECTION:?missing management SSH connection}"',
+            shell=True,
+            expected_exit_code=0,
+        ).stdout.split()
+        peer, local = (
+            ipaddress.ip_address(connection[0]),
+            ipaddress.ip_address(connection[2]),
+        )
+        if peer.version != 4:
+            return
+
+        result = self.run(
+            f"-j -4 route get {peer} from {local}",
+            force_run=True,
+            expected_exit_code=0,
+        )
+        (route,) = json.loads(result.stdout)
+        device = route["dev"]
+        if device == passthrough_interface:
+            raise LisaException(f"Cannot use management NIC {device} for passthrough")
+        if str(route.get("table")) == _SSH_ROUTE_TABLE:
+            return
+
+        gateway = (
+            f" via {ipaddress.ip_address(route['gateway'])}"
+            if "gateway" in route
+            else ""
+        )
+        self.run(
+            f"-4 route add {peer}/32{gateway} dev {shlex.quote(device)}"
+            f" table {_SSH_ROUTE_TABLE}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Cannot add management SSH host route",
+        )
+        # Match both addresses so traffic from the passthrough IP is unaffected.
+        self.run(
+            f"-4 rule add from {local}/32 to {peer}/32 lookup {_SSH_ROUTE_TABLE}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message="Cannot add management SSH routing rule",
+        )
+
     def add_route_to(self, dest: str, via: str, dev: str) -> None:
         # Add a route to a specific destination (prefix or ip addr)
         # via an IP and a specific interface.
@@ -508,6 +581,50 @@ class Ip(Tool):
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 f"Could not add ip route to {dest} via {via} through dev {dev}"
+            ),
+        )
+
+    def remove_route_to(self, dest: str, via: str, dev: str) -> None:
+        self.run(
+            f"route del {dest} via {via} dev {dev}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not remove ip route to {dest} via {via} through dev {dev}"
+            ),
+        )
+
+    def replace_route_for_device(self, dest: str, src: str, dev: str) -> None:
+        self.run(
+            f"route replace {dest} dev {dev} scope link src {src}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not restore ip route to {dest} through dev {dev}"
+            ),
+        )
+
+    def add_neighbor(self, address: str, mac_address: str, dev: str) -> None:
+        self.run(
+            f"neigh replace {address} lladdr {mac_address} nud permanent dev {dev}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not add neighbor {address} ({mac_address}) through dev {dev}"
+            ),
+        )
+
+    def remove_neighbor(self, address: str, dev: str) -> None:
+        self.run(
+            f"neigh flush to {address} dev {dev}",
+            sudo=True,
+            force_run=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not remove neighbor {address} through dev {dev}"
             ),
         )
 
@@ -565,15 +682,18 @@ class Ip(Tool):
             self._log.debug(f"found routes: {log_routes}")
         return len(found_routes) > 0
 
-    def get_detail(self, interface: str, attribute: str) -> str:
-        details = self.run(
+    def get_detail(self, interface: str, attribute: str, timeout: int = 600) -> str:
+        result = self.run(
             f"-d link show {interface}",
             shell=True,
+            force_run=True,
+            timeout=timeout,
             expected_exit_code=0,
             expected_exit_code_failure_message=(
                 "Could not fetch interface details with 'ip -d link show'"
             ),
-        ).stdout
+        )
+        details = result.stdout
 
         groups = find_group_in_lines(
             details, self.__ip_detail_show_regex, single_line=False
@@ -663,6 +783,11 @@ class IpFreebsd(Ip):
     __ip_address_pattern = re.compile(
         r"inet\s+(?P<ip_addr>(?:[0-9]{1,3}\.){3}[0-9]{1,3})"
     )
+    __ipv6_address_pattern = re.compile(
+        r"^\s+inet6\s+(?P<ip_addr>[0-9a-fA-F:]+)(?:%\S+)?"
+        r"\s+prefixlen\s+\d+\b(?P<flags>[^\n]*)",
+        re.MULTILINE,
+    )
 
     @property
     def command(self) -> str:
@@ -698,6 +823,33 @@ class IpFreebsd(Ip):
         matched = find_patterns_in_lines(output, [self.__ip_address_pattern])
         assert_that(matched[0]).described_as("could not find ip address").is_length(1)
         return str(matched[0][0])
+
+    def get_global_ipv6_address(self, nic_name: str) -> str:
+        """Return a usable unicast IPv6 address outside host and link scopes."""
+        output = self.run(
+            f"{nic_name} inet6",
+            force_run=True,
+            sudo=True,
+            expected_exit_code=0,
+            expected_exit_code_failure_message=(
+                f"Could not get IPv6 addresses for nic {nic_name}"
+            ),
+        ).stdout
+        for matched in self.__ipv6_address_pattern.finditer(output):
+            address = ipaddress.IPv6Address(matched["ip_addr"])
+            if (
+                address.is_link_local
+                or address.is_loopback
+                or address.is_multicast
+                or address.is_unspecified
+                or address.is_site_local
+                or {"tentative", "duplicated", "detached"}.intersection(
+                    matched["flags"].split()
+                )
+            ):
+                continue
+            return matched["ip_addr"]
+        raise LisaException(f"not find global IPv6 address for nic {nic_name}")
 
     def down(self, nic_name: str, persist: bool = False) -> None:
         self.run(
