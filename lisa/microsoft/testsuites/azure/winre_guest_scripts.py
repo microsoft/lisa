@@ -9,7 +9,6 @@ from typing import Tuple
 
 from lisa.util import SkippedException
 
-# The active recovery handler varies by rollout, so stage remediations for both.
 _CUSTOM_REMEDIATION_PATHS = (
     "C:\\Packages\\Plugins\\Microsoft.CPlat.Core."
     "WindowsRecoveryExtension\\CustomRemediations",
