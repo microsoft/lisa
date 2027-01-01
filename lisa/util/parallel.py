@@ -125,15 +125,28 @@ class TaskManager(Generic[T_RESULT]):
         self.join_exceptions()
         return len(self._futures) > 0
 
-    def wait_for_all_workers(self) -> None:
+    def wait_for_all_workers(self, *, aggregate_errors: bool = False) -> None:
+        errors = []
         while True:
             self._process_pending_tasks()
-            has_remaining = not self._pending_tasks.empty() or self.wait_worker()
+            try:
+                has_remaining = not self._pending_tasks.empty() or self.wait_worker()
+            except Exception as error:
+                if not aggregate_errors:
+                    raise
+                errors.append(error)
+                continue
             if not has_remaining:
                 break
             time.sleep(0)
 
         assert_that(has_remaining).is_false()
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise LisaException(
+                "Parallel tasks failed: " + "; ".join(str(error) for error in errors)
+            ) from errors[0]
 
     def join_exceptions(self) -> None:
         # Delay join exceptions to main thread.
@@ -222,7 +235,10 @@ def run_in_parallel_async(
 
 
 def run_in_parallel(
-    tasks: List[Callable[[], T_RESULT]], log: Optional[Logger] = None
+    tasks: List[Callable[[], T_RESULT]],
+    log: Optional[Logger] = None,
+    *,
+    aggregate_errors: bool = False,
 ) -> List[T_RESULT]:
     """
     Run tasks in parallel, wait for all to complete, and return the results in the same
@@ -241,7 +257,7 @@ def run_in_parallel(
         wrapped_tasks.append(task)
         task_manager.submit_task(task)
 
-    task_manager.wait_for_all_workers()
+    task_manager.wait_for_all_workers(aggregate_errors=aggregate_errors)
 
     for wrapped_task in wrapped_tasks:
         results[wrapped_task.id] = wrapped_task.result
