@@ -3767,8 +3767,7 @@ class AzurePlatform(Platform):
             family = vm_size_info.resource_sku["family"]
             family_usage = family_usages.get(family, (sys.maxsize, sys.maxsize))
 
-            core_count = vm_size_info.capability.core_count
-            assert isinstance(core_count, int), f"actual: {type(core_count)}"
+            core_count = vm_size_info.quota_core_count
 
             remaining = int(math.floor(family_usage[0] / core_count))
             limit = int(math.floor(family_usage[1] / core_count))

@@ -685,6 +685,19 @@ class AzureCapability:
         # reload features settings with platform specified types.
         convert_to_azure_node_space(self.capability)
 
+    @property
+    def quota_core_count(self) -> int:
+        # Constrained sizes charge the full vCPU count against family quota.
+        for capability in self.resource_sku.get("capabilities") or []:
+            if capability.get("name") == "vCPUs":
+                vcpus = int(capability.get("value") or 0)
+                if vcpus > 0:
+                    return vcpus
+
+        core_count = self.capability.core_count
+        assert isinstance(core_count, int), f"actual: {type(core_count)}"
+        return core_count
+
 
 @dataclass_json()
 @dataclass

@@ -101,8 +101,7 @@ class AzureNotifier(notifier.Notifier):
             vm_size_info = location_data.capabilities.get(vm_size, None)
             if vm_size_info:
                 vm_family = vm_size_info.resource_sku["family"]
-                core_count = vm_size_info.capability.core_count
-                assert isinstance(core_count, int), f"actual: {type(core_count)}"
+                core_count = vm_size_info.quota_core_count
             else:
                 vm_family = "unknown"
                 core_count = 0
